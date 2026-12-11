@@ -52,6 +52,12 @@ define_rules!(
     StaleCompatibilityPath,
     DependencyCycle,
     DependencyHub,
+    VocabularyDrift,
+    SplitResourceOwnership,
+    IgnoredBoundaryInput,
+    DeviantEntryGuard,
+    AntiGaming,
+    ArchitectureContract,
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

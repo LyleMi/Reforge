@@ -4,10 +4,10 @@ use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 /// Compiled once per traversal. Matching directories prunes their entire subtree.
-pub(super) struct IgnorePaths(GlobSet);
+pub(crate) struct IgnorePaths(GlobSet);
 
 impl IgnorePaths {
-    pub(super) fn new(patterns: &[String]) -> Result<Self> {
+    pub(crate) fn new(patterns: &[String]) -> Result<Self> {
         let mut builder = GlobSetBuilder::new();
         for (index, original) in patterns.iter().enumerate() {
             let normalized = original.replace('\\', "/");
@@ -35,7 +35,7 @@ impl IgnorePaths {
         ))
     }
 
-    pub(super) fn matches(&self, path: &Path, root: &Path) -> bool {
+    pub(crate) fn matches(&self, path: &Path, root: &Path) -> bool {
         if self.0.is_empty() {
             return false;
         }

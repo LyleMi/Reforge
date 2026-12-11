@@ -43,15 +43,18 @@ fn analysis_provenance(config: &Config) -> BTreeMap<String, reforge_schema::Anal
                 .get(analysis_name)
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            let policy_value = if *analysis == Analysis::Dataflow {
-                config
+            let policy_value = match *analysis {
+                Analysis::Dataflow => config
                     .source
                     .get(ANALYSIS_DATAFLOW)
                     .and_then(|value| value.get("policies"))
                     .map(ToString::to_string)
-                    .unwrap_or_default()
-            } else {
-                String::new()
+                    .unwrap_or_default(),
+                Analysis::Codebase => config
+                    .source
+                    .get("architecture")
+                    .map(ToString::to_string)
+                    .unwrap_or_default(),
             };
             (
                 analysis_name.into(),
@@ -91,21 +94,28 @@ fn rule_provenance(config: &Config) -> BTreeMap<String, reforge_schema::RuleProv
                 .get(&spec.analysis)
                 .map(ToString::to_string)
                 .unwrap_or_default();
+            let mut eval_parts = vec![
+                spec.rule.clone(),
+                analysis_config,
+                config
+                    .rule_enabled(&spec.rule, spec.default_enabled)
+                    .to_string(),
+                config.rule_enforced(&spec.rule).to_string(),
+            ];
+            if spec.kind == Rule::ArchitectureContract {
+                eval_parts.push(
+                    config
+                        .source
+                        .get("architecture")
+                        .map(ToString::to_string)
+                        .unwrap_or_default(),
+                );
+            }
             (
                 spec.rule.clone(),
                 reforge_schema::RuleProvenance {
                     semantic_version: spec.semantic_version.clone(),
-                    evaluation_digest: provenance_digest(
-                        "rule-evaluation",
-                        &[
-                            spec.rule.clone(),
-                            analysis_config,
-                            config
-                                .rule_enabled(&spec.rule, spec.default_enabled)
-                                .to_string(),
-                            config.rule_enforced(&spec.rule).to_string(),
-                        ],
-                    ),
+                    evaluation_digest: provenance_digest("rule-evaluation", &eval_parts),
                 },
             )
         })

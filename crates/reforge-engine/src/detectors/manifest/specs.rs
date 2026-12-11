@@ -123,6 +123,12 @@ const fn rule_description(kind: Rule) -> &'static str {
         }
         K::StaleCompatibilityPath | K::DependencyCycle
         | K::DependencyHub => codebase_repository_description(kind),
+        K::VocabularyDrift
+        | K::SplitResourceOwnership
+        | K::IgnoredBoundaryInput
+        | K::DeviantEntryGuard
+        | K::AntiGaming
+        | K::ArchitectureContract => agent_signal_description(kind),
     }
 }
 
@@ -243,6 +249,30 @@ const fn codebase_repository_description(kind: Rule) -> &'static str {
     }
 }
 
+const fn agent_signal_description(kind: Rule) -> &'static str {
+    match kind {
+        K::VocabularyDrift => {
+            "Groups modules declaring overlapping string-literal vocabularies without a shared source of truth."
+        }
+        K::SplitResourceOwnership => {
+            "Groups modules that write or parse the same SQL table or state file directly from separate areas."
+        }
+        K::IgnoredBoundaryInput => {
+            "Reports declared CLI flags or route request fields that handlers or source code never consume."
+        }
+        K::DeviantEntryGuard => {
+            "Reports boundary routes or SQL queries that deviate from majority guard, write-effect, or tenant-scope conventions."
+        }
+        K::AntiGaming => {
+            "Reports superficial coding habits such as statement-packed line-golfing, unreasoned waivers, silent error swallows, and single-caller forwarding wrappers."
+        }
+        K::ArchitectureContract => {
+            "Reports violations of declared layer dependency, resource ownership, or entry effect contracts in reforge.toml."
+        }
+        _ => "",
+    }
+}
+
 const RULE_SPEC_SEEDS: &[RuleSpecSeed] = &[
     seed(K::LargeFile, ANALYSIS_CODEBASE, (F::ResponsibilityDecomposition, S::File), (PATHS, &[M::FileLoc])),
     seed(K::LargeDirectory, ANALYSIS_CODEBASE, (F::DirectoryOrganization, S::Directory), (PATHS, &[M::DirectorySourceFiles])),
@@ -281,4 +311,10 @@ const RULE_SPEC_SEEDS: &[RuleSpecSeed] = &[
     seed(K::StaleCompatibilityPath, ANALYSIS_CODEBASE, (F::CompatibilityRetirement, S::Group), (ALL_PARSED, &[M::GroupSize])),
     seed(K::DependencyCycle, ANALYSIS_CODEBASE, (F::DependencyTopology, S::Group), (GRAPH, &[M::DependencyCycleFiles, M::DependencyCycleEdges, M::DependencyCycleDensityPercent])),
     seed(K::DependencyHub, ANALYSIS_CODEBASE, (F::DependencyTopology, S::File), (GRAPH, &[M::DependencyDepth, M::DependencyInstabilityPercent, M::DependencyFanOut, M::DependencyFanIn, M::DependencyTransitiveFanOut, M::DependencyTransitiveFanIn])),
+    seed(K::VocabularyDrift, ANALYSIS_CODEBASE, (F::LiteralOwnership, S::Group), (ALL_PARSED, &[M::GroupSize])),
+    seed(K::SplitResourceOwnership, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Group), (ALL_PARSED, &[M::GroupSize])),
+    seed(K::IgnoredBoundaryInput, ANALYSIS_CODEBASE, (F::DeadCode, S::Symbol), (ALL_PARSED, &[M::FunctionLoc])),
+    seed(K::DeviantEntryGuard, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Symbol), (ALL_PARSED, &[M::FunctionLoc])),
+    seed(K::AntiGaming, ANALYSIS_CODEBASE, (F::FunctionReadability, S::Symbol), (ALL_PARSED, &[])),
+    seed(K::ArchitectureContract, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Symbol), (ALL_PARSED, &[M::FunctionLoc])),
 ];

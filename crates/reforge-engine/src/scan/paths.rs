@@ -145,7 +145,7 @@ fn relativize_failures(root: &Path, scan: &mut WorkspaceIndex) {
             .collect::<BTreeMap<_, _>>();
 }
 
-fn relative_path(root: &Path, path: &str) -> String {
+pub(crate) fn relative_path(root: &Path, path: &str) -> String {
     let path = crate::pathing::normalize_path_text(path);
     let is_windows_absolute = path.as_bytes().get(1) == Some(&b':') || path.starts_with("//");
     if !Path::new(&path).is_absolute() && !is_windows_absolute {

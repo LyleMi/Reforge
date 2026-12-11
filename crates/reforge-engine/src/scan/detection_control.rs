@@ -349,6 +349,12 @@ fn known_detection_kinds() -> Vec<String> {
         Rule::StaleCompatibilityPath,
         Rule::DependencyCycle,
         Rule::DependencyHub,
+        Rule::VocabularyDrift,
+        Rule::SplitResourceOwnership,
+        Rule::IgnoredBoundaryInput,
+        Rule::DeviantEntryGuard,
+        Rule::AntiGaming,
+        Rule::ArchitectureContract,
     ]
     .into_iter()
     .map(serialized_rule)

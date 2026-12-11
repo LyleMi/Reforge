@@ -51,6 +51,12 @@ enable = [
   "reforge.codebase.stale_compatibility_path",
   "reforge.codebase.test_duplication",
   "reforge.codebase.unused_function",
+  "reforge.codebase.vocabulary_drift",
+  "reforge.codebase.split_resource_ownership",
+  "reforge.codebase.ignored_boundary_input",
+  "reforge.codebase.deviant_entry_guard",
+  "reforge.codebase.anti_gaming",
+  "reforge.codebase.architecture_contract",
   "reforge.dataflow.adapter_flow_bypass",
   "reforge.dataflow.excessive_relay",
   "reforge.dataflow.flow_fan_out",
@@ -86,3 +92,18 @@ min-modules = 3
 rule = "reforge.codebase.dependency_hub"
 path = "crates/reforge-engine/src/detectors/similarity.rs"
 reason = "The similarity facade intentionally coordinates parsing, indexing, comparison, and detector reporting."
+
+[[suppressions]]
+rule = "reforge.codebase.vocabulary_drift"
+path = "playground/scenarios.js"
+reason = "Playground fixture IDs are intentionally mirrored between the static playground and the report-app E2E test harness."
+
+[[suppressions]]
+rule = "reforge.codebase.vocabulary_drift"
+path = "crates/reforge-engine/src/detectors/manifest/specs.rs"
+reason = "The standalone reforge-calibrate crate intentionally declares its own calibration corpus language list without depending on engine internals."
+
+[[suppressions]]
+rule = "reforge.dataflow.flow_fan_out"
+path = "crates/reforge-engine/src/detectors/agent_signals/mod.rs"
+reason = "The agent_signals coordinator intentionally fans out shared WorkspaceFacts to each independent signal detector."

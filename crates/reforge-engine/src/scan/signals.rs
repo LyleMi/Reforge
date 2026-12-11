@@ -4,6 +4,7 @@ pub(super) struct ScanSignalContext<'a> {
     pub(super) root: &'a Path,
     pub(super) args: &'a EffectiveConfig,
     pub(super) data_flow: &'a config::DataFlowConfig,
+    pub(super) architecture: &'a config::ArchitectureConfig,
     pub(super) plan: ExecutionPlan,
     pub(super) progress: &'a mut dyn ProgressSink,
     pub(super) scan: &'a mut WorkspaceIndex,
@@ -21,6 +22,12 @@ impl ScanSignalContext<'_> {
     }
 
     fn scan_selected_codebase_signals(&mut self) -> Result<()> {
+        self.scan_file_and_structure_signals()?;
+        self.scan_cross_file_signals()?;
+        Ok(())
+    }
+
+    fn scan_file_and_structure_signals(&mut self) -> Result<()> {
         if self.plan.wants_any(crate::detectors::structure::RULES) {
             self.scan_structural_signals()?;
         }
@@ -42,6 +49,10 @@ impl ScanSignalContext<'_> {
         if self.plan.wants(Rule::UnusedFunction) {
             self.scan_unused_function_signals();
         }
+        Ok(())
+    }
+
+    fn scan_cross_file_signals(&mut self) -> Result<()> {
         if self
             .plan
             .wants_any(&[Rule::DependencyCycle, Rule::DependencyHub])
@@ -50,6 +61,9 @@ impl ScanSignalContext<'_> {
         }
         if self.plan.wants_any(crate::detectors::drift::RULES) {
             self.scan_concept_drift_signals();
+        }
+        if self.plan.wants_any(crate::detectors::agent_signals::RULES) {
+            self.scan_agent_signals();
         }
         if self.plan.wants(Rule::SimilarFunctions) {
             self.scan_similarity_signals()?;
@@ -102,6 +116,27 @@ impl ScanSignalContext<'_> {
             &options,
             |rule| self.plan.wants(rule),
         ));
+    }
+
+    fn scan_agent_signals(&mut self) {
+        self.progress.report(&format!(
+            "Analyzing semantic and contract signals in {} files",
+            self.scan.codebase_sources.len()
+        ));
+        let facts = crate::detectors::facts::extract_workspace_facts(
+            self.root,
+            &self.scan.parsed_sources,
+            &self.scan.codebase_sources,
+        );
+        self.scan
+            .detections
+            .extend(crate::detectors::agent_signals::scan_agent_signals(
+                self.root,
+                &self.scan.codebase_sources,
+                &facts,
+                self.architecture,
+                |rule| self.plan.wants(rule),
+            ));
     }
 
     fn scan_structural_signals(&mut self) -> Result<()> {
@@ -193,6 +228,7 @@ mod dispatch_tests {
     fn every_codebase_rule_has_exactly_one_detector_dispatch_owner() {
         let mut scheduled = crate::detectors::structure::RULES.to_vec();
         scheduled.extend_from_slice(crate::detectors::drift::RULES);
+        scheduled.extend_from_slice(crate::detectors::agent_signals::RULES);
         scheduled.extend([
             Rule::LargeFile,
             Rule::LargeDirectory,

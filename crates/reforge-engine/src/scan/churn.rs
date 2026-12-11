@@ -103,25 +103,22 @@ fn collect_git_churn(
     }
 
     let git_root_text = String::from_utf8_lossy(&git_root_output.stdout);
-    let git_root = PathBuf::from(git_root_text.trim());
-    let scan_relative = root
-        .strip_prefix(&git_root)
-        .ok()
-        .map(path_to_git_slash)
-        .unwrap_or_default();
+    let raw_git_root = PathBuf::from(git_root_text.trim());
+    let git_root = std::fs::canonicalize(&raw_git_root).unwrap_or(raw_git_root);
+    let scan_relative = relative_to_git_root(root, &git_root);
     let since = format!("{window_days} days ago");
-    let log_output = Command::new("git")
-        .arg("-C")
-        .arg(&git_root)
-        .args([
-            "log",
-            "--no-merges",
-            &format!("--since={since}"),
-            "--numstat",
-            "--format=commit:%H%x09%an",
-        ])
-        .output()
-        .context("failed to run git log")?;
+    let mut command = Command::new("git");
+    command.arg("-C").arg(&git_root).args([
+        "log",
+        "--no-merges",
+        &format!("--since={since}"),
+        "--numstat",
+        "--format=commit:%H%x09%an",
+    ]);
+    if !scan_relative.is_empty() {
+        command.arg("--").arg(&scan_relative);
+    }
+    let log_output = command.output().context("failed to run git log")?;
     if !log_output.status.success() {
         anyhow::bail!("failed to collect git churn");
     }
@@ -253,6 +250,77 @@ fn path_in_scan_root(path: &str, scan_relative: &str) -> bool {
             .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
+fn relative_to_git_root(root: &Path, git_root: &Path) -> String {
+    if let Ok(relative) = root.strip_prefix(git_root) {
+        return path_to_git_slash(relative);
+    }
+    let canonical_root = std::fs::canonicalize(root).ok();
+    let canonical_git = std::fs::canonicalize(git_root).ok();
+    match (canonical_root, canonical_git) {
+        (Some(canonical_root), Some(canonical_git)) => canonical_root
+            .strip_prefix(&canonical_git)
+            .ok()
+            .map(path_to_git_slash)
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
 fn path_to_git_slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git should execute");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn collect_git_churn_scopes_to_scan_subdirectory() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let repo = std::env::temp_dir().join(format!("reforge-churn-scope-{suffix}"));
+        std::fs::create_dir_all(repo.join("tools")).unwrap();
+        std::fs::create_dir_all(repo.join("other")).unwrap();
+
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "test@example.com"]);
+        git(&repo, &["config", "user.name", "Test User"]);
+
+        std::fs::write(repo.join("tools/a.py"), "def a():\n    return 1\n").unwrap();
+        std::fs::write(repo.join("other/b.py"), "def b():\n    return 2\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+
+        std::fs::write(repo.join("other/b.py"), "def b():\n    return 3\n\n\n").unwrap();
+        git(&repo, &["add", "other/b.py"]);
+        git(&repo, &["commit", "-q", "-m", "other change"]);
+
+        let tools_root = std::fs::canonicalize(repo.join("tools")).unwrap();
+        let churn = collect_git_churn(&tools_root, 30, 5000).unwrap();
+        let expected_a = display_path(&tools_root.join("a.py"));
+        let other_b = display_path(&std::fs::canonicalize(repo.join("other/b.py")).unwrap());
+
+        assert_eq!(churn.get(&expected_a).map(|m| m.commits_touched), Some(1));
+        assert!(!churn.contains_key(&other_b));
+
+        std::fs::remove_dir_all(repo).unwrap();
+    }
 }

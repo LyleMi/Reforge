@@ -39,6 +39,7 @@ pub(super) fn validate_public_keys(value: &toml::Value) -> Result<()> {
             "rules",
             ANALYSIS_CODEBASE,
             ANALYSIS_DATAFLOW,
+            "architecture",
             "suppressions",
         ],
     )?;
@@ -78,7 +79,21 @@ pub(super) fn validate_public_keys(value: &toml::Value) -> Result<()> {
         "dataflow.relay",
         &["min-function-hops", "min-module-hops", "min-relay-percent"],
     )?;
-    validate_table_keys(value, "dataflow.fan-out", &["min-sinks", "min-modules"])
+    validate_table_keys(value, "dataflow.fan-out", &["min-sinks", "min-modules"])?;
+    validate_table_keys(
+        value,
+        "architecture",
+        &["layers", "owners", "effects", "ratchets"],
+    )?;
+    validate_table_keys(
+        value,
+        "architecture.ratchets",
+        &[
+            "forbid-new-cli-flags",
+            "forbid-new-env-vars",
+            "forbid-new-compat-branches",
+        ],
+    )
 }
 
 fn validate_table_keys(root: &toml::Value, path: &str, known: &[&str]) -> Result<()> {

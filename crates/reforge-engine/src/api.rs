@@ -320,6 +320,7 @@ fn value_at<'a>(root: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
 
 pub mod comments;
 mod config;
+pub mod map;
 use config::{parse_enabled, parse_scope, validate_public_keys, validate_suppressions};
 
 use crate::execution::{EffectiveConfig, ProgressMode};
@@ -506,6 +507,30 @@ fn rule_definition(kind: Rule) -> RuleDefinition {
         family: metadata.family.qualified(&metadata.analysis),
         issue_family: metadata.family,
     }
+}
+
+pub fn has_declared_architecture_contracts(value: &toml::Value) -> bool {
+    value
+        .get("architecture")
+        .cloned()
+        .and_then(|arch| {
+            arch.try_into::<crate::scan::config::ArchitectureConfig>()
+                .ok()
+        })
+        .is_some_and(|arch| !arch.is_empty())
+}
+
+pub fn ignored_relative_paths(patterns: &[String], paths: &[String]) -> Result<BTreeSet<String>> {
+    if patterns.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ignores = crate::scan::IgnorePaths::new(patterns)?;
+    let root = Path::new("");
+    Ok(paths
+        .iter()
+        .filter(|path| ignores.matches(Path::new(path.as_str()), root))
+        .cloned()
+        .collect())
 }
 
 #[cfg(test)]

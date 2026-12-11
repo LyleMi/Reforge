@@ -12,6 +12,7 @@ struct CoverageProjectionInput<'a> {
     unresolved_dependency_edges: usize,
     flow_analysis: &'a crate::model::FlowAnalysisSummary,
     similarity_comparisons: &'a crate::detectors::similarity::SimilarityComparisonStats,
+    architecture_configured: bool,
 }
 
 fn coverage(input: CoverageProjectionInput<'_>) -> BTreeMap<Rule, RuleExecution> {
@@ -86,6 +87,19 @@ fn rule_execution(
                 code: "policy_not_configured".into(),
                 count: 1,
                 message: "no adapter boundary policy is configured".into(),
+            }],
+        };
+    }
+    if entry.kind == Rule::ArchitectureContract && !context.input.architecture_configured {
+        return RuleExecution {
+            status: CoverageStatus::NotApplicable,
+            maturity: "preview".into(),
+            enabled_source: reforge_schema::RuleActivation::Internal,
+            observations: Vec::new(),
+            limitations: vec![CoverageLimitation {
+                code: "policy_not_configured".into(),
+                count: 1,
+                message: "no architecture contract policy is configured".into(),
             }],
         };
     }

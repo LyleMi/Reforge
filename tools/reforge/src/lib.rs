@@ -10,9 +10,11 @@ use reforge_output::{OutputFormat, load_report, write_report};
 use reforge_schema::Report;
 use serde::Serialize;
 
+mod check;
 mod comments;
 mod configuration;
 mod gate;
+mod map;
 use configuration::*;
 
 const CONFIG_NAME: &str = "reforge.toml";
@@ -30,6 +32,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check changed files against repository structure and emit actionable hints.
+    Check(check::CheckCommand),
+    /// Export deterministic architectural truth tables (resources, routes, vocabularies, topology).
+    Map(map::MapCommand),
     /// Pick comments or preview and apply explicitly selected comment cleanup.
     Comments(comments::CommentsCommand),
     /// Analyze a source tree and emit one combined report.
@@ -206,6 +212,8 @@ where
         Err(error) => return Err(error.into()),
     };
     match cli.command {
+        Command::Check(command) => check::run(command),
+        Command::Map(command) => map::run(command),
         Command::Comments(command) => comments::run(command),
         Command::Analyze(command) => analyze(command),
         Command::Rules(command) => rules(command),

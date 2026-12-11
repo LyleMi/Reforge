@@ -34,7 +34,7 @@ mod detection_control;
 mod ignore_paths;
 mod ignore_policy;
 mod parse_cache;
-mod paths;
+pub(crate) mod paths;
 #[allow(dead_code)]
 mod progress;
 mod signals;
@@ -44,7 +44,7 @@ mod thresholds;
 use churn::collect_churn_metrics;
 use config::{ConfigFile, ConfigSuppression, effective_scan_config_with};
 use detection_control::apply_detection_controls;
-use ignore_paths::IgnorePaths;
+pub(crate) use ignore_paths::IgnorePaths;
 use progress::ProgressEvent;
 pub(crate) use progress::{NoopProgress, ProgressSink};
 use signals::ScanSignalContext;
@@ -155,6 +155,71 @@ pub(crate) fn detect_path(args: &EffectiveConfig) -> Result<Vec<DetectedEvidence
     Ok(run(args, &mut progress)?.detected_evidence)
 }
 
+pub(crate) struct MapSnapshot {
+    pub(crate) parsed_sources: Vec<ParsedSourceFile>,
+    pub(crate) codebase_sources: Vec<SourceFile>,
+    pub(crate) dependency_graph: DependencyGraphSnapshot,
+    pub(crate) dependency_cycles: Vec<Vec<String>>,
+    pub(crate) file_locs: Vec<(String, usize)>,
+}
+
+pub(crate) fn collect_map_snapshot(args: &EffectiveConfig) -> Result<MapSnapshot> {
+    let root = resolve_scan_root(args)?;
+    let mut scan = WorkspaceIndex::default();
+    let mut progress = NoopProgress;
+    let source_plan = collect_source_scan_plan(&root, args)?;
+    let plan = ExecutionPlan {
+        codebase: true,
+        dataflow: false,
+        materialize_flow_ir: false,
+        selected_rules: [false; Rule::ALL.len()],
+    };
+    scan_sources(
+        source_plan,
+        args,
+        WorkspaceScanOptions {
+            execution: plan,
+            total_source_files: None,
+        },
+        &mut progress,
+        &mut scan,
+    )?;
+    let dependency_scan = scan_dependency_graph_report(&scan.codebase_sources, &root);
+    scan.dependency_graph = dependency_scan.snapshot;
+    scan.detections.extend(dependency_scan.detections);
+    paths::relativize_scan_paths(&root, &mut scan);
+
+    let dependency_cycles = scan
+        .detections
+        .iter()
+        .filter(|det| det.kind == Rule::DependencyCycle)
+        .map(|det| {
+            det.related_locations
+                .iter()
+                .map(|loc| loc.path.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let mut file_locs = scan
+        .raw_metrics
+        .files
+        .iter()
+        .filter(|metric| !metric.is_test)
+        .map(|metric| (metric.path.clone(), metric.loc))
+        .collect::<Vec<_>>();
+    file_locs.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+
+    Ok(MapSnapshot {
+        parsed_sources: scan.parsed_sources,
+        codebase_sources: scan.codebase_sources,
+        dependency_graph: scan.dependency_graph,
+        dependency_cycles,
+        file_locs,
+    })
+}
+
 pub(crate) fn run(args: &EffectiveConfig, progress: &mut dyn ProgressSink) -> Result<RunResult> {
     run_with_plan(args, progress, ExecutionPlan::ALL)
 }
@@ -189,9 +254,7 @@ fn run_with_effective(
 ) -> Result<RunResult> {
     let started_at = Instant::now();
     let source_revision = crate::provenance::git_revision(&root);
-    let effective_args = effective.args;
-    let (mut scan, churn_summary) =
-        collect_scan_observations(&root, &effective_args, &effective.data_flow, plan, progress)?;
+    let (mut scan, churn_summary) = collect_scan_observations(&root, &effective, plan, progress)?;
     scan.detections.retain(|detection| {
         crate::detectors::manifest::analysis_name(detection.kind)
             != reforge_schema::ANALYSIS_CODEBASE
@@ -207,7 +270,8 @@ fn run_with_effective(
     let post_score_controls =
         apply_post_score_detection_controls(&mut scan, &root, &effective.suppressions)?;
     let manifest = rule_registry();
-    let mut rule_execution = project_scan_coverage(&scan, manifest);
+    let mut rule_execution =
+        project_scan_coverage(&scan, manifest, !effective.architecture.is_empty());
     for spec in manifest
         .iter()
         .filter(|spec| spec.analysis == reforge_schema::ANALYSIS_CODEBASE && !plan.wants(spec.kind))
@@ -250,6 +314,7 @@ fn run_with_effective(
 fn project_scan_coverage(
     scan: &WorkspaceIndex,
     manifest: &[crate::model::RuleSpec],
+    architecture_configured: bool,
 ) -> BTreeMap<Rule, reforge_schema::RuleExecution> {
     coverage(CoverageProjectionInput {
         manifest,
@@ -263,16 +328,19 @@ fn project_scan_coverage(
         unresolved_dependency_edges: scan.unresolved_dependency_edges,
         flow_analysis: &scan.flow_analysis,
         similarity_comparisons: &scan.similarity_comparisons,
+        architecture_configured,
     })
 }
 
 fn collect_scan_observations(
     root: &Path,
-    args: &EffectiveConfig,
-    data_flow: &config::DataFlowConfig,
+    effective: &config::ResolvedConfig,
     plan: ExecutionPlan,
     progress: &mut dyn ProgressSink,
 ) -> Result<(WorkspaceIndex, crate::model::ChurnSummary)> {
+    let args = &effective.args;
+    let data_flow = &effective.data_flow;
+    let architecture = &effective.architecture;
     let mut scan = WorkspaceIndex::default();
     let source_plan = collect_source_scan_plan(root, args)?;
     let total_source_files = progress
@@ -293,6 +361,7 @@ fn collect_scan_observations(
         root,
         args,
         data_flow,
+        architecture,
         plan,
         progress,
         scan: &mut scan,

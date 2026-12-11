@@ -13,7 +13,11 @@ use super::thresholds::{
     apply_threshold_defaults,
 };
 
+mod architecture;
 mod data_flow;
+pub(crate) use architecture::{
+    ArchitectureConfig, EffectRuleConfig, LayerRuleConfig, OwnerRuleConfig,
+};
 #[cfg(test)]
 pub(crate) use data_flow::DataFlowSinkConfig;
 pub(crate) use data_flow::{DataFlowBoundaryConfig, DataFlowConfig};
@@ -50,6 +54,7 @@ pub(crate) struct ConfigFile {
     suppressions: Vec<ConfigSuppression>,
     #[serde(rename = "dataflow")]
     data_flow: DataFlowConfig,
+    architecture: ArchitectureConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -66,6 +71,7 @@ pub(crate) struct ResolvedConfig {
     pub(crate) args: EffectiveConfig,
     pub(super) suppressions: Vec<ConfigSuppression>,
     pub(super) data_flow: DataFlowConfig,
+    pub(super) architecture: ArchitectureConfig,
 }
 
 impl From<&ConfigFile> for ConfigThresholdDefaults {
@@ -123,6 +129,9 @@ pub(crate) fn parse_config_value(config: &toml::Value) -> Result<ConfigFile> {
         reforge_schema::ANALYSIS_DATAFLOW.into(),
         normalized_dataflow_config(config),
     );
+    if let Some(architecture) = config.get("architecture").cloned() {
+        output.insert("architecture".into(), architecture);
+    }
     if let Some(suppressions) = config.get("suppressions").and_then(toml::Value::as_array) {
         let mapped = suppressions
             .iter()
@@ -150,6 +159,7 @@ pub(crate) fn parse_config_value(config: &toml::Value) -> Result<ConfigFile> {
         bail!("codebase.min-duplicate-file-lines must be greater than zero");
     }
     validate_data_flow_config(&config.data_flow)?;
+    architecture::validate_architecture_config(&config.architecture)?;
     Ok(config)
 }
 
@@ -189,6 +199,10 @@ pub(crate) fn effective_scan_config_with(
         .as_ref()
         .map(|config| config.data_flow.clone())
         .unwrap_or_default();
+    let architecture = config
+        .as_ref()
+        .map(|config| config.architecture.clone())
+        .unwrap_or_default();
 
     apply_config_defaults(&mut effective, config);
 
@@ -215,6 +229,7 @@ pub(crate) fn effective_scan_config_with(
         args: effective,
         suppressions,
         data_flow,
+        architecture,
     })
 }
 
