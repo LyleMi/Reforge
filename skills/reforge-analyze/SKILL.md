@@ -14,3 +14,4 @@ Generated contract: CLI `0.3.1`, report schema `27`, artifact schema `6`.
 5. Read every selected analysis coverage status, language count, limitation, rule execution, and suppression count before interpreting absence. Empty Issues is an observed zero only for observable coverage.
 6. Use `reforge rules --output json` for rule ownership, descriptions, languages, default state, and measurements. Put durable settings in versioned `reforge.toml`; temporary overrides use dotted `--set key=value`.
 7. Do not add suppressions, alter thresholds, install dependencies, edit source, or publish changes unless the user asks.
+8. Treat advisory findings as inspection prompts, not a blind zero-issue loop. Never clear warnings by line-golfing, swallowing errors, adding bare waivers, slicing code into single-caller pass-through helpers, obfuscating names, or weakening tests; if an advisory finding looks like a false positive, explain why to the user instead of degrading code.

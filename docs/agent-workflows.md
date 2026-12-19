@@ -1,8 +1,6 @@
 # Optional agent guard
 
-`reforge-workflow` is optional; normal analysis does not require it. It consumes reports and never invokes another Reforge tool. All input reports must
-be schema 27 and share workspace identity and source revision. Conflicting content for one Issue ID
-is rejected.
+`reforge-workflow` is an optional report consumer (never invokes Reforge analyzers). Inputs must be schema 27 reports sharing workspace identity and source revision; conflicting content for one Issue ID fails.
 
 ```bash
 reforge analyze . --output json --output-file report.json --reproducible
@@ -15,20 +13,9 @@ reforge-workflow check --kind test -- cargo test --workspace
 reforge-workflow verify --report report-after.json
 ```
 
-Commands accept `--run <directory>` and otherwise use `.reforge-workflow`. `status` and `validate`
-are read-only.
+State lives in `--run <dir>` (default `.reforge-workflow`) using only `run.json`, `reports/`, `plan.json`, `approval.json`, `application.json`, `checks.json`, and `verification.json` (`status` and `validate` are read-only; legacy artifact versions are rejected).
 
-Artifact v6 has five phases: `Imported -> Planned -> Approved -> Applied -> Verified`. The imported
-plan contains selection, notes, changes, a target-relative write set, and required checks. Artifact
-v5 files using the earlier migration shape must be regenerated. Approval freezes the plan hash,
-write set, and workspace snapshot.
-`mark-applied` rejects any changed path outside that set. Checks execute a program directly with a
-timeout and no shell.
-
-Verification passes only when selected Issues disappear, every required check succeeds, at least
-one test check succeeds, relevant coverage does not degrade, no new Issue appears, and workspace
-scope remains consistent. Missing reports/producers or unobservable coverage produces
-`needs_input`; remaining/new Issues, failed checks, or coverage downgrade produces `failed`.
-
-The run contains only `run.json`, `reports/`, `plan.json`, `approval.json`, `application.json`,
-`checks.json`, and `verification.json`. Older artifact versions are rejected.
+- **Lifecycle (Artifact v6):** `Imported -> Planned -> Approved -> Applied -> Verified` (artifact v5 runs must restart).
+- **Plan & scope:** `plan.json` declares selection, `notes`, changes, target-relative write set, and required checks. `approve` freezes plan hash, write set, and workspace snapshot; `mark-applied` rejects edits outside the write set; `check` executes commands directly with timeout and no shell.
+- **Verification:** `pass` requires selected Issues absent, every required check passing (≥1 `test`), no coverage downgrade, no suppression growth, no `unresolved_*` coverage limitation growth in selected analyses, no new Issues, and consistent scope. Missing reports/producers or unobservable coverage yields `needs_input`; remaining/new Issues, failed checks, suppression growth, or coverage/limitation degradation yields `failed`.
+- **Diff check guards (`reforge check`):** By default, `reforge check` fails closed on weakening edits to `reforge.toml` (`reforge.anti_gaming.config_tampering`, opt out with `--allow-config-changes` after human review), added test skips / tautological or deleted test assertions (`reforge.anti_gaming.test_weakening`), and baseline suppression or `unresolved_*` limitation growth when baseline Issues disappear (`reforge.anti_gaming.coverage_regression`).

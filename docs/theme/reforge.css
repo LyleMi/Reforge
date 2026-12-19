@@ -318,10 +318,10 @@ pre,
   font-weight: 800;
 }
 
-.quick-command code {
-  padding: 0 !important;
-  border: 0 !important;
-  background: transparent !important;
+.content main .quick-command code {
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--reforge-ink);
   white-space: nowrap;
 }
@@ -333,8 +333,13 @@ pre,
   gap: 1rem;
 }
 
-.feature-grid {
+.feature-grid,
+.next-links {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.feature-grid,
+.analysis-grid {
   margin: 1.6rem 0 3rem;
 }
 
@@ -378,7 +383,6 @@ pre,
 
 .analysis-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  margin: 1.6rem 0 3rem;
 }
 
 .analysis-card {
@@ -406,7 +410,6 @@ pre,
 }
 
 .next-links {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
   margin-top: 1.6rem;
 }
 

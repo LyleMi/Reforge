@@ -1,44 +1,11 @@
 # Report format
 
-The current report format uses `schema_version = 27`. `reforge_schema::Report`
-contains `schema_version`, `producer`, `target`,
-`provenance`, `summary`, `suppression`, `coverage`, `issues`, and optional
-`baseline_comparison`. Unknown fields are rejected.
+`reforge_schema::Report` (`schema_version = 27`, strict deserialization rejecting unknown fields) contains: `schema_version`, `producer`, `target`, `provenance`, `summary`, `suppression`, `coverage`, `issues`, and optional `baseline_comparison`. Older schemas are rejected; regenerate with the current CLI.
 
-Provenance records identity scheme `reforge-identity-v7`, the evaluated scope
-digest, per-analysis configuration and policy digests, and each evaluated
-rule's semantic version and evaluation digest.
-
-An Issue contains `kind = advisory | policy`, explicit analysis and family,
-typed Subject, readable prose, Evidence, an `ri7-*` ID, and a versioned
-`content_fingerprint` (`rc7-*`). Subject entities contain independent `key`,
-`path`, and optional
-`symbol` fields; groups contain structured entity members. Symbol keys use
-language, qualified owner, declaration kind, name, and signature or stable
-disambiguator. Prose, ordering, checkout location, comments, and line numbers
-do not define identity.
-
-Evidence has an `re7-*` ID derived from rule and semantic anchor. Measurements,
-thresholds, evidence-set changes, and substantive witness changes update the
-Issue content fingerprint. Flow witnesses expose typed source/sink symbols,
-ordered steps, hop counts, and `exact`, `modeled`, `unresolved`, or
-`unsupported` resolution. Only all-exact, value-preserving paths can be policy
-witnesses.
-
-Coverage is keyed by analysis and language. Language entries include capability
-receipts for syntax, symbols, lexical scopes, local def-use, direct calls,
-call/return composition, field flow, and dynamic dispatch. Rule entries print
-once with maturity, activation source, status, observations, and limitations.
-Zero Evidence never erases the observed denominator.
-
-Baseline comparison maps every current or previous Issue ID to `new`,
-`unchanged`, `updated`, `absent`, or `unknown`, with an optional reason. A
-matching ID with a changed content fingerprint is `updated`. Scope, relevant
-configuration/policy, rule semantics/evaluation, analysis availability, or
-coverage changes make otherwise unprovable additions/disappearances `unknown`.
-Workspace identity mismatch is an error. Producer name and identity scheme must
-match, but producer versions and unrelated analysis sets may differ.
-
-Older report formats are rejected rather than silently converted. Regenerate
-them with the current analyzer so their findings and Coverage describe the same
-analysis behavior.
+- **`provenance`**: identity scheme (`reforge-identity-v7`), evaluated scope digest, per-analysis config/policy digests, and per-rule semantic version + evaluation digest.
+- **`issues`**: `kind` (`advisory` | `policy`), `analysis`, `family`, typed `subject`, prose, `evidence`, stable ID (`ri7-*`), and `content_fingerprint` (`rc7-*`).
+  - Subject entities store independent `key`, `path`, and optional `symbol` (groups hold structured entity members). Symbol keys encode language, qualified owner, kind, name, and signature/disambiguator. Prose, ordering, checkout path, comments, and line numbers never affect identity.
+  - `evidence` carries `re7-*` ID (rule + semantic anchor), measurements, locations, and optional Dataflow witness (typed source/sink, ordered steps, hop counts, and `exact` | `modeled` | `unresolved` | `unsupported` resolution; policy witnesses require all-exact value-preserving edges).
+  - Measurements, thresholds, evidence-set edits, or substantive witness edits change `content_fingerprint` while keeping the `ri7-*` ID.
+- **`coverage`**: keyed by analysis and language with capability receipts (syntax, symbols, lexical scopes, local def-use, direct calls, call/return composition, field flow, dynamic dispatch) and per-rule maturity, activation source, status, observation count, and limitations. Zero Evidence never erases the observed denominator.
+- **`baseline_comparison`**: maps every current/previous Issue ID to `new`, `unchanged`, `updated` (same ID, changed fingerprint), `absent`, or `unknown` (with optional reason when scope, config/policy, rule semantics, analysis set, or coverage changed). Requires matching producer name, identity scheme, and workspace identity; producer version and unrelated analyses may differ.

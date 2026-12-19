@@ -5,7 +5,7 @@
 <h1 align="center">Reforge</h1>
 
 <p align="center">
-  Find structural drift before it becomes the next refactor.
+  Local static analyzer for repository-level structural risk, duplication, and architecture drift.
 </p>
 
 <p align="center">
@@ -15,150 +15,65 @@
   <a href="https://lylemi.github.io/Reforge/"><img alt="Documentation" src="https://img.shields.io/badge/docs-read-1556ad"></a>
 </p>
 
-Reforge is a local CLI for repository-level code review. It finds duplicated
-implementations, oversized responsibilities, dependency tangles, and
-architecture drift—including patterns introduced gradually by coding agents.
-
-Every finding identifies its rule and relevant source locations, with
-measurements or a value-flow witness when the rule produces them. Coverage
-records what Reforge could and could not analyze. Reforge does not upload source
-code, assign a health score, or claim that a finding is a bug.
+Reforge runs offline over a repository and emits evidence-backed `Issue` records (rule ID, locations, measurements, and optional exact Dataflow witnesses) alongside explicit `Coverage` receipts. No source upload, health score, severity ranking, or defect claims.
 
 <p align="center">
-  <a href="https://lylemi.github.io/Reforge/playground/"><strong>Try the agent-code Playground →</strong></a>
+  <a href="https://lylemi.github.io/Reforge/playground/"><strong>Agent-code Playground →</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://lylemi.github.io/Reforge/sample/"><strong>Open an example report →</strong></a>
+  <a href="https://lylemi.github.io/Reforge/sample/"><strong>Example report →</strong></a>
 </p>
 
 ## Quick start
 
-Install the latest release on Linux or macOS:
-
 ```sh
+# Linux / macOS release binary + skill (Windows/pinned: docs/user-guide.md#install)
 curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.sh | sh
-```
-
-Or install only the CLI from crates.io:
-
-```sh
+# Or CLI only from crates.io
 cargo install reforge-cli --locked
-```
 
-Then analyze a repository:
-
-```sh
-reforge analyze .
-```
-
-With no configuration, the CLI runs Codebase analysis with four preview
-advisories: large files, long functions, dependency cycles, and similar
-functions. They are review prompts, not CI failures. Create a versioned starter
-configuration to tune or disable them:
-
-```sh
-reforge init
+reforge analyze .                                              # 4 default Codebase preview rules
+reforge init                                                   # generate reforge.toml
 reforge analyze . --output html --output-file reforge-report.html
 ```
 
-Windows PowerShell and pinned-version installation are covered in the
-[installation guide](https://lylemi.github.io/Reforge/user-guide.html#install).
+## Scope & findings
 
-## Pick and clean comments
-
-Review comments in common programming and configuration languages with context and protection reasons, then preview or
-apply explicitly selected removals:
-
-```sh
-reforge comments pick . --candidates
-reforge comments clean . --text 'your code here'
-reforge comments clean . --text 'your code here' --apply
-# Remove every comment in scope, including protected comments:
-reforge comments clean . --all --apply
-```
-
-Clean defaults to a diff. Documentation, recognized tool directives, licenses
-and safety/debt notes are protected unless `--all` is explicitly selected. Saved plans validate file hashes before
-application. See the [comment guide](docs/comments.md) for selectors, scope,
-encoding preservation and limitations.
-
-## What it finds
-
-| Area | Examples |
+| Area | Signals |
 | --- | --- |
-| Responsibilities | Large files, long or complex functions, deep nesting, broad public surfaces |
+| Responsibilities | Oversized files/types/directories, long/complex functions, deep nesting, broad public surfaces |
 | Duplication | Similar functions, repeated literals, repeated test setup, overlapping type shapes |
-| Architecture drift | Dependency cycles, generic buckets, parallel implementations, boundary bypasses |
-| Repository consistency | Naming drift, stale compatibility paths, TODO/FIXME clusters |
+| Architecture drift | Dependency cycles/hubs, generic buckets, parallel implementations, boundary bypasses |
+| Consistency & guards | Naming/vocabulary drift, stale compatibility paths, debt markers, comment hygiene, anti-gaming |
 
-Codebase analysis supports Rust, JavaScript, TypeScript/TSX, Vue, Python, Go,
-Java, C#, Kotlin, PHP, Ruby, Bash, and PowerShell. Dependency rules also
-recognize C and C++.
-
-## What a finding contains
+**Codebase languages:** Rust, JS/TS/TSX, Vue, Python, Go, Java, C#, Kotlin, PHP, Ruby, Bash, PowerShell (+ C/C++ dependency graph).
 
 ```text
 Implementation duplication: 3 related items
-
   Rule:        reforge.codebase.shadowed_abstraction
-  Locations:   forms/legacy_email_validator.py:1
-               forms/signup_email_validator.py:1
-               shared/email_validator.py:1
+  Locations:   forms/legacy_email_validator.py:1, forms/signup_email_validator.py:1, shared/email_validator.py:1
   Measurement: group size 3 (threshold 3)
   Guidance:    Consolidate shared behavior or make separate variants explicit.
 ```
 
-The evidence makes a finding inspectable; it does not decide the refactor for
-you. An empty report is meaningful only for the languages, capabilities, and
-rules marked as observed in Coverage.
-
-## Automate review
-
-Export JSON or SARIF for CI and code-scanning integrations:
+## Comment cleanup, CI gates & Dataflow
 
 ```sh
+# AST-based comment inventory & cleanup (protected comments kept unless --all; see docs/comments.md)
+reforge comments pick . --candidates
+reforge comments clean . --text 'your code here' [--apply | --all --apply]
+
+# Deterministic SARIF & opt-in Dataflow (alone or combined over one workspace index)
 reforge analyze . --output sarif --output-file reforge.sarif --reproducible
+reforge analyze . --analysis codebase --analysis dataflow --output json --reproducible
 ```
 
-All current core rules are preview and advisory-only. The `--gate` options apply
-only to rules that later satisfy Reforge's calibration contract, become stable,
-and are explicitly enforced. To opt into repository acceptance checks for preview
-findings, enable the rules and select them explicitly with repeatable
-`--gate-rule` options. Selected-rule coverage must be complete; see the
-[gate guide](docs/user-guide.md#explicit-repository-acceptance-rules).
+Core rules are `preview` advisories; `--gate` targets enforced `stable` rules, while repeatable `--gate-rule <id>` gates selected enabled preview rules ([gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/dataflow.md](docs/dataflow.md) for Dataflow policies and coverage limits.
 
-## Advanced Dataflow analysis
+## Documentation & validation
 
-Dataflow is opt-in and intended for exact value-path and declared-boundary
-inspection:
+- [User guide](https://lylemi.github.io/Reforge/user-guide.html) · [Codebase analysis](docs/analyses.md) · [Rule reference](docs/rule-cards.md) · [Configuration](docs/configuration.md) · [Contributing](docs/contributing.md)
 
 ```sh
-reforge analyze . --analysis dataflow --output json --reproducible
-reforge analyze . --analysis codebase --analysis dataflow --reproducible
-```
-
-See the [Dataflow guide](docs/dataflow.md) for its configuration and coverage
-limits.
-
-## Documentation
-
-- [User guide](https://lylemi.github.io/Reforge/user-guide.html)
-- [Codebase analysis](docs/analyses.md)
-- [Rule reference](docs/rule-cards.md)
-- [Configuration reference](docs/configuration.md)
-- [Contributing](docs/contributing.md)
-
-## Development
-
-Reforge is a Rust 2024 workspace. Run the complete validation gate with:
-
-```sh
-scripts/check-ci.sh
-```
-
-Or run the core checks directly:
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-targets --all-features
+scripts/check-ci.sh   # full CI gate, or core Rust checks directly:
+cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets --all-features -- -D warnings && cargo test --locked --workspace --all-targets --all-features
 ```
