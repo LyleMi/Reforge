@@ -17,11 +17,7 @@
     "jsx": "react-jsx"
   },
   "include": [
-    "src/main.tsx",
-    "src/reportApp.tsx",
-    "src/reportModel.ts",
-    "src/reportTypes.ts",
-    "src/vite-env.d.ts",
-    "test/reportModel.test.ts"
+    "src",
+    "test"
   ]
 }

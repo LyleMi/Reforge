@@ -46,28 +46,26 @@ try {
         throw "Downloaded binary reports '$actualVersion', expected 'reforge $expectedVersion'"
     }
 
-    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-    $binaryStage = Join-Path $BinDir (".reforge." + [guid]::NewGuid().ToString("N") + ".tmp")
-    Copy-Item $binary $binaryStage
-    Move-Item -Force $binaryStage (Join-Path $BinDir "reforge.exe")
+    function Install-FileAtomic($Source, $Destination) {
+        $dir = Split-Path -Parent $Destination
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        $stage = Join-Path $dir ("." + (Split-Path -Leaf $Destination) + "." + [guid]::NewGuid().ToString("N") + ".tmp")
+        Copy-Item $Source $stage
+        Move-Item -Force $stage $Destination
+    }
+
+    Install-FileAtomic $binary (Join-Path $BinDir "reforge.exe")
 
     if (-not $SkipSkill) {
         $skillSource = Join-Path $unpacked "skills\reforge-analyze"
         if (-not (Test-Path (Join-Path $skillSource "SKILL.md") -PathType Leaf)) { throw "Release archive does not contain reforge-analyze" }
         $codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
         $skillRoot = Join-Path $codexRoot "skills\reforge-analyze"
-        New-Item -ItemType Directory -Force -Path $skillRoot | Out-Null
-        $skillStage = Join-Path $skillRoot (".SKILL.md." + [guid]::NewGuid().ToString("N") + ".tmp")
-        Copy-Item (Join-Path $skillSource "SKILL.md") $skillStage
-        Move-Item -Force $skillStage (Join-Path $skillRoot "SKILL.md")
+        Install-FileAtomic (Join-Path $skillSource "SKILL.md") (Join-Path $skillRoot "SKILL.md")
         $agents = Join-Path $skillSource "agents"
         if (Test-Path $agents -PathType Container) {
-            $agentTarget = Join-Path $skillRoot "agents"
-            New-Item -ItemType Directory -Force -Path $agentTarget | Out-Null
             Get-ChildItem $agents -File | ForEach-Object {
-                $stage = Join-Path $agentTarget ("." + $_.Name + "." + [guid]::NewGuid().ToString("N") + ".tmp")
-                Copy-Item $_.FullName $stage
-                Move-Item -Force $stage (Join-Path $agentTarget $_.Name)
+                Install-FileAtomic $_.FullName (Join-Path $skillRoot "agents\$($_.Name)")
             }
         }
     }

@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { normalizeLocale, resolveLocale, translatedLabel } from "../src/locale";
-import { subjectLabel, validateReport } from "../src/reportModel";
-import type { Report } from "../src/reportTypes";
+import {
+  EMPTY_FILTERS,
+  filterAndSortIssues,
+  indexIssues,
+  subjectLabel,
+  validateReport,
+} from "../src/reportModel";
+import type { Issue, Report } from "../src/reportTypes";
 
 const report = (overrides: Partial<Report> = {}): Report => ({
   schema_version: 27,
@@ -15,10 +21,31 @@ const report = (overrides: Partial<Report> = {}): Report => ({
   ...overrides,
 });
 
+const sampleIssue = (overrides: Partial<Issue> = {}): Issue => ({
+  id: "ri7-sample",
+  kind: "advisory",
+  content_fingerprint: "rc7-sample",
+  analysis: "codebase",
+  family: "reforge.codebase.responsibility_decomposition",
+  subject: { kind: "file", entity: { key: "file:src/lib.rs", path: "src/lib.rs" } },
+  title: "Large file",
+  guidance: "Split responsibilities into focused modules.",
+  evidence: [{
+    id: "re7-sample",
+    rule: "reforge.codebase.large_file",
+    message: "file exceeds threshold",
+    locations: [{ path: "src/lib.rs", line: 1 }],
+    measurements: [{ name: "file.loc", value: 700, threshold: 600, unit: "lines" }],
+  }],
+  ...overrides,
+});
+
 describe("report locale", () => {
-  it("normalizes supported Chinese locale forms", () => {
+  it("normalizes supported Chinese and English locale forms", () => {
     expect(normalizeLocale("zh")).toBe("zh-CN");
     expect(normalizeLocale("zh-CN")).toBe("zh-CN");
+    expect(normalizeLocale("zh-Hans-SG")).toBe("zh-CN");
+    expect(normalizeLocale("en-US")).toBe("en");
     expect(normalizeLocale("fr")).toBeUndefined();
   });
 
@@ -35,35 +62,86 @@ describe("report locale", () => {
 });
 
 describe("schema 27 report model", () => {
-  it("accepts compact schema 27 and rejects old or transitional reports", () => {
+  it("accepts compact schema 27 and rejects old, incomplete, or transitional reports", () => {
     expect(validateReport(report()).schema_version).toBe(27);
     expect(() => validateReport({ schema_version: 26 })).toThrow(/requires schema 27/);
     expect(() => validateReport({ ...report(), extensions: {} })).toThrow(/must not contain extensions/);
+    expect(() => validateReport({ ...report(), summary: undefined })).toThrow(/envelope is incomplete/);
+    expect(() => validateReport({ ...report(), suppression: undefined })).toThrow(/envelope is incomplete/);
   });
-  it("renders canonical subjects", () => {
+
+  it("renders canonical subjects in English and Chinese", () => {
+    expect(subjectLabel({ kind: "repository" }, "en")).toBe("repository");
+    expect(subjectLabel({ kind: "repository" }, "zh-CN")).toBe("仓库");
     expect(subjectLabel({ kind: "symbol", entity: { key: "rust:function:run", path: "src/lib.rs", symbol: "run" } })).toBe("run in src/lib.rs");
+    expect(subjectLabel({ kind: "symbol", entity: { key: "rust:function:run", path: "src/lib.rs", symbol: "run" } }, "zh-CN")).toBe("src/lib.rs 中的 run");
     expect(subjectLabel({ kind: "group", members: [{ key: "a", path: "a" }, { key: "b", path: "b" }] })).toBe("2 related items");
+    expect(subjectLabel({ kind: "group", members: [{ key: "a", path: "a" }, { key: "b", path: "b" }] }, "zh-CN")).toBe("2 个相关项");
   });
-  it("rejects non-numeric measurements", () => {
-    const invalid = {
-      ...report(),
-      issues: [{
-        id: "ri7-test",
-        kind: "advisory",
-        content_fingerprint: "rc7-test",
-        analysis: "codebase",
-        family: "reforge.codebase.large_file",
-        subject: { kind: "file", entity: { key: "file", path: "src/lib.rs" } },
-        title: "Large file",
-        guidance: "Split it",
+
+  it("rejects non-numeric and non-finite measurements", () => {
+    const invalid = report({
+      issues: [sampleIssue({
         evidence: [{
           id: "re7-test",
           rule: "reforge.codebase.large_file",
           message: "large",
-          measurements: [{ name: "file.loc", value: "700", unit: "lines" }],
+          measurements: [{ name: "file.loc", value: "700" as unknown as number, unit: "lines" }],
         }],
-      }],
-    };
+      })],
+    });
     expect(() => validateReport(invalid)).toThrow(/JSON numbers/);
+
+    const infinite = report({
+      issues: [sampleIssue({
+        evidence: [{
+          id: "re7-inf",
+          rule: "reforge.codebase.large_file",
+          message: "large",
+          measurements: [{ name: "file.loc", value: Number.POSITIVE_INFINITY, unit: "lines" }],
+        }],
+      })],
+    });
+    expect(() => validateReport(infinite)).toThrow(/JSON numbers/);
+  });
+
+  it("indexes, filters, and sorts issues without matching raw JSON keys", () => {
+    const policy = sampleIssue({
+      id: "ri7-policy",
+      kind: "policy",
+      title: "Boundary bypass",
+      evidence: [{ id: "re7-p", rule: "reforge.codebase.architecture_contract", message: "forbids direct db import" }],
+    });
+    const newAdvisory = sampleIssue({ id: "ri7-new", title: "Long function" });
+    const unchangedAdvisory = sampleIssue({ id: "ri7-old", title: "Repeated literal" });
+    const full = report({
+      coverage: {
+        codebase: {
+          status: "observed",
+          scanned_files: 3,
+          rules: {
+            "reforge.codebase.architecture_contract": { status: "observed", maturity: "stable", enabled_source: "enforce" },
+            "reforge.codebase.large_file": { status: "observed", maturity: "preview", enabled_source: "enable" },
+          },
+        },
+      },
+      issues: [unchangedAdvisory, newAdvisory, policy],
+      baseline_comparison: {
+        issues: {
+          "ri7-policy": { state: "unchanged" },
+          "ri7-new": { state: "new" },
+          "ri7-old": { state: "unchanged" },
+        },
+      },
+    });
+
+    const indexed = indexIssues(full);
+    const ordered = filterAndSortIssues(indexed, EMPTY_FILTERS, "en");
+    expect(ordered.map(item => item.issue.id)).toEqual(["ri7-policy", "ri7-new", "ri7-old"]);
+
+    expect(filterAndSortIssues(indexed, { ...EMPTY_FILTERS, query: "content_fingerprint" }, "en")).toEqual([]);
+    expect(filterAndSortIssues(indexed, { ...EMPTY_FILTERS, query: "direct db" }, "en").map(item => item.issue.id)).toEqual(["ri7-policy"]);
+    expect(filterAndSortIssues(indexed, { ...EMPTY_FILTERS, maturity: "stable" }, "en").map(item => item.issue.id)).toEqual(["ri7-policy"]);
+    expect(filterAndSortIssues(indexed, { ...EMPTY_FILTERS, baseline: "new" }, "en").map(item => item.issue.id)).toEqual(["ri7-new"]);
   });
 });

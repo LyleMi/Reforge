@@ -59,7 +59,6 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$agent" in codex|claude|gemini|opencode|codebuddy|cursor|generic|all) ;; *) echo "Unsupported agent: $agent" >&2; exit 2;; esac
-requested_agent=$agent
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 repo_root=$(CDPATH= cd "$script_dir/.." && pwd -P)
 codex_root=${CODEX_HOME:-${HOME:?HOME is required}/.codex}
@@ -212,29 +211,19 @@ portable_agent_instruction_path() {
     esac
 }
 
-global_agent_skills_path() {
-    case "$1" in
-        claude|opencode|codebuddy|generic|codex) printf '%s\n' "$2/skills" ;;
-        gemini|cursor) printf '\n' ;;
-    esac
-}
-
-project_agent_skills_path() {
-    case "$1" in
-        claude) printf '%s\n' "$2/.claude/skills" ;;
-        opencode) printf '%s\n' "$2/.opencode/skills" ;;
-        codebuddy) printf '%s\n' "$2/.codebuddy/skills" ;;
-        generic|codex) printf '%s\n' "$2/.agents/skills" ;;
-        gemini|cursor) printf '\n' ;;
-    esac
-}
-
 portable_agent_skills_path() {
-    if [ -n "$project_dir" ]; then
-        project_agent_skills_path "$1" "$2"
-    else
-        global_agent_skills_path "$1" "$2"
-    fi
+    case "$1" in
+        gemini|cursor) printf '\n' ;;
+        claude|opencode|codebuddy|generic|codex)
+            if [ -z "$project_dir" ]; then
+                printf '%s\n' "$2/skills"
+            elif [ "$1" = "generic" ] || [ "$1" = "codex" ]; then
+                printf '%s\n' "$2/.agents/skills"
+            else
+                printf '%s\n' "$2/.$1/skills"
+            fi
+            ;;
+    esac
 }
 
 install_portable_agent() {
@@ -265,7 +254,7 @@ install_portable_agent() {
 
 if [ "$agent" = all ]; then
     for portable_agent in claude codex gemini opencode codebuddy cursor generic; do
-        agent=$portable_agent root_dir="" install_portable_agent "$portable_agent"
+        root_dir="" install_portable_agent "$portable_agent"
     done
 elif [ "$agent" != codex ] || [ -n "$project_dir" ]; then
     install_portable_agent "$agent"

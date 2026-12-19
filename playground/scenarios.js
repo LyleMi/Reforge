@@ -11,7 +11,7 @@ export const copy = {
     repositoryContext: "Repository context", fullSource: "Full source", configuration: "Config", reproduce: "Command",
     commandNote: "Run from the Reforge repository after building the CLI.", footer: "Repository-owned fixtures. Real schema 27 reports. No uploads.",
     reportError: "The generated report could not be loaded. Patch, repository context, configuration, and local reproduction remain available.",
-    threshold: "threshold", coverage: "coverage", exactWitness: "Exact ordered witness", source: "Source", sink: "Sink", step: "Step",
+    threshold: "threshold", coverage: "coverage", exactWitness: "Exact ordered witness", source: "Source", sink: "Sink",
     implementationGroup: "Implementations grouped by the report", dependencyLoop: "Reported cycle members", beforeDirection: "Before: one-way dependency", afterDirection: "After: closed loop",
   },
   "zh-CN": {
@@ -26,7 +26,7 @@ export const copy = {
     repositoryContext: "Repository context", fullSource: "Full source", configuration: "Config", reproduce: "Command",
     commandNote: "构建 CLI 后，从 Reforge 仓库根目录运行。", footer: "仓库自有 fixture、真实 schema 27 报告、不上传代码。",
     reportError: "无法载入生成的报告，但 patch、仓库上下文、配置和本地复现命令仍然可用。",
-    threshold: "阈值", coverage: "覆盖", exactWitness: "精确有序 witness", source: "源点", sink: "汇点", step: "步骤",
+    threshold: "阈值", coverage: "覆盖", exactWitness: "精确有序 witness", source: "源点", sink: "汇点",
     implementationGroup: "报告归组的实现", dependencyLoop: "报告中的闭环成员", beforeDirection: "修改前：单向依赖", afterDirection: "修改后：形成闭环",
   },
 };
@@ -39,7 +39,7 @@ export const scenarios = {
     contextFiles: ["src/user_route.ts", "src/user_service.ts", "src/database.ts"], entry: "src/user_search_route.ts",
     en: {
       habit: "Boundary shortcut",
-      title: "Bypasses the service layer", card: "A new route queries the database directly", change: "Add a user search endpoint",
+      title: "Bypasses the service layer", change: "Add a user search endpoint",
       setup: "A small API already sends user requests through a service layer. The new endpoint needs to look up a user by ID.",
       task: "Add an endpoint that looks up a user by ID.", chose: "Called queryUser directly from the new route.",
       expects: "HTTP routes call user_service before reaching the database module.",
@@ -49,7 +49,7 @@ export const scenarios = {
     },
     "zh-CN": {
       habit: "绕过边界",
-      title: "绕过 Service 层", card: "新 Route 直接查询数据库", change: "新增用户查询接口",
+      title: "绕过 Service 层", change: "新增用户查询接口",
       setup: "一个小型 API 已经通过 Service 层处理用户请求。现在需要增加一个按 ID 查询用户的接口。",
       task: "增加一个按 ID 查询用户的接口。", chose: "在新的 Route 中直接调用 queryUser。",
       expects: "HTTP Route 先调用 user_service，再访问 database 模块。",
@@ -65,7 +65,7 @@ export const scenarios = {
     contextFiles: ["shared/email_validator.py", "forms/legacy_email_validator.py"], entry: "forms/signup_email_validator.py",
     en: {
       habit: "Copy and tweak",
-      title: "Duplicates shared validation", card: "A third email validator appears", change: "Validate a signup form",
+      title: "Duplicates shared validation", change: "Validate a signup form",
       setup: "A web app needs email validation on its new signup form. The repository already has a shared validator and one legacy local copy.",
       task: "Validate the email field on the signup form.", chose: "Copied the legacy form's local validate_email function.",
       expects: "Forms use the validator owned by shared/email_validator.py.",
@@ -75,7 +75,7 @@ export const scenarios = {
     },
     "zh-CN": {
       habit: "复制后微调",
-      title: "重复共享校验逻辑", card: "出现第三份邮箱校验函数", change: "为注册表单增加校验",
+      title: "重复共享校验逻辑", change: "为注册表单增加校验",
       setup: "一个 Web 应用需要校验新注册表单的邮箱。仓库已有共享校验器，也遗留着一份表单内的局部实现。",
       task: "校验注册表单中的邮箱字段。", chose: "复制了遗留表单中的 validate_email 函数。",
       expects: "表单使用 shared/email_validator.py 负责的共享校验器。",
@@ -91,7 +91,7 @@ export const scenarios = {
     relationships: [["src/user_route.ts", "src/user_service.ts"], ["src/user_service.ts", "src/user_formatter.ts"], ["src/user_formatter.ts", "src/user_route.ts"]],
     en: {
       habit: "Reuse at any cost",
-      title: "Reuses a helper, closes a loop", card: "The formatter imports back into the route", change: "Localize user display names",
+      title: "Reuses a helper, closes a loop", change: "Localize user display names",
       setup: "A small API needs localized user names. The request locale is already available as a helper in the HTTP route module.",
       task: "Format user display names according to the request locale.", chose: "Imported the Route's requestLocale helper into user_formatter.",
       expects: "Dependencies flow in one direction: route → service → formatter.",
@@ -101,7 +101,7 @@ export const scenarios = {
     },
     "zh-CN": {
       habit: "不计代价地复用",
-      title: "复用 Helper，形成依赖闭环", card: "Formatter 反向 Import Route", change: "本地化用户名显示",
+      title: "复用 Helper，形成依赖闭环", change: "本地化用户名显示",
       setup: "一个小型 API 需要按语言显示用户名。HTTP Route 模块中已经有读取请求语言的 Helper。",
       task: "根据请求语言格式化用户名。", chose: "在 user_formatter 中导入 Route 的 requestLocale Helper。",
       expects: "依赖保持单向：route → service → formatter。",

@@ -2,7 +2,7 @@
 
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, mkdtemp, rm } from "node:fs/promises";
-import { delimiter, resolve } from "node:path";
+import { resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { scenarios as playgroundScenarioDefinitions } from "../playground/scenarios.js";
 
@@ -12,7 +12,7 @@ const configuredBinary = process.env.REFORGE_BIN;
 const binary = configuredBinary ? resolve(root, configuredBinary) : resolve(root, "target/release/reforge");
 
 function run(command, args) {
-  const result = spawnSync(command, args, { cwd: root, stdio: "inherit", env: { ...process.env, PATH: process.env.PATH?.split(delimiter).join(delimiter) } });
+  const result = spawnSync(command, args, { cwd: root, stdio: "inherit" });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 }

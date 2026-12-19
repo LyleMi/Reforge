@@ -96,29 +96,30 @@ actual_version=$($tmp_dir/unpacked/reforge --version)
     exit 1
 }
 
-mkdir -p "$bin_dir"
-binary_stage="$bin_dir/.reforge.$$.tmp"
-cp "$tmp_dir/unpacked/reforge" "$binary_stage"
-chmod +x "$binary_stage"
-mv -f "$binary_stage" "$bin_dir/reforge"
+install_atomic_file() {
+    src=$1
+    dst=$2
+    mode=${3:-}
+    dir=$(dirname "$dst")
+    mkdir -p "$dir"
+    stage="$dir/.$(basename "$dst").$$.tmp"
+    cp "$src" "$stage"
+    [ -z "$mode" ] || chmod "$mode" "$stage"
+    mv -f "$stage" "$dst"
+}
+
+install_atomic_file "$tmp_dir/unpacked/reforge" "$bin_dir/reforge" +x
 
 if [ "$skip_skill" -eq 0 ]; then
     skill_source="$tmp_dir/unpacked/skills/reforge-analyze"
     [ -f "$skill_source/SKILL.md" ] || { printf '%s\n' "error: release archive does not contain reforge-analyze" >&2; exit 1; }
     codex_root=${CODEX_HOME:-"$HOME/.codex"}
     skill_root="$codex_root/skills/reforge-analyze"
-    mkdir -p "$skill_root"
-    skill_stage="$skill_root/.SKILL.md.$$.tmp"
-    cp "$skill_source/SKILL.md" "$skill_stage"
-    mv -f "$skill_stage" "$skill_root/SKILL.md"
+    install_atomic_file "$skill_source/SKILL.md" "$skill_root/SKILL.md"
     if [ -d "$skill_source/agents" ]; then
-        mkdir -p "$skill_root/agents"
         for source in "$skill_source"/agents/*; do
             [ -f "$source" ] || continue
-            name=${source##*/}
-            agent_stage="$skill_root/agents/.$name.$$.tmp"
-            cp "$source" "$agent_stage"
-            mv -f "$agent_stage" "$skill_root/agents/$name"
+            install_atomic_file "$source" "$skill_root/agents/${source##*/}"
         done
     fi
 fi
