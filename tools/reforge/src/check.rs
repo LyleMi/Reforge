@@ -3,17 +3,31 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::{Args, ValueEnum};
-use reforge_engine::api::{self, AnalyzeOptions, Config};
+use reforge_engine::api::{self, AnalyzeOptions};
 use reforge_schema::Report;
 
-use super::{AnalysisArg, apply_override, attach_baseline, load_config, validate_config};
+use super::{
+    AnalysisArg, ScopeArgs, apply_override, attach_baseline, load_config, validate_config,
+    write_text_output,
+};
 
 mod filter;
 mod git_diff;
+mod guards;
 mod hints;
 mod ratchets;
 
 pub(super) const SURFACE_RATCHET_RULE: &str = "reforge.architecture.surface_ratchet";
+pub(super) const CONFIG_TAMPERING_RULE: &str = "reforge.anti_gaming.config_tampering";
+pub(super) const TEST_WEAKENING_RULE: &str = "reforge.anti_gaming.test_weakening";
+pub(super) const COVERAGE_REGRESSION_RULE: &str = "reforge.anti_gaming.coverage_regression";
+
+const CHECK_LOCAL_RULES: &[&str] = &[
+    SURFACE_RATCHET_RULE,
+    CONFIG_TAMPERING_RULE,
+    TEST_WEAKENING_RULE,
+    COVERAGE_REGRESSION_RULE,
+];
 
 pub(super) const SHARED_REUSE_RULES: &[&str] = &[
     "reforge.codebase.shadowed_abstraction",
@@ -27,6 +41,14 @@ pub(super) const SHARED_REUSE_RULES: &[&str] = &[
     "reforge.codebase.vocabulary_drift",
     "reforge.codebase.split_resource_ownership",
     "reforge.dataflow.adapter_flow_bypass",
+];
+
+pub(super) const FILE_GROWTH_RULES: &[&str] = &[
+    "reforge.codebase.large_file",
+    "reforge.codebase.large_public_surface",
+    "reforge.codebase.import_heavy_file",
+    "reforge.codebase.function_proliferation",
+    "reforge.codebase.low_module_cohesion",
 ];
 
 const DEFAULT_CHECK_RULES: &[&str] = &[
@@ -55,8 +77,8 @@ enum CheckFormat {
 
 #[derive(Debug, Args)]
 pub(super) struct CheckCommand {
-    #[arg(default_value = ".")]
-    path: PathBuf,
+    #[command(flatten)]
+    scope: ScopeArgs,
     /// Git ref or range to diff against (for example HEAD~1 or main...HEAD).
     #[arg(long, conflicts_with_all = ["staged", "files"])]
     diff: Option<String>,
@@ -69,8 +91,6 @@ pub(super) struct CheckCommand {
     /// Select a core analysis. Repeat to combine analyses.
     #[arg(long, value_enum)]
     analysis: Vec<AnalysisArg>,
-    #[arg(long)]
-    config: Option<PathBuf>,
     /// Override a nested configuration key. Repeat as needed.
     #[arg(long = "set", value_name = "KEY=VALUE")]
     overrides: Vec<String>,
@@ -83,28 +103,20 @@ pub(super) struct CheckCommand {
     /// Report findings without exiting non-zero.
     #[arg(long)]
     advisory: bool,
+    /// Allow weakening edits to reforge.toml (suppressions, ignore-paths, thresholds, or rules).
+    #[arg(long)]
+    allow_config_changes: bool,
     #[arg(long, value_enum, default_value_t = CheckFormat::Human)]
     output: CheckFormat,
     #[arg(long)]
     output_file: Option<PathBuf>,
     #[arg(long)]
     reproducible: bool,
-    #[arg(long)]
-    include_hidden: bool,
-    #[arg(long)]
-    include_generated: bool,
-    #[arg(long)]
-    no_gitignore: bool,
-    #[arg(long)]
-    exclude_tests: bool,
-    /// Exclude a root-relative path or glob. Repeat as needed; quote shell patterns.
-    #[arg(long = "ignore-path")]
-    ignore_paths: Vec<String>,
 }
 
 pub(super) fn run(command: CheckCommand) -> Result<()> {
     let scope = git_diff::collect_diff_scope(
-        &command.path,
+        &command.scope.path,
         command.diff.as_deref(),
         command.staged,
         &command.files,
@@ -135,8 +147,24 @@ pub(super) fn run(command: CheckCommand) -> Result<()> {
         &config_value,
         &scope,
         &command.rules,
-        &command.ignore_paths,
+        &command.scope.ignore_paths,
     )?);
+    findings.extend(guards::evaluate_diff_guards(&guards::GuardContext {
+        root: &command.scope.path,
+        config_path: command.scope.config.as_deref(),
+        config: &config_value,
+        scope: &scope,
+        selected_rules: &command.rules,
+        cli_ignore_paths: &command.scope.ignore_paths,
+        allow_config_changes: command.allow_config_changes,
+    })?);
+    if let Some(base) = baseline.as_ref() {
+        findings.extend(guards::evaluate_baseline_guards(
+            &report,
+            base,
+            &command.rules,
+        ));
+    }
     let finding_count = findings.len();
     let unknown_count = filtered.unknown_baseline.len();
     let failed = finding_count > 0 || unknown_count > 0;
@@ -165,7 +193,8 @@ pub(super) fn run(command: CheckCommand) -> Result<()> {
 }
 
 fn prepare_check_config(command: &CheckCommand) -> Result<toml::Value> {
-    let (config_path, mut config_value) = load_config(command.config.as_deref(), &command.path)?;
+    let (config_path, mut config_value) =
+        load_config(command.scope.config.as_deref(), &command.scope.path)?;
     if command.baseline.is_none() && command.rules.is_empty() {
         if config_path.is_none() {
             apply_default_check_rules(&mut config_value);
@@ -234,7 +263,7 @@ fn apply_default_check_rules(config: &mut toml::Value) {
 fn apply_explicit_rules(config: &mut toml::Value, rules: &[String]) {
     let selected = rules
         .iter()
-        .filter(|rule| rule.as_str() != SURFACE_RATCHET_RULE)
+        .filter(|rule| !CHECK_LOCAL_RULES.contains(&rule.as_str()))
         .cloned()
         .collect::<BTreeSet<_>>();
     set_rule_array(config, "enable", selected.iter().cloned());
@@ -256,19 +285,11 @@ fn set_rule_array(config: &mut toml::Value, field: &str, values: impl IntoIterat
 }
 
 fn execute_check_analysis(command: &CheckCommand, config_value: &toml::Value) -> Result<Report> {
-    let mut config = Config::parse_toml(&toml::to_string(config_value)?)?;
-    if !command.analysis.is_empty() {
-        config.set_enabled(command.analysis.iter().copied().map(Into::into).collect())?;
-    }
-    config.apply_scope_overrides(
-        command.include_hidden,
-        command.include_generated,
-        command.no_gitignore,
-        command.exclude_tests,
-        &command.ignore_paths,
-    );
+    let config = command
+        .scope
+        .engine_config_with_analyses(config_value, &command.analysis)?;
     api::analyze(&AnalyzeOptions {
-        root: command.path.clone(),
+        root: command.scope.path.clone(),
         config,
         reproducible: command.reproducible,
         metrics_output: None,
@@ -282,15 +303,5 @@ fn emit_output(command: &CheckCommand, output: &hints::CheckOutput) -> Result<()
         CheckFormat::Human => format!("{}\n", hints::render_human(output)),
         CheckFormat::Json => format!("{}\n", serde_json::to_string_pretty(output)?),
     };
-    if let Some(path) = &command.output_file {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, rendered)?;
-    } else {
-        print!("{rendered}");
-    }
-    Ok(())
+    write_text_output(command.output_file.as_deref(), &rendered)
 }

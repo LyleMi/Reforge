@@ -39,6 +39,7 @@ pub(super) struct ChangedFile {
     pub(super) net_lines: isize,
     pub(super) ranges: Vec<LineRange>,
     pub(super) added_lines: Vec<(usize, String)>,
+    pub(super) removed_lines: Vec<String>,
     pub(super) has_hunk_data: bool,
 }
 
@@ -76,16 +77,43 @@ impl DiffScope {
         self.files.keys().cloned().collect()
     }
 
-    pub(super) fn has_new_file_in_dir(&self, dir_path: &str) -> bool {
+    pub(super) fn has_file_in_dir(&self, dir_path: &str, new_only: bool) -> bool {
         let dir = normalize_rel_path(dir_path);
         self.files.values().any(|file| {
-            file.is_new
+            (!new_only || file.is_new)
                 && (dir == "."
                     || dir.is_empty()
                     || file.path.starts_with(&format!("{dir}/"))
                     || file.path == dir)
         })
     }
+
+    pub(super) fn has_new_file_in_dir(&self, dir_path: &str) -> bool {
+        self.has_file_in_dir(dir_path, true)
+    }
+}
+
+impl ChangedFile {
+    fn empty(path: String, is_new: bool) -> Self {
+        Self {
+            path,
+            is_new,
+            net_lines: 0,
+            ranges: Vec::new(),
+            added_lines: Vec::new(),
+            removed_lines: Vec::new(),
+            has_hunk_data: false,
+        }
+    }
+}
+
+fn read_numbered_lines(path: &Path) -> Vec<(usize, String)> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line.to_string()))
+        .collect()
 }
 
 struct GitDiffPlan<'a> {
@@ -99,33 +127,23 @@ fn select_git_diff_plan<'a>(
     diff_ref: Option<&'a str>,
     staged: bool,
 ) -> GitDiffPlan<'a> {
+    let mut args = vec!["diff", "--unified=0", "--no-color", "--diff-filter=ACMR"];
     if staged {
+        args.insert(1, "--cached");
         return GitDiffPlan {
             label: "staged".to_string(),
-            args: vec![
-                "diff",
-                "--cached",
-                "--unified=0",
-                "--no-color",
-                "--diff-filter=ACMR",
-            ],
+            args,
             include_untracked: false,
         };
     }
     if let Some(reference) = diff_ref {
+        args.push(reference);
         return GitDiffPlan {
             label: format!("diff:{reference}"),
-            args: vec![
-                "diff",
-                "--unified=0",
-                "--no-color",
-                "--diff-filter=ACMR",
-                reference,
-            ],
+            args,
             include_untracked: false,
         };
     }
-    let mut args = vec!["diff", "--unified=0", "--no-color", "--diff-filter=ACMR"];
     args.push(if git_has_head(git_root) {
         "HEAD"
     } else {
@@ -182,12 +200,7 @@ fn append_untracked_files(
         .filter(|line| !line.is_empty())
     {
         if let Some(rel) = strip_scan_prefix(trimmed, scan_relative) {
-            let content = std::fs::read_to_string(canonical_root.join(&rel)).unwrap_or_default();
-            let added_lines = content
-                .lines()
-                .enumerate()
-                .map(|(idx, line)| (idx + 1, line.to_string()))
-                .collect::<Vec<_>>();
+            let added_lines = read_numbered_lines(&canonical_root.join(&rel));
             let line_count = added_lines.len() as isize;
             files.entry(rel.clone()).or_insert(ChangedFile {
                 path: rel,
@@ -198,6 +211,7 @@ fn append_untracked_files(
                     end: (line_count.max(1)) as usize,
                 }],
                 added_lines,
+                removed_lines: Vec::new(),
                 has_hunk_data: true,
             });
         }
@@ -214,25 +228,9 @@ fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<Dif
         if rel.is_empty() {
             continue;
         }
-        let mut added_lines = Vec::new();
-        if let Ok(content) = std::fs::read_to_string(canonical_root.join(&rel)) {
-            added_lines = content
-                .lines()
-                .enumerate()
-                .map(|(idx, line)| (idx + 1, line.to_string()))
-                .collect();
-        }
-        files.insert(
-            rel.clone(),
-            ChangedFile {
-                path: rel,
-                is_new: false,
-                net_lines: 0,
-                ranges: Vec::new(),
-                added_lines,
-                has_hunk_data: false,
-            },
-        );
+        let mut entry = ChangedFile::empty(rel.clone(), false);
+        entry.added_lines = read_numbered_lines(&canonical_root.join(&rel));
+        files.insert(rel, entry);
     }
     Ok(DiffScope {
         source_label: "explicit-files".to_string(),
@@ -355,14 +353,9 @@ impl DiffParseState {
             .and_then(|path| strip_scan_prefix(&path, &self.scan_relative));
         self.next_new_line = 0;
         if let Some(key) = &self.current_key {
-            files.entry(key.clone()).or_insert_with(|| ChangedFile {
-                path: key.clone(),
-                is_new: false,
-                net_lines: 0,
-                ranges: Vec::new(),
-                added_lines: Vec::new(),
-                has_hunk_data: false,
-            });
+            files
+                .entry(key.clone())
+                .or_insert_with(|| ChangedFile::empty(key.clone(), false));
         }
     }
 
@@ -384,14 +377,9 @@ impl DiffParseState {
             }
             files.insert(new_rel.clone(), entry);
         } else {
-            files.entry(new_rel.clone()).or_insert_with(|| ChangedFile {
-                path: new_rel.clone(),
-                is_new,
-                net_lines: 0,
-                ranges: Vec::new(),
-                added_lines: Vec::new(),
-                has_hunk_data: false,
-            });
+            files
+                .entry(new_rel.clone())
+                .or_insert_with(|| ChangedFile::empty(new_rel.clone(), is_new));
         }
         self.current_key = Some(new_rel);
     }
@@ -425,6 +413,10 @@ impl DiffParseState {
             self.apply_hunk(hunk, entry);
             return;
         }
+        self.consume_hunk_diff_line(line, entry);
+    }
+
+    fn consume_hunk_diff_line(&mut self, line: &str, entry: &mut ChangedFile) {
         if self.next_new_line > 0
             && let Some(added) = line.strip_prefix('+')
             && !line.starts_with("+++ ")
@@ -433,6 +425,12 @@ impl DiffParseState {
                 .added_lines
                 .push((self.next_new_line, added.to_string()));
             self.next_new_line += 1;
+            return;
+        }
+        if let Some(removed) = line.strip_prefix('-')
+            && !line.starts_with("--- ")
+        {
+            entry.removed_lines.push(removed.to_string());
         }
     }
 

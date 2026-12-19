@@ -69,6 +69,39 @@ pub(super) struct CheckFinding {
     pub(super) measurements: Vec<Measurement>,
 }
 
+pub(super) struct LocalFinding<'a> {
+    pub(super) prefix: &'a str,
+    pub(super) rule: &'a str,
+    pub(super) family: &'a str,
+    pub(super) title_prefix: &'a str,
+    pub(super) kind: &'a str,
+    pub(super) path: &'a str,
+    pub(super) line: usize,
+    pub(super) message: String,
+    pub(super) action: &'a str,
+}
+
+impl CheckFinding {
+    pub(super) fn local(spec: LocalFinding<'_>) -> Self {
+        Self {
+            issue_id: format!("{}:{}:{}:{}", spec.prefix, spec.kind, spec.path, spec.line),
+            rule: spec.rule.to_string(),
+            family: spec.family.to_string(),
+            title: format!("{}: {}", spec.title_prefix, spec.kind),
+            message: spec.message,
+            changed_locations: vec![CheckLocation {
+                path: spec.path.to_string(),
+                line: Some(spec.line),
+                symbol: Some(spec.kind.to_string()),
+            }],
+            reuse_candidates: Vec::new(),
+            action_hint: spec.action.to_string(),
+            guidance: spec.action.to_string(),
+            measurements: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(super) struct UnknownBaselineEntry {
     pub(super) issue_id: String,
@@ -159,65 +192,51 @@ fn collect_locations(issue: &Issue) -> Vec<CheckLocation> {
             push_unique_location(&mut index, &mut out, from_schema_location(location));
         }
         if let Some(witness) = &evidence.witness {
-            push_unique_location(
-                &mut index,
-                &mut out,
-                CheckLocation {
-                    path: normalize_rel_path(&witness.source.path),
-                    line: witness.source.line,
-                    symbol: Some(witness.source.symbol.clone()),
-                },
-            );
-            for step in &witness.ordered_steps {
+            for (path, line, symbol) in std::iter::once((
+                &witness.source.path,
+                witness.source.line,
+                &witness.source.symbol,
+            ))
+            .chain(
+                witness
+                    .ordered_steps
+                    .iter()
+                    .map(|step| (&step.path, step.line, &step.symbol)),
+            )
+            .chain(std::iter::once((
+                &witness.sink.path,
+                witness.sink.line,
+                &witness.sink.symbol,
+            ))) {
                 push_unique_location(
                     &mut index,
                     &mut out,
                     CheckLocation {
-                        path: normalize_rel_path(&step.path),
-                        line: step.line,
-                        symbol: Some(step.symbol.clone()),
+                        path: normalize_rel_path(path),
+                        line,
+                        symbol: Some(symbol.clone()),
                     },
                 );
             }
-            push_unique_location(
-                &mut index,
-                &mut out,
-                CheckLocation {
-                    path: normalize_rel_path(&witness.sink.path),
-                    line: witness.sink.line,
-                    symbol: Some(witness.sink.symbol.clone()),
-                },
-            );
         }
     }
 
     if out.is_empty() {
-        match &issue.subject {
-            Subject::File { entity } | Subject::Symbol { entity } => {
-                push_unique_location(
-                    &mut index,
-                    &mut out,
-                    CheckLocation {
-                        path: normalize_rel_path(&entity.path),
-                        line: None,
-                        symbol: entity.symbol.clone(),
-                    },
-                );
-            }
-            Subject::Group { members } => {
-                for member in members {
-                    push_unique_location(
-                        &mut index,
-                        &mut out,
-                        CheckLocation {
-                            path: normalize_rel_path(&member.path),
-                            line: None,
-                            symbol: member.symbol.clone(),
-                        },
-                    );
-                }
-            }
-            Subject::Repository | Subject::Directory { .. } => {}
+        let entities: &[reforge_schema::EntityRef] = match &issue.subject {
+            Subject::File { entity } | Subject::Symbol { entity } => std::slice::from_ref(entity),
+            Subject::Group { members } => members,
+            Subject::Repository | Subject::Directory { .. } => &[],
+        };
+        for entity in entities {
+            push_unique_location(
+                &mut index,
+                &mut out,
+                CheckLocation {
+                    path: normalize_rel_path(&entity.path),
+                    line: None,
+                    symbol: entity.symbol.clone(),
+                },
+            );
         }
     }
     out
@@ -311,7 +330,7 @@ fn build_action_hint(
     }
     if let Some(candidate) = reuse_candidates.first() {
         return format!(
-            "Reuse existing {} instead of duplicating logic in {changed_summary}.",
+            "Reuse existing {} instead of duplicating logic in {changed_summary}; do not dodge detection by renaming symbols.",
             candidate.display()
         );
     }
@@ -319,6 +338,9 @@ fn build_action_hint(
         return cycle_hint(changed_locations);
     }
     if let Some(hint) = file_growth_hint(rule, scope, changed_locations) {
+        return hint;
+    }
+    if let Some(hint) = anti_pattern_hint(rule, &changed_summary) {
         return hint;
     }
     issue.guidance.clone()
@@ -364,31 +386,43 @@ fn file_growth_hint(
     scope: &DiffScope,
     changed_locations: &[CheckLocation],
 ) -> Option<String> {
-    if !matches!(
-        rule,
-        "reforge.codebase.large_file"
-            | "reforge.codebase.large_public_surface"
-            | "reforge.codebase.import_heavy_file"
-            | "reforge.codebase.function_proliferation"
-            | "reforge.codebase.low_module_cohesion"
-    ) {
+    if !super::FILE_GROWTH_RULES.contains(&rule) {
         return None;
     }
     let loc = changed_locations.first()?;
     let changed = scope.get(&loc.path)?;
     if changed.is_new {
         return Some(format!(
-            "New file {} already exceeds threshold; split responsibilities before committing.",
+            "New file {} already exceeds threshold; split cohesive modules before committing instead of compressing formatting or moving code into test/generic buckets.",
             loc.path
         ));
     }
     if changed.net_lines > 0 {
         return Some(format!(
-            "{} grew by +{} lines while over threshold; extract a cohesive module or shrink it instead of appending.",
+            "{} grew by +{} lines while over threshold; extract a cohesive module or shrink it instead of appending or line-golfing.",
             loc.path, changed.net_lines
         ));
     }
     None
+}
+
+fn anti_pattern_hint(rule: &str, changed_summary: &str) -> Option<String> {
+    let hint = match rule {
+        "reforge.codebase.long_function" => format!(
+            "Split {changed_summary} along cohesive responsibilities; do not line-golf multiple statements onto one line or extract single-caller pass-through wrappers."
+        ),
+        "reforge.codebase.complex_function" => format!(
+            "Simplify control flow in {changed_summary} using named domain predicates or lookup tables; do not delete validation checks or swallow errors."
+        ),
+        "reforge.codebase.anti_gaming" => format!(
+            "Address the underlying readability or error-handling issue at {changed_summary} directly instead of using bare waivers, empty catches, line-golfing, or fragmented helpers."
+        ),
+        "reforge.codebase.repeated_literal" => format!(
+            "Give repeated domain literals around {changed_summary} one named constant owner; do not obfuscate strings via concatenation or weaken test assertions."
+        ),
+        _ => return None,
+    };
+    Some(hint)
 }
 
 pub(super) fn render_human(output: &CheckOutput) -> String {
@@ -432,28 +466,29 @@ pub(super) fn render_human(output: &CheckOutput) -> String {
             finding.title
         ));
         if !finding.changed_locations.is_empty() {
-            let locs = finding
-                .changed_locations
-                .iter()
-                .take(4)
-                .map(CheckLocation::display)
-                .collect::<Vec<_>>()
-                .join(", ");
-            lines.push(format!("   Changed: {locs}"));
+            lines.push(format!(
+                "   Changed: {}",
+                format_locations(&finding.changed_locations, 4)
+            ));
         }
         if !finding.reuse_candidates.is_empty() {
-            let reuse = finding
-                .reuse_candidates
-                .iter()
-                .take(3)
-                .map(CheckLocation::display)
-                .collect::<Vec<_>>()
-                .join(", ");
-            lines.push(format!("   Reuse:   {reuse}"));
+            lines.push(format!(
+                "   Reuse:   {}",
+                format_locations(&finding.reuse_candidates, 3)
+            ));
         }
         lines.push(format!("   Action:  {}", finding.action_hint));
     }
     lines.join("\n")
+}
+
+fn format_locations(locations: &[CheckLocation], limit: usize) -> String {
+    locations
+        .iter()
+        .take(limit)
+        .map(CheckLocation::display)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 #[cfg(test)]
@@ -524,6 +559,7 @@ mod tests {
                 net_lines: 10,
                 ranges: Vec::new(),
                 added_lines: Vec::new(),
+                removed_lines: Vec::new(),
                 has_hunk_data: true,
             },
         );

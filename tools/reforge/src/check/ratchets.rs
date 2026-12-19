@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::SURFACE_RATCHET_RULE;
 use super::git_diff::{ChangedFile, DiffScope};
-use super::hints::{CheckFinding, CheckLocation};
+use super::hints::{CheckFinding, LocalFinding};
 
 const BRANCH_OPENERS: &[&str] = &["if ", "elif ", "else if ", "def ", "fn ", "function "];
 const FALLBACK_KEYWORDS: &[&str] = &["legacy", "compat", "fallback"];
@@ -58,17 +58,28 @@ pub(super) fn evaluate_surface_ratchets(
     let Some(flags) = RatchetFlags::from_config(config) else {
         return Ok(Vec::new());
     };
+    let mut findings = Vec::new();
+    for file in unignored_changed_files(config, scope, cli_ignore_paths)? {
+        if !is_non_code_or_test_path(&file.path) {
+            check_file_surface_ratchets(file, flags, &mut findings);
+        }
+    }
+    Ok(findings)
+}
+
+pub(super) fn unignored_changed_files<'a>(
+    config: &toml::Value,
+    scope: &'a DiffScope,
+    cli_ignore_paths: &[String],
+) -> Result<Vec<&'a ChangedFile>> {
     let ignore_patterns = effective_ignore_patterns(config, cli_ignore_paths);
     let changed_paths = scope.changed_paths();
     let ignored = reforge_engine::api::ignored_relative_paths(&ignore_patterns, &changed_paths)?;
-    let mut findings = Vec::new();
-    for file in scope.files.values() {
-        if ignored.contains(&file.path) || is_non_code_or_test_path(&file.path) {
-            continue;
-        }
-        check_file_surface_ratchets(file, flags, &mut findings);
-    }
-    Ok(findings)
+    Ok(scope
+        .files
+        .values()
+        .filter(|file| !ignored.contains(&file.path))
+        .collect())
 }
 
 fn should_run_surface_ratchets(selected_rules: &[String]) -> bool {
@@ -78,7 +89,10 @@ fn should_run_surface_ratchets(selected_rules: &[String]) -> bool {
         })
 }
 
-fn effective_ignore_patterns(config: &toml::Value, cli_ignore_paths: &[String]) -> Vec<String> {
+pub(super) fn effective_ignore_patterns(
+    config: &toml::Value,
+    cli_ignore_paths: &[String],
+) -> Vec<String> {
     if !cli_ignore_paths.is_empty() {
         return cli_ignore_paths.to_vec();
     }
@@ -96,13 +110,8 @@ fn effective_ignore_patterns(config: &toml::Value, cli_ignore_paths: &[String]) 
         .unwrap_or_default()
 }
 
-fn is_non_code_or_test_path(rel_path: &str) -> bool {
+pub(super) fn is_test_path(rel_path: &str) -> bool {
     let path = Path::new(rel_path);
-    if let Some(ext) = path.extension().and_then(|e| e.to_str())
-        && NON_CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-    {
-        return true;
-    }
     let lower = rel_path.to_ascii_lowercase();
     if lower
         .split('/')
@@ -125,6 +134,16 @@ fn is_non_code_or_test_path(rel_path: &str) -> bool {
         || stem.ends_with(".test")
         || stem.ends_with(".spec")
         || stem.ends_with("_spec")
+}
+
+fn is_non_code_or_test_path(rel_path: &str) -> bool {
+    let path = Path::new(rel_path);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && NON_CODE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return true;
+    }
+    is_test_path(rel_path)
 }
 
 fn check_file_surface_ratchets(
@@ -173,7 +192,7 @@ fn check_file_surface_ratchets(
     }
 }
 
-fn is_comment_only_line(trimmed: &str) -> bool {
+pub(super) fn is_comment_only_line(trimmed: &str) -> bool {
     trimmed.starts_with("//")
         || trimmed.starts_with("/*")
         || trimmed.starts_with('*')
@@ -218,20 +237,15 @@ fn ratchet_finding(
     message: String,
     action: &str,
 ) -> CheckFinding {
-    CheckFinding {
-        issue_id: format!("ratchet:{kind}:{path}:{line}"),
-        rule: SURFACE_RATCHET_RULE.to_string(),
-        family: "boundary_integrity".to_string(),
-        title: format!("Surface ratchet: {kind}"),
+    CheckFinding::local(LocalFinding {
+        prefix: "ratchet",
+        rule: SURFACE_RATCHET_RULE,
+        family: "boundary_integrity",
+        title_prefix: "Surface ratchet",
+        kind,
+        path,
+        line,
         message,
-        changed_locations: vec![CheckLocation {
-            path: path.to_string(),
-            line: Some(line),
-            symbol: Some(kind.to_string()),
-        }],
-        reuse_candidates: Vec::new(),
-        action_hint: action.to_string(),
-        guidance: action.to_string(),
-        measurements: Vec::new(),
-    }
+        action,
+    })
 }

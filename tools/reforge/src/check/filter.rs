@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use reforge_schema::{BaselineState, Evidence, Issue, Report, Subject};
 
-use super::SHARED_REUSE_RULES;
-use super::git_diff::{ChangedFile, DiffScope, normalize_rel_path};
+use super::git_diff::{ChangedFile, DiffScope};
 use super::hints::UnknownBaselineEntry;
+use super::{FILE_GROWTH_RULES, SHARED_REUSE_RULES};
 
 const LINE_PROXIMITY_MARGIN: usize = 5;
 
@@ -14,14 +14,6 @@ const EXTRA_CROSS_FILE_RULES: &[&str] = &[
     "reforge.codebase.data_clump",
     "reforge.dataflow.excessive_relay",
     "reforge.dataflow.flow_fan_out",
-];
-
-const FILE_GROWTH_RULES: &[&str] = &[
-    "reforge.codebase.large_file",
-    "reforge.codebase.large_public_surface",
-    "reforge.codebase.import_heavy_file",
-    "reforge.codebase.function_proliferation",
-    "reforge.codebase.low_module_cohesion",
 ];
 
 pub(super) struct FilteredIssues<'a> {
@@ -90,20 +82,24 @@ fn classify_baseline_issue<'a>(
             *skipped_preexisting += 1;
         }
         Some(item) => {
-            unknown.insert(UnknownBaselineEntry {
-                issue_id: issue.id.clone(),
-                reason: item
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "baseline_state_unknown".into()),
-            });
+            unknown.insert(unknown_baseline_entry(
+                &issue.id,
+                item.reason.as_deref().unwrap_or("baseline_state_unknown"),
+            ));
         }
         None => {
-            unknown.insert(UnknownBaselineEntry {
-                issue_id: issue.id.clone(),
-                reason: "missing_baseline_comparison".into(),
-            });
+            unknown.insert(unknown_baseline_entry(
+                &issue.id,
+                "missing_baseline_comparison",
+            ));
         }
+    }
+}
+
+fn unknown_baseline_entry(issue_id: &str, reason: &str) -> UnknownBaselineEntry {
+    UnknownBaselineEntry {
+        issue_id: issue_id.to_string(),
+        reason: reason.to_string(),
     }
 }
 
@@ -154,13 +150,10 @@ fn collect_absent_scope_unknowns(
         if let Some(entry) = comparison.issues.get(&issue.id)
             && entry.state == BaselineState::Unknown
         {
-            unknown.insert(UnknownBaselineEntry {
-                issue_id: issue.id.clone(),
-                reason: entry
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "baseline_state_unknown".into()),
-            });
+            unknown.insert(unknown_baseline_entry(
+                &issue.id,
+                entry.reason.as_deref().unwrap_or("baseline_state_unknown"),
+            ));
         }
     }
 }
@@ -168,10 +161,7 @@ fn collect_absent_scope_unknowns(
 pub(super) fn issue_touches_scope(issue: &Issue, scope: &DiffScope) -> bool {
     let subject_match = match &issue.subject {
         Subject::Repository => !scope.is_empty(),
-        Subject::Directory { entity } => scope.files.keys().any(|path| {
-            let dir = normalize_rel_path(&entity.path);
-            dir == "." || dir.is_empty() || path.starts_with(&format!("{dir}/")) || path == &dir
-        }),
+        Subject::Directory { entity } => scope.has_file_in_dir(&entity.path, false),
         Subject::File { entity } | Subject::Symbol { entity } => scope.contains_path(&entity.path),
         Subject::Group { members } => members
             .iter()
@@ -342,6 +332,7 @@ mod tests {
             net_lines: -12,
             ranges: vec![LineRange { start: 10, end: 10 }],
             added_lines: Vec::new(),
+            removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
         assert!(!issue_matches_diff_semantics(&issue, &shrinking));
@@ -355,6 +346,7 @@ mod tests {
                 end: 525,
             }],
             added_lines: Vec::new(),
+            removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
         assert!(issue_matches_diff_semantics(&issue, &growing));
@@ -396,6 +388,7 @@ mod tests {
             net_lines: 4,
             ranges: vec![LineRange { start: 85, end: 88 }],
             added_lines: Vec::new(),
+            removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
         assert!(issue_matches_diff_semantics(&issue, &edit_inside));
@@ -409,6 +402,7 @@ mod tests {
                 end: 224,
             }],
             added_lines: Vec::new(),
+            removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
         assert!(!issue_matches_diff_semantics(&issue, &edit_elsewhere));
