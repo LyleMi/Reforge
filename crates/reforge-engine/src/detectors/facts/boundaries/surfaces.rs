@@ -1,6 +1,7 @@
-use super::{BoundarySchema, CliFlagDecl, leading_spaces};
+use super::super::leading_spaces;
+use super::{BoundarySchema, CliFlagDecl};
 use crate::detectors::facts::FileContext;
-use crate::detectors::facts::resources::quoted_literals;
+use crate::detectors::facts::resources::{first_quoted_literal, quoted_literals};
 
 const BOUNDARY_SCHEMA_SUFFIXES: &[&str] = &[
     "Request", "Payload", "Body", "Input", "Command", "Create", "Update", "Confirm", "Params",
@@ -31,7 +32,7 @@ fn parse_cli_flag_line(trimmed: &str, path: &str, line_no: usize) -> Option<CliF
     }
     let dest_override = trimmed
         .find("dest=")
-        .and_then(|pos| quoted_literals(&trimmed[pos + 5..]).into_iter().next());
+        .and_then(|pos| first_quoted_literal(&trimmed[pos + 5..]));
     for literal in quoted_literals(trimmed) {
         let Some(name_only) = parse_long_flag_name(&literal) else {
             continue;
@@ -155,75 +156,41 @@ fn extract_braced_schema_fields(lines: &[&str], start_idx: usize) -> (Vec<(Strin
         return (fields, start_idx + 1);
     };
     let after_open = &header[open + 1..];
-    let (depth, close_on_header) = scan_header_braces(after_open);
-    if let Some(close_pos) = close_on_header {
-        collect_braced_fields_from_segment(&after_open[..close_pos], start_idx + 1, &mut fields);
+    let (segment, mut depth, closed) = scan_braces_until_close(after_open, 1);
+    collect_braced_fields_from_segment(segment, start_idx + 1, &mut fields);
+    if closed {
         return (fields, start_idx + 1);
     }
-    collect_braced_fields_from_segment(after_open, start_idx + 1, &mut fields);
-    scan_braced_schema_body(lines, start_idx, depth, &mut fields)
+    let mut idx = start_idx + 1;
+    while idx < lines.len() {
+        let started_at_top = depth == 1;
+        let (content, next_depth, line_closed) = scan_braces_until_close(lines[idx], depth);
+        depth = next_depth;
+        if started_at_top {
+            collect_braced_fields_from_segment(content, idx + 1, &mut fields);
+        }
+        idx += 1;
+        if line_closed {
+            break;
+        }
+    }
+    (fields, idx)
 }
 
-fn scan_header_braces(after_open: &str) -> (isize, Option<usize>) {
-    let mut depth = 1isize;
-    for (pos, ch) in after_open.char_indices() {
+fn scan_braces_until_close(segment: &str, mut depth: isize) -> (&str, isize, bool) {
+    for (pos, ch) in segment.char_indices() {
         match ch {
             '{' => depth += 1,
             '}' => {
                 depth -= 1;
                 if depth == 0 {
-                    return (depth, Some(pos));
+                    return (&segment[..pos], depth, true);
                 }
             }
             _ => {}
         }
     }
-    (depth, None)
-}
-
-fn scan_braced_schema_body(
-    lines: &[&str],
-    start_idx: usize,
-    initial_depth: isize,
-    fields: &mut Vec<(String, usize)>,
-) -> (Vec<(String, usize)>, usize) {
-    let mut depth = initial_depth;
-    let mut idx = start_idx + 1;
-    while idx < lines.len() {
-        let started_at_top = depth == 1;
-        let (content, next_depth, closed) = scan_braced_line(lines[idx], depth);
-        depth = next_depth;
-        if started_at_top {
-            collect_braced_fields_from_segment(&content, idx + 1, fields);
-        }
-        idx += 1;
-        if closed {
-            break;
-        }
-    }
-    (std::mem::take(fields), idx)
-}
-
-fn scan_braced_line(line: &str, initial_depth: isize) -> (String, isize, bool) {
-    let mut depth = initial_depth;
-    let mut content = String::new();
-    for ch in line.chars() {
-        match ch {
-            '{' => {
-                depth += 1;
-                content.push(ch);
-            }
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return (content, depth, true);
-                }
-                content.push(ch);
-            }
-            _ => content.push(ch),
-        }
-    }
-    (content, depth, false)
+    (segment, depth, false)
 }
 
 fn collect_braced_fields_from_segment(

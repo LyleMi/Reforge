@@ -1,13 +1,4 @@
 use super::*;
-use std::path::PathBuf;
-
-fn source_file(path: &str, source: &str) -> SourceFile {
-    SourceFile {
-        path: PathBuf::from(path),
-        display_path: path.to_string(),
-        source: source.into(),
-    }
-}
 
 fn options() -> UnusedFunctionOptions {
     UnusedFunctionOptions {
@@ -39,7 +30,7 @@ fn caller() {
 }
 "#;
 
-    let detections = scan_unused_functions(&[source_file("src/lib.rs", source)], &options())?;
+    let detections = scan_unused_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
     let names = unused_names(&detections);
 
     assert_eq!(detections.len(), 1, "{detections:#?}");
@@ -66,7 +57,7 @@ struct Payload {
 
 const NOTE: &str = "ignored_string";
 "#;
-    let detections = scan_unused_functions(&[source_file("src/lib.rs", source)], &options())?;
+    let detections = scan_unused_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
     let names = unused_names(&detections);
     assert!(
         names
@@ -92,7 +83,7 @@ fn recursive(value: usize) -> usize {
 }
 "#;
 
-    let detections = scan_unused_functions(&[source_file("src/lib.rs", source)], &options())?;
+    let detections = scan_unused_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
 
     assert_eq!(detections.len(), 1, "{detections:#?}");
     assert!(detections[0].message.contains("`recursive`"));
@@ -122,7 +113,7 @@ mod tests {
 }
 "#;
 
-    let detections = scan_unused_functions(&[source_file("src/lib.rs", source)], &options())?;
+    let detections = scan_unused_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
 
     assert!(detections.is_empty(), "{detections:#?}");
     Ok(())
@@ -144,7 +135,7 @@ function caller() {
 }
 "#;
 
-    let detections = scan_unused_functions(&[source_file("src/app.ts", source)], &options())?;
+    let detections = scan_unused_functions(&[SourceFile::new("src/app.ts", source)], &options())?;
 
     assert_eq!(detections.len(), 1, "{detections:#?}");
     assert!(detections[0].message.contains("`staleHelper`"));
@@ -161,7 +152,7 @@ def _unused_helper():
     return None
 "#;
 
-    let detections = scan_unused_functions(&[source_file("src/app.py", source)], &options())?;
+    let detections = scan_unused_functions(&[SourceFile::new("src/app.py", source)], &options())?;
 
     assert_eq!(detections.len(), 1, "{detections:#?}");
     assert!(detections[0].message.contains("`_unused_helper`"));
@@ -180,7 +171,8 @@ class Worker {
 }
 "#;
 
-    let detections = scan_unused_functions(&[source_file("src/Worker.cs", source)], &options())?;
+    let detections =
+        scan_unused_functions(&[SourceFile::new("src/Worker.cs", source)], &options())?;
 
     assert_eq!(detections.len(), 1, "{detections:#?}");
     assert!(detections[0].message.contains("`Stale`"));

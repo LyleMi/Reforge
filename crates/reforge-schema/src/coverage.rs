@@ -108,3 +108,50 @@ pub struct AnalysisCoverage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limitations: Vec<CoverageLimitation>,
 }
+
+impl AnalysisCoverage {
+    /// Aggregates `unresolved_*` limitation counts without double-counting shared rule
+    /// or per-language capability receipts.
+    pub fn unresolved_limitation_counts(&self) -> BTreeMap<String, usize> {
+        let mut totals = BTreeMap::<String, usize>::new();
+        merge_unresolved_slice(&mut totals, &self.limitations);
+        for rule in self.rules.values() {
+            merge_unresolved_slice(&mut totals, &rule.limitations);
+        }
+        for (code, count) in sum_language_unresolved_counts(&self.languages) {
+            merge_max(&mut totals, code, count);
+        }
+        totals
+    }
+}
+
+fn sum_language_unresolved_counts(
+    languages: &BTreeMap<String, LanguageCoverage>,
+) -> BTreeMap<String, usize> {
+    let mut lang_sums = BTreeMap::<String, usize>::new();
+    for lang in languages.values() {
+        let mut per_lang = BTreeMap::<String, usize>::new();
+        merge_unresolved_slice(&mut per_lang, &lang.limitations);
+        for cap in lang.capabilities.values() {
+            merge_unresolved_slice(&mut per_lang, &cap.limitations);
+        }
+        for (code, count) in per_lang {
+            *lang_sums.entry(code).or_insert(0) += count;
+        }
+    }
+    lang_sums
+}
+
+fn merge_unresolved_slice(map: &mut BTreeMap<String, usize>, limitations: &[CoverageLimitation]) {
+    for lim in limitations {
+        if lim.code.starts_with("unresolved_") && lim.count > 0 {
+            merge_max(map, lim.code.clone(), lim.count);
+        }
+    }
+}
+
+fn merge_max(map: &mut BTreeMap<String, usize>, code: String, count: usize) {
+    map.entry(code)
+        .and_modify(|existing| *existing = (*existing).max(count))
+        .or_insert(count);
+}

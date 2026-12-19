@@ -1,165 +1,105 @@
 use crate::lang::LanguageFamily;
 
-pub(super) fn detect_js_empty_catch(lines: &[&str], index: usize) -> bool {
+use super::multi_lang::is_substantive_comment;
+
+pub(super) fn detect_js_silent_swallow(lines: &[&str], index: usize) -> Option<String> {
     let trimmed = lines[index].trim();
     if trimmed.starts_with(['/', '*']) {
-        return false;
+        return None;
     }
     let family = Some(LanguageFamily::JavaScriptTypeScript);
     let code =
         crate::detectors::facts::strip_code_line_literals_and_comments_for_family(trimmed, family);
-    let Some(after_catch) = extract_js_catch_clause_tail(&code) else {
-        return false;
-    };
-    let Some(brace_offset) = after_catch.find('{') else {
-        return false;
-    };
-    catch_body_is_empty(lines, index, after_catch, brace_offset)
+    let after_catch = extract_js_catch_clause_tail(&code)?;
+    let brace_offset = after_catch.find('{')?;
+    let tail_start = code.len() - after_catch.len();
+    let raw_brace_offset = tail_start + brace_offset;
+    let body = collect_catch_body(lines, index, trimmed.get(raw_brace_offset + 1..)?)?;
+    classify_catch_body(&body)
 }
 
-#[derive(Default)]
-struct CatchBlockState {
-    depth: usize,
-    has_content: bool,
-    quote: Option<char>,
-    block_comment: bool,
-    escaped: bool,
+fn collect_catch_body(lines: &[&str], index: usize, first_tail: &str) -> Option<String> {
+    let mut body = String::new();
+    let mut depth: usize = 1;
+    for chunk in std::iter::once(first_tail).chain(lines[index + 1..].iter().take(19).copied()) {
+        if append_chunk_until_close(chunk, &mut depth, &mut body) {
+            return Some(body);
+        }
+        body.push('\n');
+    }
+    None
 }
 
-impl CatchBlockState {
-    fn feed_line(&mut self, chars: &[char]) -> bool {
-        let mut index = 0;
-        let mut line_comment = false;
-        while index < chars.len() {
-            let ch = chars[index];
-            if self.consume_comment_or_string(ch, chars, &mut index, &mut line_comment) {
-                if self.depth == 0 {
-                    return true;
-                }
-                continue;
+fn append_chunk_until_close(chunk: &str, depth: &mut usize, body: &mut String) -> bool {
+    for ch in chunk.chars() {
+        if ch == '{' {
+            *depth += 1;
+            body.push(ch);
+            continue;
+        }
+        if ch == '}' {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                return true;
             }
-            match ch {
-                '{' => {
-                    self.depth += 1;
-                    self.has_content = true;
-                }
-                '}' => {
-                    if self.depth <= 1 {
-                        return self.depth == 1 && !self.has_content;
-                    }
-                    self.depth -= 1;
-                    self.has_content = true;
-                }
-                ch if !ch.is_whitespace() => self.has_content = true,
-                _ => {}
-            }
-            index += 1;
         }
-        false
-    }
-
-    fn consume_comment_or_string(
-        &mut self,
-        ch: char,
-        chars: &[char],
-        index: &mut usize,
-        line_comment: &mut bool,
-    ) -> bool {
-        if *line_comment {
-            return self.consume_line_comment(index);
-        }
-        if self.block_comment {
-            return self.consume_block_comment(ch, chars, index);
-        }
-        if let Some(active) = self.quote {
-            return self.consume_quoted(ch, active, index);
-        }
-        self.start_comment_or_string(ch, chars, index, line_comment)
-    }
-
-    fn consume_line_comment(&mut self, index: &mut usize) -> bool {
-        self.has_content = true;
-        *index += 1;
-        true
-    }
-
-    fn consume_block_comment(&mut self, ch: char, chars: &[char], index: &mut usize) -> bool {
-        self.has_content = true;
-        if ch == '*' && chars.get(*index + 1) == Some(&'/') {
-            self.block_comment = false;
-            *index += 2;
-        } else {
-            *index += 1;
-        }
-        true
-    }
-
-    fn consume_quoted(&mut self, ch: char, active: char, index: &mut usize) -> bool {
-        self.has_content = true;
-        if self.escaped {
-            self.escaped = false;
-        } else if ch == '\\' {
-            self.escaped = true;
-        } else if ch == active {
-            self.quote = None;
-        }
-        *index += 1;
-        true
-    }
-
-    fn start_comment_or_string(
-        &mut self,
-        ch: char,
-        chars: &[char],
-        index: &mut usize,
-        line_comment: &mut bool,
-    ) -> bool {
-        if ch == '/' && chars.get(*index + 1) == Some(&'/') {
-            self.has_content = true;
-            *line_comment = true;
-            *index += 1;
-            return true;
-        }
-        if ch == '/' && chars.get(*index + 1) == Some(&'*') {
-            self.has_content = true;
-            self.block_comment = true;
-            *index += 2;
-            return true;
-        }
-        if !matches!(ch, '"' | '\'' | '`') {
-            return false;
-        }
-        self.has_content = true;
-        self.quote = Some(ch);
-        *index += 1;
-        true
-    }
-}
-
-fn catch_body_is_empty(
-    lines: &[&str],
-    index: usize,
-    after_catch: &str,
-    brace_offset: usize,
-) -> bool {
-    let mut state = CatchBlockState {
-        depth: 1,
-        ..CatchBlockState::default()
-    };
-    for (offset, raw_line) in lines[index..].iter().enumerate().take(20) {
-        let chars = if offset == 0 {
-            after_catch[brace_offset + 1..].chars().collect::<Vec<_>>()
-        } else {
-            raw_line.chars().collect::<Vec<_>>()
-        };
-        if state.feed_line(&chars) {
-            return !state.has_content;
-        }
-        if state.depth == 0 {
-            return false;
-        }
+        body.push(ch);
     }
     false
+}
+
+fn classify_catch_body(raw_body: &str) -> Option<String> {
+    let mut statements = Vec::new();
+    for line in raw_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(stmt) = extract_catch_statement(trimmed)? {
+            statements.push(stmt);
+        }
+    }
+    if statements.is_empty() {
+        return Some(
+            "empty catch block silently swallows errors without handling or substantive comment"
+                .to_string(),
+        );
+    }
+    if statements.len() == 1 && is_noop_js_statement(&statements[0]) {
+        return Some(format!(
+            "catch block silently discards error with no-op `{}`",
+            statements[0]
+        ));
+    }
+    None
+}
+
+/// Returns `None` when the line provides a substantive explanatory comment,
+/// `Some(None)` when the line is only a vacuous comment, or `Some(Some(stmt))` for code.
+fn extract_catch_statement(trimmed: &str) -> Option<Option<String>> {
+    if is_comment_only_js_line(trimmed) {
+        return (!is_substantive_comment(trimmed)).then_some(None);
+    }
+    let code = crate::detectors::facts::strip_code_line_literals_and_comments_for_family(
+        trimmed,
+        Some(LanguageFamily::JavaScriptTypeScript),
+    );
+    let cleaned = code.trim();
+    if cleaned.is_empty() {
+        return (!is_substantive_comment(trimmed)).then_some(None);
+    }
+    Some(Some(cleaned.to_string()))
+}
+
+fn is_comment_only_js_line(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || (trimmed.starts_with("/*") && trimmed.ends_with("*/"))
+        || trimmed.starts_with('*')
+}
+
+fn is_noop_js_statement(stmt: &str) -> bool {
+    let normalized = stmt.trim().trim_end_matches(';').trim();
+    normalized.starts_with("void ") || normalized == "undefined"
 }
 
 fn extract_js_catch_clause_tail(code: &str) -> Option<&str> {

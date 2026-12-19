@@ -3,10 +3,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 
-use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::model::{
-    DetectedEvidence, DetectedMeasurement, FlowLocation, FlowWitness, FlowWitnessStep, MetricId,
-    RelatedLocation, Rule,
+    DetectedEvidence, DetectedMeasurement, FlowLocation, MetricId, RelatedLocation, Rule,
 };
 use crate::scan::config::DataFlowBoundaryConfig;
 
@@ -121,11 +119,12 @@ fn candidate_paths(
     sinks: &[usize],
     max_hops: usize,
 ) -> (Vec<CandidatePath>, usize) {
+    let outgoing = graph.outgoing_edges(false);
     let mut candidates = Vec::new();
     let mut truncated_paths = 0;
     for source in sources {
         for sink in sinks.iter().copied() {
-            let (path, truncated) = shortest_exact_path(graph, source, sink, max_hops);
+            let (path, truncated) = shortest_exact_path(graph, &outgoing, source, sink, max_hops);
             truncated_paths += truncated;
             if let Some(path) = path {
                 candidates.push(CandidatePath {
@@ -209,12 +208,16 @@ impl EffectiveBoundary<'_> {
 
 fn path_matches(root: &Path, actual: &str, configured: &str) -> bool {
     let root = normalize(&root.to_string_lossy());
-    let actual = normalize(actual);
-    let actual = actual
-        .strip_prefix(&root)
-        .unwrap_or(&actual)
-        .trim_start_matches('/');
-    actual == normalize(configured).trim_start_matches('/')
+    strip_root_relative(&root, actual) == normalize(configured).trim_start_matches('/')
+}
+
+fn strip_root_relative(root: &str, path: &str) -> String {
+    let normalized = normalize(path);
+    normalized
+        .strip_prefix(root)
+        .unwrap_or(&normalized)
+        .trim_start_matches('/')
+        .to_string()
 }
 
 struct PathSet {
@@ -249,15 +252,10 @@ impl PathSet {
     }
 
     fn matches(&self, path: &str) -> bool {
-        if self.empty {
-            return false;
-        }
-        let path = normalize(path);
-        let relative = path
-            .strip_prefix(&self.root)
-            .unwrap_or(&path)
-            .trim_start_matches('/');
-        self.patterns.is_match(relative)
+        !self.empty
+            && self
+                .patterns
+                .is_match(strip_root_relative(&self.root, path))
     }
 }
 
@@ -278,78 +276,33 @@ fn detection_for_path(
     conforming_path: Option<Vec<RelatedLocation>>,
     bypass_count: usize,
 ) -> DetectedEvidence {
-    let source = graph.nodes[candidate.path.source].clone();
-    let sink = graph.nodes[candidate.path.sink].clone();
-    let steps = witness_steps(&candidate.path, graph);
-    let module_hops = module_hops(&candidate.path, graph);
-    let call_edges = steps
-        .iter()
-        .filter(|step| step.kind == crate::model::FlowEdgeKind::ArgumentToParameter)
-        .count();
-    let related = related_locations(&candidate.path, graph);
-    let witness = FlowWitness {
-        policy: policy.name.clone(),
-        source: source.clone(),
-        ordered_steps: steps,
-        sink: sink.clone(),
-        module_hops,
-        function_hops: call_edges,
-        call_edges,
-        path_steps: candidate.path.edges.len(),
-        truncated: false,
-        resolution: crate::model::FlowResolution::Exact,
-        limitations: Vec::new(),
-        conforming_path: conforming_path.clone(),
-    };
+    let source = &graph.nodes[candidate.path.source];
+    let sink = &graph.nodes[candidate.path.sink];
+    let witness = graph.exact_witness(
+        policy.name.clone(),
+        candidate.path.source,
+        candidate.path.sink,
+        &candidate.path.edges,
+        conforming_path,
+    );
     let metrics = path_measurements(
         &candidate.path,
-        module_hops,
-        call_edges,
-        conforming_path.is_some(),
+        witness.module_hops,
+        witness.call_edges,
+        witness.conforming_path.is_some(),
         bypass_count,
     );
-    let mut detection = DetectedEvidence::from(
-        DetectedEvidenceInput::new(
-            Rule::AdapterFlowBypass,
-            source.path.clone(),
-            Some(source.line),
-            format!(
-                "value {} reaches {} without crossing adapter policy {:?}",
-                source.name, sink.function, policy.name
-            ),
-            metrics,
-        )
-        .with_related_locations(related)
-        .with_subject(
-            crate::model::DetectedSubject::Symbol {
-                declaration_kind: "function".into(),
-                name: source.function.clone(),
-                signature: None,
-            },
-            source.language.clone(),
+    graph.build_detection(super::model::FlowDetection {
+        rule: Rule::AdapterFlowBypass,
+        source: candidate.path.source,
+        message: format!(
+            "value {} reaches {} without crossing adapter policy {:?}",
+            source.name, sink.function, policy.name
         ),
-    );
-    detection.flow_witness = Some(witness);
-    detection.normalize_flow_anchor();
-    detection
-}
-
-fn witness_steps(path: &ExactPath, graph: &FlowGraph) -> Vec<FlowWitnessStep> {
-    path.edges
-        .iter()
-        .map(|index| {
-            let edge = &graph.edges[*index];
-            FlowWitnessStep {
-                kind: edge.kind,
-                resolution: edge.resolution,
-                from: graph.nodes[edge.from].id.clone(),
-                to: graph.nodes[edge.to].id.clone(),
-                path: edge.path.clone(),
-                line: edge.line,
-                name: edge.name.clone(),
-            }
-        })
-        .collect()
+        metrics,
+        related: related_locations(&candidate.path, graph),
+        witness,
+    })
 }
 
 fn path_measurements(
@@ -393,16 +346,6 @@ fn location(node: &FlowLocation, step: &str) -> RelatedLocation {
         name: Some(format!("{step}: {}", node.name)),
         entity_key: Some(node.id.clone()),
     }
-}
-
-fn module_hops(path: &ExactPath, graph: &FlowGraph) -> usize {
-    path.edges
-        .iter()
-        .filter(|index| {
-            let edge = &graph.edges[**index];
-            graph.nodes[edge.from].module != graph.nodes[edge.to].module
-        })
-        .count()
 }
 
 fn normalize(path: &str) -> String {

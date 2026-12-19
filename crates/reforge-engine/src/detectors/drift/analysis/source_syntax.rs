@@ -188,11 +188,7 @@ fn declaration_field_name(cleaned: &str) -> Option<String> {
 }
 
 pub(super) fn identifier_before(rest: &str, delimiter: char) -> Option<String> {
-    rest.split(delimiter)
-        .next()
-        .map(str::trim)
-        .filter(|name| is_valid_identifier(name))
-        .map(ToString::to_string)
+    identifier_before_any(rest, &[delimiter])
 }
 
 pub(super) fn identifier_before_any(rest: &str, delimiters: &[char]) -> Option<String> {

@@ -253,11 +253,14 @@ fn evaluate_effect_rule(
     out: &mut Vec<DetectedEvidence>,
 ) {
     let exempt_set = compile_globs(&rule.exempt);
+    let selector_glob = (!rule.entry.starts_with("http:"))
+        .then(|| compile_globs(std::slice::from_ref(&rule.entry)))
+        .flatten();
     for entry in boundaries {
         let exempted = exempt_set
             .as_ref()
             .is_some_and(|set| set.is_match(&entry.path) || set.is_match(&entry.route_path));
-        if exempted || !entry_matches_selector(entry, &rule.entry) {
+        if exempted || !entry_matches_selector(entry, &rule.entry, selector_glob.as_ref()) {
             continue;
         }
         check_forbidden_effects(entry, rule, out);
@@ -348,7 +351,11 @@ fn check_required_guards(
     }
 }
 
-fn entry_matches_selector(entry: &BoundaryEntry, selector: &str) -> bool {
+fn entry_matches_selector(
+    entry: &BoundaryEntry,
+    selector: &str,
+    selector_glob: Option<&GlobSet>,
+) -> bool {
     if let Some(method_spec) = selector.strip_prefix("http:") {
         if method_spec.eq_ignore_ascii_case("WRITE") {
             return entry.method.is_write();
@@ -358,8 +365,7 @@ fn entry_matches_selector(entry: &BoundaryEntry, selector: &str) -> bool {
         }
         return entry.method.as_str().eq_ignore_ascii_case(method_spec);
     }
-    compile_globs(&[selector.to_string()])
-        .is_some_and(|set| set.is_match(&entry.path) || set.is_match(&entry.route_path))
+    selector_glob.is_some_and(|set| set.is_match(&entry.path) || set.is_match(&entry.route_path))
 }
 
 fn contract_detection(mut item: ContractEmission<'_>) -> DetectedEvidence {

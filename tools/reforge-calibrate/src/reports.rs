@@ -3,7 +3,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use reforge_schema::{ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW, Report};
-use sha2::{Digest, Sha256};
 
 use crate::cli::VerifyReportsArgs;
 use crate::corpus::{corpus_digest, load_corpus};
@@ -187,14 +186,7 @@ fn artifact_digests(args: &VerifyReportsArgs) -> Result<BTreeMap<String, String>
 }
 
 fn aggregate_digest(artifacts: &BTreeMap<String, String>) -> String {
-    let mut digest = Sha256::new();
-    for (name, value) in artifacts {
-        digest.update(name.as_bytes());
-        digest.update([0]);
-        digest.update(value.as_bytes());
-        digest.update([0]);
-    }
-    hex::encode(digest.finalize())
+    crate::io::aggregate_kv_digest(artifacts.iter().map(|(k, v)| (k.as_str(), v.as_str())))
 }
 
 #[cfg(test)]

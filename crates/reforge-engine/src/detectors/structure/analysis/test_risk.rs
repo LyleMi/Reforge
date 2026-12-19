@@ -8,8 +8,8 @@ pub(super) fn collect_happy_path_test_risk(
         return;
     }
 
-    if has_assertion_evidence(&file.source) && !has_negative_or_boundary_test_evidence(&file.source)
-    {
+    let normalized = file.source.to_ascii_lowercase();
+    if has_assertion_evidence(&normalized) && !has_negative_or_boundary_test_evidence(&normalized) {
         signals
             .happy_path_test_files
             .push((test_cases.len(), test_cases));
@@ -123,8 +123,7 @@ pub(super) fn quoted_test_name(line: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-pub(super) fn has_assertion_evidence(source: &str) -> bool {
-    let normalized = source.to_ascii_lowercase();
+pub(super) fn has_assertion_evidence(normalized: &str) -> bool {
     [
         "expect(", "assert", "should", "t.error", "t.fatal", "require.", "pytest.",
     ]
@@ -132,8 +131,7 @@ pub(super) fn has_assertion_evidence(source: &str) -> bool {
     .any(|pattern| normalized.contains(pattern))
 }
 
-pub(super) fn has_negative_or_boundary_test_evidence(source: &str) -> bool {
-    let normalized = source.to_ascii_lowercase();
+pub(super) fn has_negative_or_boundary_test_evidence(normalized: &str) -> bool {
     [
         "tothrow",
         "to_throw",
@@ -144,9 +142,7 @@ pub(super) fn has_negative_or_boundary_test_evidence(source: &str) -> bool {
         "is_err",
         "unwrap_err",
         "expect_err",
-        " err == nil",
         "err == nil",
-        " err != nil",
         "err != nil",
         "invalid",
         "missing",
@@ -174,11 +170,7 @@ pub(super) fn has_negative_or_boundary_test_evidence(source: &str) -> bool {
         "doesn't",
         "without",
         "ignore",
-        "ignores",
-        "ignored",
         "skip",
-        "skips",
-        "skipped",
         "caps",
         "prevents",
     ]

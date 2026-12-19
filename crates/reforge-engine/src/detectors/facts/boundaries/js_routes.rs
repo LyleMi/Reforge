@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::{BoundaryEntry, HttpMethod};
 use crate::detectors::facts::FileContext;
-use crate::detectors::facts::resources::quoted_literals;
+use crate::detectors::facts::resources::first_quoted_literal;
 
 pub(super) fn extract_js_ts_routes(ctx: &FileContext<'_>, entries: &mut Vec<BoundaryEntry>) {
     for index in 0..ctx.lines.len() {
@@ -22,7 +22,7 @@ fn parse_js_ts_route_line(lines: &[&str], path: &str, index: usize) -> Option<Bo
     let header_end = end_line.min(index + 6);
     let header_joined = lines[index..header_end].join(" ");
     let (_, tail) = match_js_route_prefix(header_joined.trim())?;
-    let route = quoted_literals(tail).into_iter().next().unwrap_or_default();
+    let route = first_quoted_literal(tail).unwrap_or_default();
     let guards = extract_js_middleware_guards(tail);
     Some(BoundaryEntry {
         path: path.to_string(),

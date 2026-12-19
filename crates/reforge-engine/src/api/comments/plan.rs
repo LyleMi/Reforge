@@ -106,13 +106,14 @@ fn build_plan(inventory: Inventory, removal_mode: RemovalMode) -> Result<CleanPl
         let full = source::safe_path(&plan.root, &path)?;
         let bytes = fs::read(&full)?;
         let source = Source::decode(&bytes)?;
+        let source_hash = hash(&bytes);
         if comments
             .iter()
-            .any(|comment| comment.source_hash != hash(&bytes))
+            .any(|comment| comment.source_hash != source_hash)
         {
             bail!("source changed while preparing plan: {path}");
         }
-        let file = file_edit(&path, &source.text, &hash(&bytes), &comments);
+        let file = file_edit(&path, &source.text, &source_hash, &comments);
         checked_replacement(&full, &source.text, &file)?;
         plan.files.push(file);
     }

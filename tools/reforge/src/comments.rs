@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use reforge_engine::api::{Config, comments as engine};
+use reforge_engine::api::comments as engine;
 
-use super::{load_config, validate_config};
+use super::ScopeArgs;
 
 #[derive(Debug, Args)]
 pub(super) struct CommentsCommand {
@@ -19,41 +19,6 @@ enum CommentCommand {
     Pick(PickCommand),
     /// Preview selected removals; write sources only with --apply.
     Clean(CleanCommand),
-}
-
-#[derive(Debug, Args)]
-struct SourceArgs {
-    #[arg(default_value = ".")]
-    path: PathBuf,
-    #[arg(long)]
-    config: Option<PathBuf>,
-    #[arg(long)]
-    include_hidden: bool,
-    #[arg(long)]
-    include_generated: bool,
-    #[arg(long)]
-    no_gitignore: bool,
-    #[arg(long)]
-    exclude_tests: bool,
-    /// Exclude a root-relative path or glob. Repeat as needed; quote shell patterns.
-    #[arg(long = "ignore-path")]
-    ignore_paths: Vec<String>,
-}
-
-impl SourceArgs {
-    fn config(&self) -> Result<Config> {
-        let (_, value) = load_config(self.config.as_deref(), &self.path)?;
-        validate_config(&value)?;
-        let mut config = Config::parse_toml(&toml::to_string(&value)?)?;
-        config.apply_scope_overrides(
-            self.include_hidden,
-            self.include_generated,
-            self.no_gitignore,
-            self.exclude_tests,
-            &self.ignore_paths,
-        );
-        Ok(config)
-    }
 }
 
 #[derive(Debug, Args)]
@@ -112,7 +77,7 @@ enum CleanFormat {
 #[derive(Debug, Args)]
 struct PickCommand {
     #[command(flatten)]
-    source: SourceArgs,
+    source: ScopeArgs,
     #[command(flatten)]
     selection: SelectionArgs,
     #[arg(long, value_enum, default_value_t = PickFormat::Human)]
@@ -124,7 +89,7 @@ struct PickCommand {
 #[derive(Debug, Args)]
 struct CleanCommand {
     #[command(flatten)]
-    source: SourceArgs,
+    source: ScopeArgs,
     #[command(flatten)]
     selection: SelectionArgs,
     /// Remove every comment in scope, including documentation, licenses and tool directives.
@@ -147,7 +112,7 @@ pub(super) fn run(command: CommentsCommand) -> Result<()> {
         CommentCommand::Pick(command) => {
             let inventory = engine::pick(
                 &command.source.path,
-                &command.source.config()?,
+                &command.source.load_engine_config()?,
                 &command.selection.selection(),
             )?;
             let output = match command.output {
@@ -170,11 +135,11 @@ fn clean(command: CleanCommand) -> Result<()> {
     let plan = if let Some(path) = &command.plan {
         load_plan(path, &command.source.path)?
     } else if command.all {
-        engine::prepare_all(&command.source.path, &command.source.config()?)?
+        engine::prepare_all(&command.source.path, &command.source.load_engine_config()?)?
     } else {
         engine::prepare(
             &command.source.path,
-            &command.source.config()?,
+            &command.source.load_engine_config()?,
             &command.selection.selection(),
         )?
     };

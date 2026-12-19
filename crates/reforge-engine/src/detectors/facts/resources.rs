@@ -328,27 +328,11 @@ fn extract_where_columns(window_lower: &str) -> BTreeSet<String> {
         .iter()
         .chain(EXTRA_SCOPE_COLUMNS.iter())
     {
-        if contains_word(tail, column) {
+        if super::contains_bounded_token(tail, column, false) {
             columns.insert((*column).to_string());
         }
     }
     columns
-}
-
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    for (idx, _) in haystack.match_indices(needle) {
-        let before_ok = idx == 0
-            || !haystack.as_bytes()[idx - 1].is_ascii_alphanumeric()
-                && haystack.as_bytes()[idx - 1] != b'_';
-        let after_idx = idx + needle.len();
-        let after_ok = after_idx >= haystack.len()
-            || !haystack.as_bytes()[after_idx].is_ascii_alphanumeric()
-                && haystack.as_bytes()[after_idx] != b'_';
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
 }
 
 fn extract_state_file_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
@@ -457,8 +441,8 @@ fn extract_call_env_var(line: &str) -> Option<(String, AccessMode)> {
             continue;
         };
         let tail = &line[pos + marker.len()..];
-        let name = quoted_literals(tail).into_iter().next()?;
-        if !is_env_var_name(&name) {
+        let name = first_quoted_literal(tail)?;
+        if !super::is_upper_snake_ident(&name, 3, 64, false) {
             return None;
         }
         let actual = if marker == "os.environ[" && tail.contains("] =") {
@@ -477,7 +461,7 @@ fn extract_process_env_var(line: &str) -> Option<(String, AccessMode)> {
     let name = tail
         .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .next()?;
-    if !is_env_var_name(name) {
+    if !super::is_upper_snake_ident(name, 3, 64, false) {
         return None;
     }
     let after = tail[name.len()..].trim_start();
@@ -489,13 +473,18 @@ fn extract_process_env_var(line: &str) -> Option<(String, AccessMode)> {
     Some((name.to_string(), access))
 }
 
-fn is_env_var_name(name: &str) -> bool {
-    name.len() >= 3
-        && name.len() <= 64
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
-        && name.chars().any(|ch| ch.is_ascii_uppercase())
+pub(crate) fn is_split_writers(writer_files: usize, writer_buckets: usize) -> bool {
+    writer_files >= 2 && (writer_buckets >= 2 || writer_files >= 3)
+}
+
+pub(crate) fn is_split_state_readers(reader_buckets: usize) -> bool {
+    reader_buckets >= 3
+}
+
+pub(crate) fn first_quoted_literal(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let start = bytes.iter().position(|b| matches!(b, b'"' | b'\''))?;
+    read_quoted_span(text, bytes, start, bytes[start]).map(|(literal, _)| literal)
 }
 
 pub(crate) fn quoted_literals(text: &str) -> Vec<String> {

@@ -5,8 +5,13 @@ struct AssemblyIndex {
     package_cache: bool,
 }
 
-fn scan_assemblies(root: &Path, config: &Config, scan: &mut Scan) -> Result<()> {
-    let assemblies = load_assemblies(root, &scan.paths);
+fn scan_assemblies(
+    root: &Path,
+    paths: &[PathBuf],
+    config: &Config,
+    scan: &mut Scan,
+) -> Result<()> {
+    let assemblies = load_assemblies(root, paths);
     scan.assemblies = assemblies.len();
     let index = AssemblyIndex {
         names: assemblies.iter().map(|item| item.name.clone()).collect(),
@@ -55,10 +60,8 @@ fn load_assembly(root: &Path, path: &Path) -> Option<Assembly> {
             .include_platforms
             .iter()
             .any(|value| value.eq_ignore_ascii_case("editor"))
-            || display_path
-                .split('/')
-                .any(|part| part.eq_ignore_ascii_case("editor")),
-        guid: fs::read_to_string(format!("{}.meta", path.display()))
+            || is_editor_path(&display_path),
+        guid: fs::read_to_string(meta_path(path))
             .ok()
             .and_then(|value| meta_guid(&value)),
     })
@@ -123,10 +126,7 @@ fn record_unresolved_assembly(
             scan,
             "unresolved_assembly_reference",
             &assembly.path,
-            1,
             &format!("Unity assembly reference '{reference}' could not be resolved"),
-            1,
-            1,
         );
     }
 }
@@ -144,13 +144,10 @@ fn record_runtime_editor_dependency(
             scan,
             "runtime_editor_dependency",
             &assembly.path,
-            1,
             &format!(
                 "runtime Unity assembly {} depends on Editor-only assembly {target}",
                 assembly.name
             ),
-            1,
-            1,
         );
     }
 }

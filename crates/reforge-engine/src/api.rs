@@ -348,23 +348,28 @@ pub struct AnalyzeOptions {
     pub diagnostics_output: Option<PathBuf>,
 }
 
-pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
-    analyze_selected(options)
+impl Config {
+    pub(crate) fn effective_config(&self, root: PathBuf, reproducible: bool) -> EffectiveConfig {
+        let mut args = EffectiveConfig::defaults_for_path(root);
+        args.reproducible = reproducible;
+        args.progress = ProgressMode::Never;
+        args.filters.include_hidden = self.scope.include_hidden;
+        args.filters.include_generated = self.scope.include_generated;
+        args.filters.no_gitignore = self.scope.no_gitignore;
+        args.filters.exclude_tests = self.scope.exclude_tests;
+        args.filters.ignore_paths = self.scope.ignore_paths.clone();
+        args
+    }
 }
 
-fn analyze_selected(options: &AnalyzeOptions) -> Result<Report> {
+pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
     let root = options
         .root
         .canonicalize()
         .with_context(|| format!("failed to resolve analysis root {}", options.root.display()))?;
-    let mut args = EffectiveConfig::defaults_for_path(root.clone());
-    args.reproducible = options.reproducible;
-    args.progress = ProgressMode::Never;
-    args.filters.include_hidden = options.config.scope.include_hidden;
-    args.filters.include_generated = options.config.scope.include_generated;
-    args.filters.no_gitignore = options.config.scope.no_gitignore;
-    args.filters.exclude_tests = options.config.scope.exclude_tests;
-    args.filters.ignore_paths = options.config.scope.ignore_paths.clone();
+    let args = options
+        .config
+        .effective_config(root.clone(), options.reproducible);
     let mut progress = NoopProgress;
     let scan_plan = crate::scan::ExecutionPlan {
         codebase: options.config.enabled.contains(&Analysis::Codebase),
@@ -431,10 +436,10 @@ pub fn rules(analyses: &BTreeSet<Analysis>) -> Vec<serde_json::Value> {
                 "rule": entry.rule,
                 "analysis": entry.analysis,
                 "family": entry.family.qualified(&entry.analysis),
-                "subjects": entry.allowed_subjects.iter().map(|subject| subject_name(*subject)).collect::<Vec<_>>(),
+                "subjects": entry.allowed_subjects.iter().map(|subject| subject.as_str()).collect::<Vec<_>>(),
                 "observation": {
-                    "source": observation_source_name(entry.observation_source),
-                    "unit": observation_unit(entry.observation_source),
+                    "source": entry.observation_source.source_name(),
+                    "unit": entry.observation_source.unit(),
                 },
                 "description": entry.description,
                 "guidance": entry.family.guidance(),
@@ -450,45 +455,6 @@ pub fn rules(analyses: &BTreeSet<Analysis>) -> Vec<serde_json::Value> {
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left["rule"].as_str().cmp(&right["rule"].as_str()));
     entries
-}
-
-fn subject_name(scope: crate::model::SubjectKind) -> &'static str {
-    use crate::model::SubjectKind;
-    match scope {
-        SubjectKind::Repository => "repository",
-        SubjectKind::Directory => "directory",
-        SubjectKind::File => "file",
-        SubjectKind::Symbol => "symbol",
-        SubjectKind::Group => "group",
-    }
-}
-
-fn observation_source_name(source: crate::model::ObservationSource) -> &'static str {
-    use crate::model::ObservationSource as O;
-    match source {
-        O::Repositories => "repositories",
-        O::Directories => "directories",
-        O::Files => "files",
-        O::Functions => "functions",
-        O::Types => "types",
-        O::FunctionPairs => "function_pairs",
-        O::DependencyNodes => "dependency_nodes",
-        O::DataflowSources => "dataflow_sources",
-    }
-}
-
-fn observation_unit(source: crate::model::ObservationSource) -> &'static str {
-    use crate::model::ObservationSource as O;
-    match source {
-        O::Repositories => "repository",
-        O::Directories => "directory",
-        O::Files => "file",
-        O::Functions => "function",
-        O::Types => "type",
-        O::FunctionPairs => "function_pair",
-        O::DependencyNodes => "dependency_node",
-        O::DataflowSources => "dataflow_source",
-    }
 }
 
 struct RuleDefinition {

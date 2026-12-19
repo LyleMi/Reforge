@@ -314,49 +314,5 @@ fn display_path(path: &Path) -> String {
 }
 
 fn known_detection_kinds() -> Vec<String> {
-    [
-        Rule::LargeFile,
-        Rule::LargeDirectory,
-        Rule::DebtMarker,
-        Rule::SimilarFunctions,
-        Rule::LongFunction,
-        Rule::ComplexFunction,
-        Rule::DeepNesting,
-        Rule::ManyParameters,
-        Rule::LargeType,
-        Rule::LargePublicSurface,
-        Rule::ImportHeavyFile,
-        Rule::FunctionProliferation,
-        Rule::LowModuleCohesion,
-        Rule::RedefinedName,
-        Rule::DuplicateFile,
-        Rule::UnusedFunction,
-        Rule::RepeatedLiteral,
-        Rule::RepeatedErrorPattern,
-        Rule::TestDuplication,
-        Rule::HappyPathOnlyTests,
-        Rule::FileNamingDrift,
-        Rule::DirectoryDrift,
-        Rule::DataClump,
-        Rule::ParallelImplementation,
-        Rule::ShadowedAbstraction,
-        Rule::DuplicateTypeShape,
-        Rule::ConfigKeyDrift,
-        Rule::FixtureFactoryDrift,
-        Rule::GenericBucketDrift,
-        Rule::AdapterBoundaryBypass,
-        Rule::AdapterFlowBypass,
-        Rule::StaleCompatibilityPath,
-        Rule::DependencyCycle,
-        Rule::DependencyHub,
-        Rule::VocabularyDrift,
-        Rule::SplitResourceOwnership,
-        Rule::IgnoredBoundaryInput,
-        Rule::DeviantEntryGuard,
-        Rule::AntiGaming,
-        Rule::ArchitectureContract,
-    ]
-    .into_iter()
-    .map(serialized_rule)
-    .collect()
+    Rule::ALL.iter().copied().map(serialized_rule).collect()
 }

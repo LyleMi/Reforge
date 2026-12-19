@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{canonical_path, content_fingerprint, evidence_id, issue_id};
@@ -20,18 +22,12 @@ impl EntityRef {
         }
     }
 
-    pub(crate) fn canonicalized(mut self) -> Self {
-        self.path = canonical_path(&self.path);
-        self
-    }
-
     pub(crate) fn identity(&self) -> String {
-        let entity = self.clone().canonicalized();
         format!(
             "{}:{}:{}",
-            entity.key,
-            entity.path,
-            entity.symbol.as_deref().unwrap_or_default()
+            self.key,
+            canonical_path(&self.path),
+            self.symbol.as_deref().unwrap_or_default()
         )
     }
 }
@@ -51,11 +47,11 @@ impl Subject {
         match &mut self {
             Self::Repository => {}
             Self::Directory { entity } | Self::File { entity } | Self::Symbol { entity } => {
-                *entity = entity.clone().canonicalized();
+                entity.path = canonical_path(&entity.path);
             }
             Self::Group { members } => {
                 for member in &mut *members {
-                    *member = member.clone().canonicalized();
+                    member.path = canonical_path(&member.path);
                 }
                 members.sort();
                 members.dedup();
@@ -65,19 +61,23 @@ impl Subject {
     }
 
     pub fn identity(&self) -> String {
-        match self.clone().canonicalized() {
+        match self {
             Self::Repository => "repository".into(),
             Self::Directory { entity } => format!("directory:{}", entity.identity()),
             Self::File { entity } => format!("file:{}", entity.identity()),
             Self::Symbol { entity } => format!("symbol:{}", entity.identity()),
-            Self::Group { members } => format!(
-                "group:{}",
-                members
+            Self::Group { members } => {
+                let ordered = members
                     .iter()
-                    .map(EntityRef::identity)
+                    .map(|m| (m.key.as_str(), canonical_path(&m.path), m.symbol.as_deref()))
+                    .collect::<BTreeSet<_>>();
+                let joined = ordered
+                    .into_iter()
+                    .map(|(key, path, sym)| format!("{key}:{path}:{}", sym.unwrap_or_default()))
                     .collect::<Vec<_>>()
-                    .join("|")
-            ),
+                    .join("|");
+                format!("group:{joined}")
+            }
         }
     }
 

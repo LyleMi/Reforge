@@ -84,27 +84,7 @@ impl DetectedEvidenceInput {
 }
 
 fn language_for_path(path: &str) -> &'static str {
-    match std::path::Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    {
-        Some("rs") => "rust",
-        Some("js" | "jsx" | "mjs" | "cjs") => "javascript",
-        Some("ts" | "mts" | "cts") => "typescript",
-        Some("tsx" | "vue") => "tsx",
-        Some("py") => "python",
-        Some("go") => "go",
-        Some("java") => "java",
-        Some("cs" | "csx") => "csharp",
-        Some("kt") => "kotlin",
-        Some("php") => "php",
-        Some("rb") => "ruby",
-        Some("sh" | "bash") => "bash",
-        Some("ps1" | "psm1") => "powershell",
-        Some("c") => "c",
-        Some("cc" | "cpp") => "cpp",
-        _ => "unknown",
-    }
+    crate::lang::language_name_for_path(std::path::Path::new(path)).unwrap_or("unknown")
 }
 
 impl From<DetectedEvidenceInput> for DetectedEvidence {

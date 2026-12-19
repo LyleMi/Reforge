@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use crate::detectors::concepts::{is_useful_concept_word, split_identifier_words};
 use crate::detectors::similarity::SourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::model::{DetectedEvidence, DetectedMeasurement, RelatedLocation, Rule};
 use crate::scan::is_test_source;
 
@@ -20,6 +21,7 @@ type Occurrence = RelatedLocation;
 #[derive(Debug, Clone)]
 struct FunctionSignal {
     occurrence: Occurrence,
+    language: Option<LanguageFamily>,
     words: Vec<String>,
     file_words: Vec<String>,
     is_test: bool,
@@ -75,9 +77,11 @@ struct BypassRule {
 
 struct OccurrenceGroupSpec {
     threshold: usize,
+    min_unique_files: usize,
     kind: Rule,
     message: fn(&str, usize) -> String,
-    require_cross_file: bool,
+    unit: &'static str,
+    dedup_by_name: bool,
 }
 
 pub(crate) const RULES: &[Rule] = &[
@@ -106,12 +110,13 @@ pub fn scan_concept_drift_selected(
 ) -> Vec<DetectedEvidence> {
     let mut signals = DriftSignals::default();
 
+    let inventories = wanted(Rule::AdapterBoundaryBypass).then(|| boundary_inventories(files));
+
     for file in files {
-        let boundaries = if wanted(Rule::AdapterBoundaryBypass) {
-            boundary_inventory(files, &file.path)
-        } else {
-            BoundaryInventory::default()
-        };
+        let boundaries = inventories
+            .as_ref()
+            .and_then(|map| map.get(&package_prefix(&file.path)).copied())
+            .unwrap_or_default();
         collect_file_signals(file, options, boundaries, &mut signals, &wanted);
     }
 
@@ -129,18 +134,22 @@ pub fn scan_concept_drift_selected(
         signals.config_keys,
         OccurrenceGroupSpec {
             threshold: options.min_repeated_occurrences.max(2),
+            min_unique_files: 2,
             kind: Rule::ConfigKeyDrift,
             message: config_key_drift_message,
-            require_cross_file: true,
+            unit: "occurrences",
+            dedup_by_name: true,
         },
     ));
     detections.extend(group_occurrences(
         signals.fixture_factories,
         OccurrenceGroupSpec {
             threshold: options.min_data_shape_occurrences.max(2),
+            min_unique_files: 2,
             kind: Rule::FixtureFactoryDrift,
             message: fixture_factory_drift_message,
-            require_cross_file: true,
+            unit: "occurrences",
+            dedup_by_name: true,
         },
     ));
     detections.extend(generic_bucket_detections(
@@ -242,6 +251,7 @@ fn collect_function_signals(
     is_test: bool,
     signals: &mut DriftSignals,
 ) {
+    let language = adapter_for_path(&file.path).map(|adapter| adapter.family);
     for (index, line) in file.source.lines().enumerate() {
         let Some(name) = function_or_class_name(line) else {
             continue;
@@ -258,6 +268,7 @@ fn collect_function_signals(
                 name: Some(name.clone()),
                 entity_key: None,
             },
+            language,
             words,
             file_words: file_words.to_vec(),
             is_test,

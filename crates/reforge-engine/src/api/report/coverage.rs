@@ -331,23 +331,9 @@ fn dataflow_supports(language: &str) -> bool {
 }
 
 pub(super) fn language_for_path(path: &str) -> Option<&'static str> {
-    let extension = Path::new(path).extension()?.to_str()?;
-    match extension {
-        "rs" => Some("rust"),
-        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
-        "ts" | "mts" | "cts" => Some("typescript"),
-        "tsx" | "vue" => Some("tsx"),
-        "py" => Some("python"),
-        "go" => Some("go"),
-        "java" => Some("java"),
-        "cs" | "csx" => Some("csharp"),
-        "kt" => Some("kotlin"),
-        "php" => Some("php"),
-        "rb" => Some("ruby"),
-        "sh" | "bash" => Some("bash"),
-        "ps1" | "psm1" => Some("powershell"),
-        "c" | "cc" | "cpp" => Some("cpp"),
-        _ => None,
+    match crate::lang::language_name_for_path(Path::new(path)) {
+        Some("c") => Some("cpp"),
+        other => other,
     }
 }
 

@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::model::{
-    DetectedEvidence, DetectedMeasurement, FlowEdgeKind, FlowResolution, FlowWitness,
-    FlowWitnessStep, MetricId, RelatedLocation, Rule,
+    DetectedEvidence, DetectedMeasurement, FlowEdgeKind, FlowResolution, MetricId, RelatedLocation,
+    Rule,
 };
 use crate::scan::config::DataFlowConfig;
 
-use super::model::{CallTransition, FlowGraph, NodeId};
+use super::model::{CallTransition, FlowDetection, FlowGraph, NodeId};
 
 mod fan_out;
 use fan_out::{fan_out_detection, fan_out_observation};
@@ -38,7 +37,7 @@ struct SourcePaths {
 }
 
 pub(super) fn evaluate(graph: &FlowGraph, config: &DataFlowConfig) -> ObserveResult {
-    let outgoing = outgoing_edges(graph);
+    let outgoing = graph.outgoing_edges(true);
     let incoming = incoming_counts(graph);
     let sources = graph
         .nodes
@@ -123,16 +122,6 @@ fn evaluate_source(
     }
 }
 
-fn outgoing_edges(graph: &FlowGraph) -> BTreeMap<NodeId, Vec<usize>> {
-    let mut outgoing = BTreeMap::<NodeId, Vec<usize>>::new();
-    for (index, edge) in graph.edges.iter().enumerate() {
-        if edge.resolution == FlowResolution::Exact {
-            outgoing.entry(edge.from).or_default().push(index);
-        }
-    }
-    outgoing
-}
-
 fn incoming_counts(graph: &FlowGraph) -> BTreeMap<NodeId, usize> {
     let mut incoming = BTreeMap::new();
     for edge in &graph.edges {
@@ -199,8 +188,8 @@ fn visit_search_state(
     let edges = search
         .outgoing
         .get(&state.node)
-        .cloned()
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if edges.is_empty() {
         let full = record_terminal(search, state.node, path, &mut accumulator.paths);
         accumulator.truncated += usize::from(full) * accumulator.queue.len();
@@ -213,7 +202,7 @@ fn visit_search_state(
         accumulator.truncated += edges.len();
         return true;
     }
-    for edge_index in edges {
+    for &edge_index in edges {
         enqueue_edge(search, accumulator, &state, &path, edge_index);
     }
     true
@@ -226,10 +215,11 @@ fn enqueue_edge(
     path: &[usize],
     edge_index: usize,
 ) {
-    let mut candidate = path.to_vec();
-    candidate.push(edge_index);
-    if function_hops_for_edges(&candidate, search.graph) > search.max_function_hops
-        || module_hops_for_edges(&candidate, search.graph) > search.max_module_hops
+    let added_fn =
+        usize::from(search.graph.edges[edge_index].kind == FlowEdgeKind::ArgumentToParameter);
+    let added_mod = usize::from(search.graph.is_module_hop(edge_index));
+    if search.graph.function_hops(path) + added_fn > search.max_function_hops
+        || search.graph.module_hops(path) + added_mod > search.max_module_hops
     {
         accumulator.truncated += 1;
         return;
@@ -343,62 +333,23 @@ fn relay_detection(
             "percent",
         ),
     ];
-    let mut detection = DetectedEvidence::from(
-        DetectedEvidenceInput::new(
-            Rule::ExcessiveRelay,
-            source.path.clone(),
-            Some(source.line),
-            format!(
-                "value {} is relayed across {function_hops} functions and {module_hops} modules before reaching {}",
-                source.name, sink.function
-            ),
-            metrics,
-        )
-        .with_related_locations(related_locations(path, graph))
-        .with_subject(
-            crate::model::DetectedSubject::Symbol {
-                declaration_kind: "function".into(),
-                name: source.function.clone(),
-                signature: None,
-            },
-            source.language.clone(),
+    graph.build_detection(FlowDetection {
+        rule: Rule::ExcessiveRelay,
+        source: path.source,
+        message: format!(
+            "value {} is relayed across {function_hops} functions and {module_hops} modules before reaching {}",
+            source.name, sink.function
         ),
-    );
-    detection.flow_witness = Some(witness("excessive_relay", path, graph));
-    detection.normalize_flow_anchor();
-    detection
-}
-
-fn witness(rule: &str, path: &ObservedPath, graph: &FlowGraph) -> FlowWitness {
-    FlowWitness {
-        policy: format!("observe:{rule}"),
-        source: graph.nodes[path.source].clone(),
-        ordered_steps: path
-            .edges
-            .iter()
-            .map(|index| {
-                let edge = &graph.edges[*index];
-                FlowWitnessStep {
-                    kind: edge.kind,
-                    resolution: edge.resolution,
-                    from: graph.nodes[edge.from].id.clone(),
-                    to: graph.nodes[edge.to].id.clone(),
-                    path: edge.path.clone(),
-                    line: edge.line,
-                    name: edge.name.clone(),
-                }
-            })
-            .collect(),
-        sink: graph.nodes[path.sink].clone(),
-        module_hops: module_hops(path, graph),
-        function_hops: function_hops(path, graph),
-        call_edges: function_hops(path, graph),
-        path_steps: path.edges.len(),
-        truncated: false,
-        resolution: FlowResolution::Exact,
-        limitations: Vec::new(),
-        conforming_path: None,
-    }
+        metrics,
+        related: related_locations(path, graph),
+        witness: graph.exact_witness(
+            "observe:excessive_relay".into(),
+            path.source,
+            path.sink,
+            &path.edges,
+            None,
+        ),
+    })
 }
 
 fn related_locations(path: &ObservedPath, graph: &FlowGraph) -> Vec<RelatedLocation> {
@@ -421,28 +372,11 @@ fn related_locations(path: &ObservedPath, graph: &FlowGraph) -> Vec<RelatedLocat
 }
 
 fn function_hops(path: &ObservedPath, graph: &FlowGraph) -> usize {
-    function_hops_for_edges(&path.edges, graph)
-}
-
-fn function_hops_for_edges(edges: &[usize], graph: &FlowGraph) -> usize {
-    edges
-        .iter()
-        .filter(|index| graph.edges[**index].kind == FlowEdgeKind::ArgumentToParameter)
-        .count()
+    graph.function_hops(&path.edges)
 }
 
 fn module_hops(path: &ObservedPath, graph: &FlowGraph) -> usize {
-    module_hops_for_edges(&path.edges, graph)
-}
-
-fn module_hops_for_edges(edges: &[usize], graph: &FlowGraph) -> usize {
-    edges
-        .iter()
-        .filter(|index| {
-            let edge = &graph.edges[**index];
-            graph.nodes[edge.from].module != graph.nodes[edge.to].module
-        })
-        .count()
+    graph.module_hops(&path.edges)
 }
 
 fn relay_ratio_percent(path: &ObservedPath, graph: &FlowGraph) -> usize {

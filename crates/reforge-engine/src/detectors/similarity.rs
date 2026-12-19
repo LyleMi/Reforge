@@ -9,7 +9,7 @@ use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{
     BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
     GENERATOR_FUNCTION_DECLARATION, LanguageFamily, METHOD_DECLARATION, METHOD_DEFINITION,
-    NAME_FIELD, adapter_for_source, child_by_kind, has_rust_cfg_test_attribute,
+    NAME_FIELD, adapter_for_source, child_by_kind, has_ancestor_kind, has_rust_cfg_test_attribute,
     is_identifier_like_kind,
 };
 use crate::model::{DetectedEvidence, DetectedMeasurement, RelatedLocation, Rule};
@@ -58,8 +58,21 @@ pub trait SimilarFunctionProgress {
     fn report_compare_progress(&mut self, _completed: usize, _total: usize) {}
 }
 
+#[cfg(test)]
+impl SourceFile {
+    pub(crate) fn new(path: &str, source: &str) -> Self {
+        Self {
+            path: PathBuf::from(path),
+            display_path: path.to_string(),
+            source: source.into(),
+        }
+    }
+}
+
+#[cfg(test)]
 struct NoopSimilarityProgress;
 
+#[cfg(test)]
 impl SimilarFunctionProgress for NoopSimilarityProgress {}
 
 #[derive(Debug, Clone)]
@@ -105,7 +118,7 @@ impl TokenInterner {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn scan_similar_functions(
     files: &[SourceFile],
     options: &SimilarFunctionOptions,
@@ -113,6 +126,7 @@ pub fn scan_similar_functions(
     Ok(scan_similar_functions_report(files, options)?.detections)
 }
 
+#[cfg(test)]
 pub fn scan_similar_functions_report(
     files: &[SourceFile],
     options: &SimilarFunctionOptions,
@@ -121,6 +135,7 @@ pub fn scan_similar_functions_report(
     scan_similar_functions_report_with_progress(files, options, &mut progress)
 }
 
+#[cfg(test)]
 pub fn scan_similar_functions_report_with_progress(
     files: &[SourceFile],
     options: &SimilarFunctionOptions,
@@ -168,6 +183,7 @@ pub(crate) fn scan_parsed_similar_functions_report_with_progress(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn parse_source_files(files: &[SourceFile]) -> Result<Vec<ParsedSourceFile>> {
     files
         .iter()

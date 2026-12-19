@@ -186,9 +186,7 @@ fn scan_file(
     scan.stats.source_files_analyzed += 1;
     let source: Arc<str> = Arc::from(source);
     let display_path = display_path(path);
-    let is_test = is_test_source(path)
-        || (path.extension().and_then(|value| value.to_str()) == Some("cs")
-            && (source.contains("[Test]") || source.contains("[UnityTest]")));
+    let is_test = is_test_source(path) || is_csharp_test_source(path, &source);
 
     record_file_observations(&display_path, &source, is_test, options, scan);
     scan_structure_source(path, display_path, source, cache, scan)?;
@@ -323,35 +321,7 @@ fn has_debt_marker(line: &str) -> bool {
 }
 
 fn is_supported_source(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some(
-            "c" | "cc"
-                | "cpp"
-                | "cs"
-                | "csx"
-                | "go"
-                | "java"
-                | "js"
-                | "jsx"
-                | "mjs"
-                | "cjs"
-                | "kt"
-                | "php"
-                | "py"
-                | "rb"
-                | "rs"
-                | "ts"
-                | "tsx"
-                | "vue"
-                | "mts"
-                | "cts"
-                | "sh"
-                | "bash"
-                | "ps1"
-                | "psm1"
-        )
-    )
+    crate::lang::language_name_for_path(path).is_some()
 }
 
 fn is_hidden(entry: &DirEntry) -> bool {
@@ -430,10 +400,14 @@ pub(crate) fn is_test_source(path: &Path) -> bool {
     }) || nearest_asmdef_is_test_assembly(path)
 }
 
+fn is_csharp_test_source(path: &Path, source: &str) -> bool {
+    path.extension().and_then(|value| value.to_str()) == Some("cs")
+        && (source.contains("[Test]") || source.contains("[UnityTest]"))
+}
+
 fn csharp_source_declares_tests(path: &Path) -> bool {
     path.extension().and_then(|value| value.to_str()) == Some("cs")
-        && fs::read_to_string(path)
-            .is_ok_and(|source| source.contains("[Test]") || source.contains("[UnityTest]"))
+        && fs::read_to_string(path).is_ok_and(|source| is_csharp_test_source(path, &source))
 }
 
 fn nearest_asmdef_is_test_assembly(path: &Path) -> bool {
@@ -462,10 +436,6 @@ fn directory_has_test_asmdef(directory: &Path) -> bool {
         .any(|asmdef| {
             fs::read_to_string(asmdef).is_ok_and(|source| source.contains("TestAssemblies"))
         })
-}
-
-fn display_path(path: &Path) -> String {
-    crate::pathing::display_path(path)
 }
 
 #[cfg(test)]

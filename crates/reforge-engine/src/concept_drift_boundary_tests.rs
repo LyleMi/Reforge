@@ -1,14 +1,4 @@
-use std::path::PathBuf;
-
 use super::*;
-
-fn source_file(path: &str, source: &str) -> SourceFile {
-    SourceFile {
-        path: PathBuf::from(path),
-        display_path: path.to_string(),
-        source: source.into(),
-    }
-}
 
 fn options() -> ConceptDriftOptions {
     ConceptDriftOptions {
@@ -22,23 +12,23 @@ fn options() -> ConceptDriftOptions {
 #[test]
 fn detects_adapter_boundary_bypasses_when_boundary_exists() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/http/client.ts",
             "export function request() { return fetch('/api/users'); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/features/users.ts",
             "export function loadUsers() { return fetch('/api/users'); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/jobs/sync.ts",
             "export function syncUsers() { return axios.get('/api/users'); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/reports/users.ts",
             "export function reportUsers() { return fetch('/api/users'); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/workers/users.ts",
             "export function refreshUsers() { return fetch('/api/users'); }",
         ),
@@ -64,14 +54,14 @@ fn detects_adapter_boundary_bypasses_when_boundary_exists() {
 #[test]
 fn test_only_boundary_does_not_enable_production_bypass_detection() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/structural_tests/file_signals.rs",
             "fn file_adapter() {}",
         ),
-        source_file("src/a.rs", "fn a() { std::fs::read(\"a\"); }"),
-        source_file("src/b.rs", "fn b() { std::fs::read(\"b\"); }"),
-        source_file("src/c.rs", "fn c() { std::fs::read(\"c\"); }"),
-        source_file("src/d.rs", "fn d() { std::fs::read(\"d\"); }"),
+        SourceFile::new("src/a.rs", "fn a() { std::fs::read(\"a\"); }"),
+        SourceFile::new("src/b.rs", "fn b() { std::fs::read(\"b\"); }"),
+        SourceFile::new("src/c.rs", "fn c() { std::fs::read(\"c\"); }"),
+        SourceFile::new("src/d.rs", "fn d() { std::fs::read(\"d\"); }"),
     ];
 
     assert_no_boundary_bypass(&files);
@@ -80,14 +70,14 @@ fn test_only_boundary_does_not_enable_production_bypass_detection() {
 #[test]
 fn boundary_in_another_workspace_package_does_not_create_bypasses() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "tools/workflow/src/storage.rs",
             "fn save() { std::fs::write(\"state\", \"value\"); }",
         ),
-        source_file("crates/engine/src/a.rs", "fn a() { std::fs::read(\"a\"); }"),
-        source_file("crates/engine/src/b.rs", "fn b() { std::fs::read(\"b\"); }"),
-        source_file("crates/engine/src/c.rs", "fn c() { std::fs::read(\"c\"); }"),
-        source_file("crates/engine/src/d.rs", "fn d() { std::fs::read(\"d\"); }"),
+        SourceFile::new("crates/engine/src/a.rs", "fn a() { std::fs::read(\"a\"); }"),
+        SourceFile::new("crates/engine/src/b.rs", "fn b() { std::fs::read(\"b\"); }"),
+        SourceFile::new("crates/engine/src/c.rs", "fn c() { std::fs::read(\"c\"); }"),
+        SourceFile::new("crates/engine/src/d.rs", "fn d() { std::fs::read(\"d\"); }"),
     ];
 
     assert_no_boundary_bypass(&files);
@@ -96,14 +86,14 @@ fn boundary_in_another_workspace_package_does_not_create_bypasses() {
 #[test]
 fn generic_file_names_do_not_establish_a_filesystem_boundary() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "crates/engine/src/detectors/duplicate_files.rs",
             "fn find_duplicates() {}",
         ),
-        source_file("crates/engine/src/a.rs", "fn a() { std::fs::read(\"a\"); }"),
-        source_file("crates/engine/src/b.rs", "fn b() { std::fs::read(\"b\"); }"),
-        source_file("crates/engine/src/c.rs", "fn c() { std::fs::read(\"c\"); }"),
-        source_file("crates/engine/src/d.rs", "fn d() { std::fs::read(\"d\"); }"),
+        SourceFile::new("crates/engine/src/a.rs", "fn a() { std::fs::read(\"a\"); }"),
+        SourceFile::new("crates/engine/src/b.rs", "fn b() { std::fs::read(\"b\"); }"),
+        SourceFile::new("crates/engine/src/c.rs", "fn c() { std::fs::read(\"c\"); }"),
+        SourceFile::new("crates/engine/src/d.rs", "fn d() { std::fs::read(\"d\"); }"),
     ];
 
     assert_no_boundary_bypass(&files);
@@ -112,15 +102,15 @@ fn generic_file_names_do_not_establish_a_filesystem_boundary() {
 #[test]
 fn skips_adapter_boundary_bypasses_in_support_scripts() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/shared/file-utils.ts",
             "export function readFile(path: string) { return path; }",
         ),
-        source_file(
+        SourceFile::new(
             "scripts/import-fixtures.ts",
             "export function importFixtures() { return fs.readFileSync('fixtures.json', 'utf-8'); }",
         ),
-        source_file(
+        SourceFile::new(
             "scripts/export-fixtures.ts",
             "export function exportFixtures() { return fs.writeFileSync('fixtures.json', '{}'); }",
         ),
@@ -132,23 +122,23 @@ fn skips_adapter_boundary_bypasses_in_support_scripts() {
 #[test]
 fn skips_differential_and_oracle_operational_harnesses() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/shared/file-utils.ts",
             "export function readFile(path: string) { return path; }",
         ),
-        source_file(
+        SourceFile::new(
             "tools/differential.sh",
             "function compare_outputs() { fs.readFileSync('actual.json'); }",
         ),
-        source_file(
+        SourceFile::new(
             "benches/oracle.ps1",
             "function Invoke-Oracle { fs.readFileSync('expected.json'); }",
         ),
-        source_file(
+        SourceFile::new(
             "benchmarks/differential.ts",
             "export function differentialRun() { return fs.readFileSync('result.json'); }",
         ),
-        source_file(
+        SourceFile::new(
             "scripts/oracle.py",
             "def oracle_result(): return fs.readFileSync('golden.json')",
         ),
@@ -160,19 +150,19 @@ fn skips_differential_and_oracle_operational_harnesses() {
 #[test]
 fn skips_adapter_boundary_bypasses_in_cli_entrypoints() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/shared/logger.ts",
             "export function logInfo(message: string) { return message; }",
         ),
-        source_file(
+        SourceFile::new(
             "src/cli/import.ts",
             "export function importData() { console.log('import'); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/cli/export.ts",
             "export function exportData() { console.log('export'); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/cli/check.ts",
             "export function checkData() { console.log('check'); }",
         ),

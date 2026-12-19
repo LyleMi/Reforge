@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct FanOutObservation {
     witness: ObservedPath,
     sink_count: usize,
+    module_count: usize,
     branch_count: usize,
     paths: Vec<ObservedPath>,
 }
@@ -28,6 +29,7 @@ pub(super) fn fan_out_observation(
     Some(FanOutObservation {
         witness: witness.clone(),
         sink_count,
+        module_count,
         branch_count: observed.branch_nodes.len(),
         paths,
     })
@@ -66,7 +68,7 @@ pub(super) fn fan_out_detection(
     let witness_path = &observation.witness;
     let paths = &observation.paths;
     let source = &graph.nodes[witness_path.source];
-    let modules = unique_sink_modules(paths, graph);
+    let modules = observation.module_count;
     let max_steps = paths
         .iter()
         .map(|path| path.edges.len())
@@ -74,30 +76,23 @@ pub(super) fn fan_out_detection(
         .unwrap_or_default();
     let metrics = fan_out_measurements(&observation, modules, max_steps, config);
     let related = sink_locations(paths, graph);
-    let mut detection = DetectedEvidence::from(
-        DetectedEvidenceInput::new(
-            Rule::FlowFanOut,
-            source.path.clone(),
-            Some(source.line),
-            format!(
-                "value {} fans out to {} independent sinks across {modules} modules",
-                source.name, observation.sink_count
-            ),
-            metrics,
-        )
-        .with_related_locations(related)
-        .with_subject(
-            crate::model::DetectedSubject::Symbol {
-                declaration_kind: "function".into(),
-                name: source.function.clone(),
-                signature: None,
-            },
-            source.language.clone(),
+    graph.build_detection(FlowDetection {
+        rule: Rule::FlowFanOut,
+        source: witness_path.source,
+        message: format!(
+            "value {} fans out to {} independent sinks across {modules} modules",
+            source.name, observation.sink_count
         ),
-    );
-    detection.flow_witness = Some(witness("flow_fan_out", witness_path, graph));
-    detection.normalize_flow_anchor();
-    detection
+        metrics,
+        related,
+        witness: graph.exact_witness(
+            "observe:flow_fan_out".into(),
+            witness_path.source,
+            witness_path.sink,
+            &witness_path.edges,
+            None,
+        ),
+    })
 }
 
 fn fan_out_measurements(

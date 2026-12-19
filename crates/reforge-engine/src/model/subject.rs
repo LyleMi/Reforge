@@ -70,6 +70,18 @@ pub enum SubjectKind {
     Group,
 }
 
+impl SubjectKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Repository => "repository",
+            Self::Directory => "directory",
+            Self::File => "file",
+            Self::Symbol => "symbol",
+            Self::Group => "group",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservationSource {
@@ -81,6 +93,47 @@ pub enum ObservationSource {
     FunctionPairs,
     DependencyNodes,
     DataflowSources,
+}
+
+impl ObservationSource {
+    pub(crate) const fn source_name(self) -> &'static str {
+        match self {
+            Self::Repositories => "repositories",
+            Self::Directories => "directories",
+            Self::Files => "files",
+            Self::Functions => "functions",
+            Self::Types => "types",
+            Self::FunctionPairs => "function_pairs",
+            Self::DependencyNodes => "dependency_nodes",
+            Self::DataflowSources => "dataflow_sources",
+        }
+    }
+
+    pub(crate) const fn metric_name(self) -> &'static str {
+        match self {
+            Self::Repositories => "repositories_scanned",
+            Self::Directories => "directories_scanned",
+            Self::Files => "files_scanned",
+            Self::Functions => "functions_analyzed",
+            Self::Types => "types_analyzed",
+            Self::FunctionPairs => "function_pairs_compared",
+            Self::DependencyNodes => "dependency_nodes_analyzed",
+            Self::DataflowSources => "dataflow_sources_evaluated",
+        }
+    }
+
+    pub(crate) const fn unit(self) -> &'static str {
+        match self {
+            Self::Repositories => "repository",
+            Self::Directories => "directory",
+            Self::Files => "file",
+            Self::Functions => "function",
+            Self::Types => "type",
+            Self::FunctionPairs => "function_pair",
+            Self::DependencyNodes => "dependency_node",
+            Self::DataflowSources => "dataflow_source",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -52,218 +52,75 @@ fn extract_function_parts<'tree>(
     node: Node<'tree>,
     extraction: CandidateExtraction<'_>,
 ) -> Option<(String, FunctionCategory, Node<'tree>)> {
+    let source = extraction.source;
     match extraction.family {
-        LanguageFamily::Rust => rust_function_parts(node, extraction.source),
-        LanguageFamily::JavaScriptTypeScript => javascript_function_parts(node, extraction.source),
-        LanguageFamily::Python => python_function_parts(node, extraction.source),
-        LanguageFamily::Go => go_function_parts(node, extraction.source),
-        _ => extract_added_language_function_parts(node, extraction),
-    }
-}
-
-fn rust_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if node.kind() != FUNCTION_ITEM {
-        return None;
-    }
-    let category = if has_ancestor_kind(node, "impl_item") {
-        FunctionCategory::Method
-    } else {
-        FunctionCategory::Function
-    };
-    named_parts(node, source, category)
-}
-
-fn javascript_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if !matches!(
-        node.kind(),
-        FUNCTION_DECLARATION | GENERATOR_FUNCTION_DECLARATION | METHOD_DEFINITION
-    ) {
-        return None;
-    }
-    let category = if node.kind() == METHOD_DEFINITION {
-        FunctionCategory::Method
-    } else {
-        FunctionCategory::Function
-    };
-    named_parts(node, source, category)
-}
-
-fn python_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    (node.kind() == FUNCTION_DEFINITION)
-        .then(|| named_parts(node, source, FunctionCategory::Function))?
-}
-
-fn go_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if !matches!(node.kind(), FUNCTION_DECLARATION | METHOD_DECLARATION) {
-        return None;
-    }
-    let category = if node.kind() == METHOD_DECLARATION {
-        FunctionCategory::Method
-    } else {
-        FunctionCategory::Function
-    };
-    named_parts(node, source, category)
-}
-
-fn named_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-    category: FunctionCategory,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    let name = node
-        .child_by_field_name(NAME_FIELD)?
-        .utf8_text(source.as_bytes())
-        .ok()?;
-    let body = node.child_by_field_name(BODY_FIELD)?;
-    Some((name.to_string(), category, body))
-}
-
-fn extract_added_language_function_parts<'tree>(
-    node: Node<'tree>,
-    extraction: CandidateExtraction<'_>,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    match extraction.family {
-        LanguageFamily::Java | LanguageFamily::CSharp => {
-            method_parts(node, extraction.source, extraction.family)
+        LanguageFamily::Kotlin if node.kind() == FUNCTION_DECLARATION => {
+            let name = node_name_text(node, source)?;
+            let body = child_by_kind(node, "function_body")?;
+            let category = if has_ancestor_kind(node, "class_declaration")
+                || has_ancestor_kind(node, "object_declaration")
+            {
+                FunctionCategory::Method
+            } else {
+                FunctionCategory::Function
+            };
+            Some((name, category, body))
         }
-        LanguageFamily::Kotlin => kotlin_function_parts(node, extraction.source),
-        LanguageFamily::Php => php_function_parts(node, extraction.source),
-        LanguageFamily::Ruby => ruby_method_parts(node, extraction.source),
-        LanguageFamily::Bash => bash_function_parts(node, extraction.source),
-        LanguageFamily::PowerShell => powershell_function_parts(node, extraction.source),
+        LanguageFamily::PowerShell if node.kind() == "function_statement" => {
+            let name = child_by_kind(node, "function_name")?
+                .utf8_text(source.as_bytes())
+                .ok()?
+                .to_string();
+            Some((
+                name,
+                FunctionCategory::Function,
+                child_by_kind(node, "script_block")?,
+            ))
+        }
+        family => {
+            let category = standard_function_category(node, family)?;
+            Some((
+                node_name_text(node, source)?,
+                category,
+                node.child_by_field_name(BODY_FIELD)?,
+            ))
+        }
+    }
+}
+
+fn standard_function_category(node: Node<'_>, family: LanguageFamily) -> Option<FunctionCategory> {
+    let kind = node.kind();
+    match (family, kind) {
+        (LanguageFamily::Rust, FUNCTION_ITEM) => Some(if has_ancestor_kind(node, "impl_item") {
+            FunctionCategory::Method
+        } else {
+            FunctionCategory::Function
+        }),
+        (LanguageFamily::JavaScriptTypeScript, METHOD_DEFINITION)
+        | (LanguageFamily::Go | LanguageFamily::Php | LanguageFamily::Java, METHOD_DECLARATION)
+        | (
+            LanguageFamily::CSharp,
+            METHOD_DECLARATION | "constructor_declaration" | "local_function_statement",
+        )
+        | (LanguageFamily::Ruby, "method" | "singleton_method") => Some(FunctionCategory::Method),
+        (
+            LanguageFamily::JavaScriptTypeScript,
+            FUNCTION_DECLARATION | GENERATOR_FUNCTION_DECLARATION,
+        )
+        | (
+            LanguageFamily::Python | LanguageFamily::Php | LanguageFamily::Bash,
+            FUNCTION_DEFINITION,
+        )
+        | (LanguageFamily::Go, FUNCTION_DECLARATION) => Some(FunctionCategory::Function),
         _ => None,
     }
 }
 
-fn method_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-    family: LanguageFamily,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    let is_supported = node.kind() == METHOD_DECLARATION
-        || (family == LanguageFamily::CSharp
-            && matches!(
-                node.kind(),
-                "constructor_declaration" | "local_function_statement"
-            ));
-    if !is_supported {
-        return None;
-    }
-
-    let name = node
-        .child_by_field_name(NAME_FIELD)?
+fn node_name_text(node: Node<'_>, source: &str) -> Option<String> {
+    node.child_by_field_name(NAME_FIELD)?
         .utf8_text(source.as_bytes())
-        .ok()?;
-    let body = node.child_by_field_name(BODY_FIELD)?;
-    Some((name.to_string(), FunctionCategory::Method, body))
-}
-
-fn kotlin_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if node.kind() != FUNCTION_DECLARATION {
-        return None;
-    }
-
-    let name = node
-        .child_by_field_name(NAME_FIELD)?
-        .utf8_text(source.as_bytes())
-        .ok()?;
-    let body = child_by_kind(node, "function_body")?;
-    let category = if has_ancestor_kind(node, "class_declaration")
-        || has_ancestor_kind(node, "object_declaration")
-    {
-        FunctionCategory::Method
-    } else {
-        FunctionCategory::Function
-    };
-    Some((name.to_string(), category, body))
-}
-
-fn php_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    let kind = node.kind();
-    if !matches!(kind, FUNCTION_DEFINITION | METHOD_DECLARATION) {
-        return None;
-    }
-
-    let name = node
-        .child_by_field_name(NAME_FIELD)?
-        .utf8_text(source.as_bytes())
-        .ok()?;
-    let body = node.child_by_field_name(BODY_FIELD)?;
-    let category = if kind == METHOD_DECLARATION {
-        FunctionCategory::Method
-    } else {
-        FunctionCategory::Function
-    };
-    Some((name.to_string(), category, body))
-}
-
-fn ruby_method_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if !matches!(node.kind(), "method" | "singleton_method") {
-        return None;
-    }
-
-    let name = node
-        .child_by_field_name(NAME_FIELD)?
-        .utf8_text(source.as_bytes())
-        .ok()?;
-    let body = node.child_by_field_name(BODY_FIELD)?;
-    Some((name.to_string(), FunctionCategory::Method, body))
-}
-
-fn bash_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if node.kind() != FUNCTION_DEFINITION {
-        return None;
-    }
-    named_parts(node, source, FunctionCategory::Function)
-}
-
-fn powershell_function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<(String, FunctionCategory, Node<'tree>)> {
-    if node.kind() != "function_statement" {
-        return None;
-    }
-    let name = child_by_kind(node, "function_name")?
-        .utf8_text(source.as_bytes())
-        .ok()?;
-    let body = child_by_kind(node, "script_block")?;
-    Some((name.to_string(), FunctionCategory::Function, body))
-}
-
-fn has_ancestor_kind(mut node: Node<'_>, kind: &str) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == kind {
-            return true;
-        }
-        node = parent;
-    }
-
-    false
+        .ok()
+        .map(str::to_string)
 }
 
 fn should_skip_rust_test_module(node: Node<'_>, extraction: CandidateExtraction<'_>) -> bool {

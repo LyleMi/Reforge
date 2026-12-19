@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tree_sitter::Node;
 
-use crate::detectors::similarity::{ParsedSourceFile, SourceFile, parse_source_files};
+#[cfg(test)]
+use crate::detectors::similarity::parse_source_files;
+use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{
     ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
@@ -168,7 +170,7 @@ struct StructureSignalCollector<'a, 'signals> {
     signals: &'signals mut FileSignals,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn scan_structure(
     files: &[SourceFile],
     options: &StructureOptions,
@@ -316,19 +318,10 @@ fn scan_production_file(
     scan_file_metrics(file, root, traversal, options, signals);
     scan_function_proliferation(file, root, &ast_signals.functions, options, signals);
     scan_low_module_cohesion(parsed, &ast_signals.functions, options, signals);
-    collect_cross_file_patterns(file, root, traversal, signals);
+    collect_directory_concepts(file, traversal.family, signals);
 }
 
 include!("function_detections.rs");
-
-fn collect_cross_file_patterns(
-    file: &SourceFile,
-    _root: Node<'_>,
-    traversal: StructureTraversal<'_>,
-    signals: &mut FileSignals,
-) {
-    collect_directory_concepts(file, traversal.family, signals);
-}
 
 fn collect_production_ast_signals(
     file: &SourceFile,
@@ -372,7 +365,7 @@ fn collect_production_ast_signals_from(
             parameter_count: parameter_names.len(),
             parameter_names,
             complexity: complexity(parts.body, traversal),
-            nesting_depth: max_nesting_depth(parts.body, traversal.family, 0),
+            nesting_depth: max_nesting_depth(parts.body, 0),
             direct_calls: direct_identifier_calls(parts.body, traversal),
             shadowed_call_names,
         });
@@ -409,17 +402,7 @@ use parameters::*;
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-
-    fn source_file(path: &str, source: &str) -> SourceFile {
-        SourceFile {
-            path: PathBuf::from(path),
-            display_path: path.to_string(),
-            source: source.into(),
-        }
-    }
 
     fn options() -> StructureOptions {
         StructureOptions {
@@ -455,7 +438,7 @@ struct Packet {
 }
 "#;
 
-        let detections = scan_structure(&[source_file("src/packet.rs", source)], &options())?;
+        let detections = scan_structure(&[SourceFile::new("src/packet.rs", source)], &options())?;
 
         assert!(
             detections
@@ -473,7 +456,7 @@ fn first() -> &'static str { "shared protocol value" }
 fn second() -> &'static str { "shared protocol value" }
 "#;
 
-        let detections = scan_structure(&[source_file("src/packet.rs", source)], &options())?;
+        let detections = scan_structure(&[SourceFile::new("src/packet.rs", source)], &options())?;
 
         assert!(
             detections
@@ -498,7 +481,7 @@ deploy_app() {
   done
 }
 "#;
-        let parsed = parse_source_files(&[source_file("scripts/deploy.sh", source)])?;
+        let parsed = parse_source_files(&[SourceFile::new("scripts/deploy.sh", source)])?;
         let metrics = collect_raw_structure_metrics(&parsed);
 
         assert_eq!(metrics.len(), 1);
@@ -528,7 +511,7 @@ function Test-Release {
   }
 }
 "#;
-        let parsed = parse_source_files(&[source_file("scripts/deploy.ps1", source)])?;
+        let parsed = parse_source_files(&[SourceFile::new("scripts/deploy.ps1", source)])?;
         let metrics = collect_raw_structure_metrics(&parsed);
         let functions = &metrics[0].functions;
 

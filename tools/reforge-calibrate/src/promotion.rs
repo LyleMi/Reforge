@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use reforge_engine::api::Analysis;
-use sha2::{Digest, Sha256};
 
 use crate::corpus::{corpus_digest, load_corpus};
 use crate::io::read_json;
@@ -117,7 +116,7 @@ fn validate_audit(
             audit.repository
         );
     }
-    validate_sha256(&audit.report_digest).with_context(|| {
+    crate::io::validate_sha256("report", &audit.report_digest).with_context(|| {
         format!(
             "report audit for `{}` has an invalid digest",
             audit.repository
@@ -125,31 +124,12 @@ fn validate_audit(
     })
 }
 
-fn validate_sha256(value: &str) -> Result<()> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        bail!("expected a lowercase SHA-256 digest");
-    }
-    Ok(())
-}
-
 fn audit_set_digest(audits: &[ReportAudit]) -> String {
-    let mut values = audits
-        .iter()
-        .map(|audit| (&audit.repository, &audit.report_digest))
-        .collect::<Vec<_>>();
-    values.sort();
-    let mut digest = Sha256::new();
-    for (repository, report_digest) in values {
-        digest.update(repository.as_bytes());
-        digest.update([0]);
-        digest.update(report_digest.as_bytes());
-        digest.update([0]);
-    }
-    hex::encode(digest.finalize())
+    crate::io::aggregate_kv_digest(
+        audits
+            .iter()
+            .map(|audit| (audit.repository.as_str(), audit.report_digest.as_str())),
+    )
 }
 
 fn validate_summaries(
@@ -195,16 +175,7 @@ fn promoted_rule_languages() -> Vec<(String, String)> {
 }
 
 fn validate_group_thresholds(group: &GroupSummary) -> Result<()> {
-    if group.candidate_sites < 40
-        || group.candidate_repositories < 5
-        || group.max_repository_share > 0.25
-        || group.quiet_sites < 20
-        || group.quiet_repositories < 3
-        || group.fixture_recall.total == 0
-        || group.fixture_recall.successes as f64 / (group.fixture_recall.total as f64) < 0.90
-        || group.unsupported_coverage.total == 0
-        || group.unsupported_coverage.successes != group.unsupported_coverage.total
-    {
+    if !crate::statistics::core_thresholds_met(group) {
         bail!(
             "calibration group `{}`/`{}` does not satisfy promotion thresholds",
             group.rule,

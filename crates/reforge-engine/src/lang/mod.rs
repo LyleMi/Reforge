@@ -22,9 +22,6 @@ pub(crate) const IDENTIFIER_KIND: &str = "identifier";
 pub(crate) const FIELD_IDENTIFIER_KIND: &str = "field_identifier";
 pub(crate) const PROPERTY_IDENTIFIER_KIND: &str = "property_identifier";
 pub(crate) const SHORTHAND_PROPERTY_IDENTIFIER_KIND: &str = "shorthand_property_identifier";
-pub(crate) const TYPE_IDENTIFIER_KIND: &str = "type_identifier";
-pub(crate) const SCOPED_IDENTIFIER_KIND: &str = "scoped_identifier";
-pub(crate) const SELF_KIND: &str = "self";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LanguageFamily {
@@ -57,6 +54,27 @@ enum VueScriptLanguage {
 impl LanguageAdapter {
     pub(crate) fn language(self) -> Language {
         (self.language)()
+    }
+}
+
+pub(crate) fn language_name_for_path(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()? {
+        "rs" => Some("rust"),
+        "js" | "jsx" | "mjs" | "cjs" => Some(JAVASCRIPT_LANGUAGE),
+        "ts" | "mts" | "cts" => Some(TYPESCRIPT_LANGUAGE),
+        "tsx" | "vue" => Some("tsx"),
+        "py" => Some("python"),
+        "go" => Some("go"),
+        "java" => Some("java"),
+        "cs" | "csx" => Some("csharp"),
+        "kt" => Some("kotlin"),
+        "php" => Some("php"),
+        "rb" => Some("ruby"),
+        "sh" | "bash" => Some("bash"),
+        "ps1" | "psm1" => Some("powershell"),
+        "c" => Some("c"),
+        "cc" | "cpp" => Some("cpp"),
+        _ => None,
     }
 }
 
@@ -297,16 +315,23 @@ pub(crate) fn is_binding_identifier_kind(kind: &str) -> bool {
 
 pub(crate) fn is_identifier_like_kind(kind: &str) -> bool {
     is_binding_identifier_kind(kind)
-        || matches!(
-            kind,
-            TYPE_IDENTIFIER_KIND | SCOPED_IDENTIFIER_KIND | SELF_KIND
-        )
+        || matches!(kind, "type_identifier" | "scoped_identifier" | "self")
 }
 
 pub(crate) fn child_by_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .find(|child| child.kind() == kind)
+}
+
+pub(crate) fn has_ancestor_kind(mut node: Node<'_>, kind: &str) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == kind {
+            return true;
+        }
+        node = parent;
+    }
+    false
 }
 
 pub(crate) fn has_rust_cfg_test_attribute(node: Node<'_>, source: &str) -> bool {

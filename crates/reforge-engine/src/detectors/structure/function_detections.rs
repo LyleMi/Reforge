@@ -5,11 +5,7 @@ fn scan_function_metrics(
     signals: &mut FileSignals,
 ) {
     for function in functions {
-        let mut readability_signals = Vec::new();
         for signal in FUNCTION_DETECTION_SIGNALS {
-            if signal.exceeds(function, options) {
-                readability_signals.push(signal);
-            }
             push_function_threshold_detection(file, function, options, signals, signal);
         }
         collect_data_clumps(file, function, options, signals);

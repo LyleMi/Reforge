@@ -16,18 +16,18 @@ use sha2::{Digest, Sha256};
 
 const ZERO_GUID: &str = "00000000000000000000000000000000";
 const LIFECYCLE_METHODS: &[&str] = &[
-    "Awake",
-    "OnEnable",
-    "Start",
-    "FixedUpdate",
-    "Update",
-    "LateUpdate",
-    "OnDisable",
-    "OnDestroy",
-    "OnApplicationPause",
-    "OnApplicationQuit",
-    "OnValidate",
-    "Reset",
+    " Awake(",
+    " OnEnable(",
+    " Start(",
+    " FixedUpdate(",
+    " Update(",
+    " LateUpdate(",
+    " OnDisable(",
+    " OnDestroy(",
+    " OnApplicationPause(",
+    " OnApplicationQuit(",
+    " OnValidate(",
+    " Reset(",
 ];
 
 #[derive(Debug, Clone)]
@@ -80,149 +80,37 @@ enum ObservationKind {
     Assemblies,
 }
 
-const RULES: &[RuleDef] = &[
-    rule(
-        "assembly_cycle",
-        "dependency_topology",
-        SubjectKind::Group,
-        ObservationKind::Assemblies,
-        "Reports cycles between Unity assembly definitions.",
-    ),
-    rule(
-        "assembly_hub",
-        "dependency_topology",
-        SubjectKind::File,
-        ObservationKind::Assemblies,
-        "Reports Unity assemblies with many direct dependencies.",
-    ),
-    rule(
-        "unresolved_assembly_reference",
-        "reference_integrity",
-        SubjectKind::File,
-        ObservationKind::Assemblies,
-        "Reports unresolved asmdef references.",
-    ),
-    rule(
-        "runtime_editor_dependency",
-        "runtime_editor_boundary",
-        SubjectKind::File,
-        ObservationKind::Assemblies,
-        "Reports runtime assemblies that depend on Editor-only assemblies.",
-    ),
-    rule(
-        "duplicate_guid",
-        "reference_integrity",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports duplicate Unity meta GUIDs.",
-    ),
-    rule(
-        "missing_meta",
-        "reference_integrity",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports Unity assets without meta files.",
-    ),
-    rule(
-        "orphan_meta",
-        "reference_integrity",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports Unity meta files without assets.",
-    ),
-    rule(
-        "broken_asset_reference",
-        "reference_integrity",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports unresolved asset GUID references.",
-    ),
-    rule(
-        "missing_script",
-        "reference_integrity",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports missing MonoScript references.",
-    ),
-    rule(
-        "non_text_serialization",
-        "project_configuration",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports Unity projects that do not force text serialization.",
-    ),
-    rule(
-        "scene_build_drift",
-        "project_configuration",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports scenes absent from build settings.",
-    ),
-    rule(
-        "large_scene",
-        "responsibility_decomposition",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports scenes with many serialized objects.",
-    ),
-    rule(
-        "large_prefab",
-        "responsibility_decomposition",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports prefabs with many serialized objects.",
-    ),
-    rule(
-        "serialized_field_bloat",
-        "responsibility_decomposition",
-        SubjectKind::Symbol,
-        ObservationKind::Assets,
-        "Reports Unity behaviours with many serialized fields.",
-    ),
-    rule(
-        "lifecycle_overload",
-        "lifecycle_correctness",
-        SubjectKind::Symbol,
-        ObservationKind::Assets,
-        "Reports Unity behaviours with many lifecycle methods.",
-    ),
-    rule(
-        "expensive_frame_call",
-        "runtime_performance",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports expensive lookups reachable from frame-loop methods.",
-    ),
-    rule(
-        "editor_api_in_runtime",
-        "runtime_editor_boundary",
-        SubjectKind::File,
-        ObservationKind::Assets,
-        "Reports UnityEditor API usage in runtime paths.",
-    ),
-    rule(
-        "unbalanced_event_subscription",
-        "lifecycle_correctness",
-        SubjectKind::Symbol,
-        ObservationKind::Assets,
-        "Reports event subscriptions without matching unsubscriptions.",
-    ),
-];
+macro_rules! unity_rules {
+    ($(($name:expr, $family:expr, $subject:ident, $observation:ident, $description:expr)),* $(,)?) => {
+        const RULES: &[RuleDef] = &[$(RuleDef {
+            name: $name,
+            family: $family,
+            subject: SubjectKind::$subject,
+            observation: ObservationKind::$observation,
+            description: $description,
+        }),*];
+    };
+}
 
-const fn rule(
-    name: &'static str,
-    family: &'static str,
-    subject: SubjectKind,
-    observation: ObservationKind,
-    description: &'static str,
-) -> RuleDef {
-    RuleDef {
-        name,
-        family,
-        subject,
-        observation,
-        description,
-    }
+unity_rules! {
+    ("assembly_cycle", "dependency_topology", Group, Assemblies, "Reports cycles between Unity assembly definitions."),
+    ("assembly_hub", "dependency_topology", File, Assemblies, "Reports Unity assemblies with many direct dependencies."),
+    ("unresolved_assembly_reference", "reference_integrity", File, Assemblies, "Reports unresolved asmdef references."),
+    ("runtime_editor_dependency", "runtime_editor_boundary", File, Assemblies, "Reports runtime assemblies that depend on Editor-only assemblies."),
+    ("duplicate_guid", "reference_integrity", File, Assets, "Reports duplicate Unity meta GUIDs."),
+    ("missing_meta", "reference_integrity", File, Assets, "Reports Unity assets without meta files."),
+    ("orphan_meta", "reference_integrity", File, Assets, "Reports Unity meta files without assets."),
+    ("broken_asset_reference", "reference_integrity", File, Assets, "Reports unresolved asset GUID references."),
+    ("missing_script", "reference_integrity", File, Assets, "Reports missing MonoScript references."),
+    ("non_text_serialization", "project_configuration", File, Assets, "Reports Unity projects that do not force text serialization."),
+    ("scene_build_drift", "project_configuration", File, Assets, "Reports scenes absent from build settings."),
+    ("large_scene", "responsibility_decomposition", File, Assets, "Reports scenes with many serialized objects."),
+    ("large_prefab", "responsibility_decomposition", File, Assets, "Reports prefabs with many serialized objects."),
+    ("serialized_field_bloat", "responsibility_decomposition", Symbol, Assets, "Reports Unity behaviours with many serialized fields."),
+    ("lifecycle_overload", "lifecycle_correctness", Symbol, Assets, "Reports Unity behaviours with many lifecycle methods."),
+    ("expensive_frame_call", "runtime_performance", File, Assets, "Reports expensive lookups reachable from frame-loop methods."),
+    ("editor_api_in_runtime", "runtime_editor_boundary", File, Assets, "Reports UnityEditor API usage in runtime paths."),
+    ("unbalanced_event_subscription", "lifecycle_correctness", Symbol, Assets, "Reports event subscriptions without matching unsubscriptions."),
 }
 
 pub fn rules() -> Vec<serde_json::Value> {
@@ -234,9 +122,9 @@ pub fn rules() -> Vec<serde_json::Value> {
                 ObservationKind::Assemblies => ("unity_assemblies", "unity_assembly"),
             };
             serde_json::json!({
-                "rule": qualified_rule(rule.name),
+                "rule": unity_id(rule.name),
                 "analysis": ANALYSIS_UNITY,
-                "family": qualified_family(rule.family),
+                "family": unity_id(rule.family),
                 "subject": match rule.subject {
                     SubjectKind::File => "file",
                     SubjectKind::Symbol => "symbol",
@@ -284,7 +172,6 @@ struct Assembly {
 
 #[derive(Default)]
 struct Scan {
-    paths: Vec<PathBuf>,
     detections: Vec<Detection>,
     limitations: Vec<CoverageLimitation>,
     assets: usize,
@@ -326,19 +213,21 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
 }
 
 fn scan_project(root: &Path, config: &Config) -> Result<Scan> {
-    let mut scan = Scan::default();
-    collect_files(&root.join("Assets"), &mut scan.paths)?;
-    collect_files(&root.join("Packages"), &mut scan.paths)?;
-    scan.assets = scan
-        .paths
-        .iter()
-        .filter(|path| path.extension().and_then(|value| value.to_str()) != Some("meta"))
-        .count();
+    let mut paths = Vec::new();
+    collect_files(&root.join("Assets"), &mut paths)?;
+    collect_files(&root.join("Packages"), &mut paths)?;
+    let mut scan = Scan {
+        assets: paths
+            .iter()
+            .filter(|path| extension(path) != Some("meta"))
+            .count(),
+        ..Scan::default()
+    };
     scan_project_settings(root, &mut scan);
-    scan_meta_and_assets(root, config, &mut scan)?;
-    scan_assemblies(root, config, &mut scan)?;
-    scan_csharp(root, config, &mut scan)?;
-    scan_build_settings(root, &mut scan);
+    scan_meta_and_assets(root, &paths, config, &mut scan)?;
+    scan_assemblies(root, &paths, config, &mut scan)?;
+    scan_csharp(root, &paths, config, &mut scan)?;
+    scan_build_settings(root, &paths, &mut scan);
     Ok(scan)
 }
 
@@ -377,7 +266,7 @@ fn unity_coverage(scan: &Scan) -> BTreeMap<String, AnalysisCoverage> {
                         ),
                     };
                     (
-                        qualified_rule(rule.name),
+                        unity_id(rule.name),
                         RuleExecution {
                             status,
                             maturity: "experimental".into(),

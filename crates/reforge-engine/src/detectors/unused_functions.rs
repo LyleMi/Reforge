@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 use anyhow::Result;
 use tree_sitter::Node;
 
-use crate::detectors::similarity::{ParsedSourceFile, SourceFile, parse_source_files};
+#[cfg(test)]
+use crate::detectors::similarity::parse_source_files;
+use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, GENERATOR_FUNCTION_DECLARATION,
-    IDENTIFIER_KIND, LanguageFamily, NAME_FIELD, has_rust_cfg_test_attribute,
+    IDENTIFIER_KIND, LanguageFamily, NAME_FIELD, has_ancestor_kind, has_rust_cfg_test_attribute,
     rust_attributes_before,
 };
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule};
@@ -41,7 +44,7 @@ struct UnusedFunctionContext<'a> {
     collect_candidates: bool,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn scan_unused_functions(
     files: &[SourceFile],
     options: &UnusedFunctionOptions,
@@ -331,17 +334,6 @@ fn is_inside_rust_test_module(node: Node<'_>, context: UnusedFunctionContext<'_>
         }
         current = candidate.parent();
     }
-    false
-}
-
-fn has_ancestor_kind(mut node: Node<'_>, kind: &str) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == kind {
-            return true;
-        }
-        node = parent;
-    }
-
     false
 }
 

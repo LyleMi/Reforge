@@ -78,12 +78,7 @@ fn validate_repository(entry: &crate::model::CorpusRepository) -> Result<()> {
             entry.repository
         );
     }
-    if entry.commit.len() != 40
-        || !entry
-            .commit
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !crate::io::is_lowercase_hex(&entry.commit, 40) {
         bail!(
             "corpus repository `{}` must pin a lowercase 40-character commit",
             entry.repository

@@ -23,14 +23,11 @@ enum Advance {
 
 pub(super) fn shortest_exact_path(
     graph: &FlowGraph,
+    outgoing: &BTreeMap<NodeId, Vec<usize>>,
     source: NodeId,
     sink: NodeId,
     max_hops: usize,
 ) -> (Option<ExactPath>, usize) {
-    let mut outgoing = BTreeMap::<NodeId, Vec<usize>>::new();
-    for (index, edge) in graph.edges.iter().enumerate() {
-        outgoing.entry(edge.from).or_default().push(index);
-    }
     let start = SearchState {
         node: source,
         stack: Vec::new(),

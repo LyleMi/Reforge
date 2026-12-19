@@ -14,10 +14,7 @@ fn scan_project_settings(root: &Path, scan: &mut Scan) {
             scan,
             "non_text_serialization",
             "ProjectSettings/EditorSettings.asset",
-            1,
             "Unity project is not configured for Force Text serialization",
-            1,
-            1,
         );
     }
 }
@@ -26,34 +23,35 @@ include!("asset_scanning.rs");
 include!("assembly_scanning.rs");
 include!("csharp_scanning.rs");
 
-fn scan_build_settings(root: &Path, scan: &mut Scan) {
+fn scan_build_settings(root: &Path, paths: &[PathBuf], scan: &mut Scan) {
     let settings = fs::read_to_string(root.join("ProjectSettings/EditorBuildSettings.asset"))
         .unwrap_or_default();
     let included = settings
         .lines()
         .filter_map(|line| line.trim().strip_prefix("path:").map(str::trim))
         .collect::<BTreeSet<_>>();
-    let scenes = scan
-        .paths
-        .iter()
-        .filter(|path| extension(path) == Some("unity"))
-        .map(|path| display(root, path))
-        .collect::<Vec<_>>();
-    for scene in scenes {
+    for path in paths.iter().filter(|path| extension(path) == Some("unity")) {
+        let scene = display(root, path);
         if scene.starts_with("Assets/") && !included.contains(scene.as_str()) {
             push!(
                 scan,
                 "scene_build_drift",
                 &scene,
-                1,
                 "Unity scene is not listed in EditorBuildSettings",
-                1,
-                1,
             );
         }
     }
 }
 
+fn is_editor_path(display_path: &str) -> bool {
+    display_path
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case("editor"))
+}
+
+fn meta_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.meta", path.display()))
+}
 
 fn collect_files(root: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
     if !root.is_dir() {
@@ -92,29 +90,22 @@ fn guids(line: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut remaining = line;
     while let Some((_, rest)) = remaining.split_once("guid:") {
-        let value = rest
-            .trim_start()
-            .chars()
-            .take_while(|character| character.is_ascii_hexdigit())
-            .collect::<String>();
-        if value.len() == 32 {
-            values.push(value.to_ascii_lowercase());
+        let trimmed = rest.trim_start();
+        let len = trimmed.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if len == 32 {
+            values.push(trimmed[..32].to_ascii_lowercase());
         }
-        remaining = rest.get(value.len()..).unwrap_or_default();
+        remaining = &trimmed[len..];
     }
     values
 }
 fn class_name(source: &str) -> Option<&str> {
     source.lines().find_map(|line| {
-        let tokens = line
-            .split(|character: char| {
-                character.is_whitespace() || character == ':' || character == '{'
-            })
-            .collect::<Vec<_>>();
+        let mut tokens =
+            line.split(|character: char| character.is_whitespace() || matches!(character, ':' | '{'));
         tokens
-            .iter()
-            .position(|token| *token == "class")
-            .and_then(|index| tokens.get(index + 1).copied())
+            .find(|token| *token == "class")
+            .and_then(|_| tokens.next())
     })
 }
 fn serialized_field_count(source: &str) -> usize {

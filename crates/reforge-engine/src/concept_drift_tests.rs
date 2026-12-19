@@ -1,14 +1,4 @@
-use std::path::PathBuf;
-
 use super::*;
-
-fn source_file(path: &str, source: &str) -> SourceFile {
-    SourceFile {
-        path: PathBuf::from(path),
-        display_path: path.to_string(),
-        source: source.into(),
-    }
-}
 
 fn options() -> ConceptDriftOptions {
     ConceptDriftOptions {
@@ -34,15 +24,15 @@ fn metric_value(detection: &DetectedEvidence, name: &str) -> Option<usize> {
 #[test]
 fn detects_parallel_implementations_and_shadowed_helpers() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/feature_a/helpers.ts",
             "export function normalizePattern(input: string) { return input.trim().toLowerCase(); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/feature_b/helpers.ts",
             "export function normalizePattern(value: string) { return value.trim().toLowerCase(); }",
         ),
-        source_file(
+        SourceFile::new(
             "src/feature_c/helpers.ts",
             "export function normalizePattern(text: string) { return text.trim().toLowerCase(); }",
         ),
@@ -62,7 +52,7 @@ fn detects_parallel_implementations_and_shadowed_helpers() {
 #[test]
 fn ignores_function_like_text_inside_string_literals() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/examples.rs",
             r#"
 fn example() {
@@ -70,7 +60,7 @@ fn example() {
 }
 "#,
         ),
-        source_file(
+        SourceFile::new(
             "src/normalizer.rs",
             "fn normalize_pattern(input: &str) -> &str { input }",
         ),
@@ -89,11 +79,11 @@ fn example() {
 #[test]
 fn skips_two_cross_file_parallel_implementations_at_default_thresholds() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/similar_functions.rs",
             "fn adapter_for_path(path: &Path) -> Option<LanguageAdapter> { None }",
         ),
-        source_file(
+        SourceFile::new(
             "src/structural.rs",
             "fn adapter_for_path(path: &Path) -> Option<LanguageAdapter> { None }",
         ),
@@ -112,13 +102,36 @@ fn skips_two_cross_file_parallel_implementations_at_default_thresholds() {
 }
 
 #[test]
+fn does_not_merge_parallel_implementations_across_language_families() {
+    let files = vec![
+        SourceFile::new(
+            "crates/schema/src/validation.rs",
+            "fn validate_issues() {}\nfn validate_issue() {}\n",
+        ),
+        SourceFile::new(
+            "web/report-app/src/reportModel.ts",
+            "function validateIssues() { return true; }\n",
+        ),
+    ];
+
+    let detections = scan_concept_drift(&files, &options());
+
+    assert!(
+        detections
+            .iter()
+            .all(|detection| detection.kind != Rule::ParallelImplementation),
+        "cross-language functions must not merge into parallel_implementation: {detections:#?}"
+    );
+}
+
+#[test]
 fn detects_duplicate_type_shapes() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/api/user.ts",
             "interface UserPayload {\n  id: string;\n  email: string;\n  name: string;\n  status: string;\n}",
         ),
-        source_file(
+        SourceFile::new(
             "src/jobs/user.rs",
             "struct UserRecord {\n    id: String,\n    email: String,\n    name: String,\n    status: String,\n}",
         ),
@@ -137,11 +150,11 @@ fn detects_duplicate_type_shapes() {
 #[test]
 fn detects_duplicate_single_line_type_shapes() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/api/user.ts",
             "interface UserPayload { id: string; email: string; name: string; status: string }",
         ),
-        source_file(
+        SourceFile::new(
             "src/jobs/user.rs",
             "struct UserRecord { id: String, email: String, name: String, status: String }",
         ),
@@ -160,15 +173,15 @@ fn detects_duplicate_single_line_type_shapes() {
 #[test]
 fn detects_config_key_drift() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/auth.ts",
             "const AUTH_TOKEN_URL = \"AUTH_TOKEN_URL\";\nconst route = \"/api/login\";",
         ),
-        source_file(
+        SourceFile::new(
             "src/client.ts",
             "const tokenUrl = process.env.AUTH_TOKEN_URL;\nfetch(\"/api/login\");",
         ),
-        source_file(
+        SourceFile::new(
             "src/job.ts",
             "let key = \"AUTH_TOKEN_URL\";\nlet route = \"/api/login\";",
         ),
@@ -187,9 +200,9 @@ fn detects_config_key_drift() {
 #[test]
 fn ignores_config_keys_inside_comments() {
     let files = vec![
-        source_file("src/auth.ts", "// const token = \"AUTH_TOKEN_URL\";"),
-        source_file("src/client.py", "# route = \"/api/login\""),
-        source_file("src/job.ts", "// fetch(\"/api/login\");"),
+        SourceFile::new("src/auth.ts", "// const token = \"AUTH_TOKEN_URL\";"),
+        SourceFile::new("src/client.py", "# route = \"/api/login\""),
+        SourceFile::new("src/job.ts", "// fetch(\"/api/login\");"),
     ];
 
     let detections = scan_concept_drift(&files, &options());
@@ -205,11 +218,11 @@ fn ignores_config_keys_inside_comments() {
 #[test]
 fn detects_fixture_factory_drift_in_tests() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "tests/user_a.test.ts",
             "function makeUserFixture() { return { id: \"1\" }; }",
         ),
-        source_file(
+        SourceFile::new(
             "tests/user_b.test.ts",
             "function makeUserFixture() { return { id: \"2\" }; }",
         ),
@@ -228,15 +241,15 @@ fn detects_fixture_factory_drift_in_tests() {
 #[test]
 fn shared_fixture_factory_definition_with_import_only_callers_does_not_drift() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "tests/support/user_fixture.ts",
             "export function makeUserFixture() { return { id: 'shared' }; }",
         ),
-        source_file(
+        SourceFile::new(
             "tests/user_a.test.ts",
             "import { makeUserFixture } from './support/user_fixture'; test('a', () => makeUserFixture());",
         ),
-        source_file(
+        SourceFile::new(
             "tests/user_b.test.ts",
             "import { makeUserFixture } from './support/user_fixture'; test('b', () => makeUserFixture());",
         ),
@@ -255,23 +268,23 @@ fn shared_fixture_factory_definition_with_import_only_callers_does_not_drift() {
 #[test]
 fn detects_generic_bucket_directories() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/utils/auth_token.ts",
             "export function parseAuthToken() {}",
         ),
-        source_file(
+        SourceFile::new(
             "src/utils/cache_store.ts",
             "export function buildCacheStore() {}",
         ),
-        source_file(
+        SourceFile::new(
             "src/utils/retry_policy.ts",
             "export function validateRetryPolicy() {}",
         ),
-        source_file(
+        SourceFile::new(
             "src/utils/route_mapper.ts",
             "export function mapRoutePattern() {}",
         ),
-        source_file(
+        SourceFile::new(
             "src/utils/audit_sink.ts",
             "export function writeAuditSink() {}",
         ),
@@ -290,7 +303,7 @@ fn detects_generic_bucket_directories() {
 
 #[test]
 fn skips_small_generic_files_with_only_a_few_concepts() {
-    let files = vec![source_file(
+    let files = vec![SourceFile::new(
         "src/shared/utils.ts",
         r#"
 export function parseAuth() {}
@@ -333,9 +346,9 @@ pub fn inspect_promotion_evidence() {}
 #[test]
 fn skips_rust_crate_and_module_entry_files_as_generic_buckets() {
     let files = vec![
-        source_file("crates/example/src/lib.rs", LARGE_GENERIC_RUST_MODULE),
-        source_file("crates/example/src/main.rs", LARGE_GENERIC_RUST_MODULE),
-        source_file("crates/example/src/model/mod.rs", LARGE_GENERIC_RUST_MODULE),
+        SourceFile::new("crates/example/src/lib.rs", LARGE_GENERIC_RUST_MODULE),
+        SourceFile::new("crates/example/src/main.rs", LARGE_GENERIC_RUST_MODULE),
+        SourceFile::new("crates/example/src/model/mod.rs", LARGE_GENERIC_RUST_MODULE),
     ];
 
     let detections = scan_concept_drift(&files, &options());
@@ -351,7 +364,7 @@ fn skips_rust_crate_and_module_entry_files_as_generic_buckets() {
 #[test]
 fn detects_real_rust_utils_files_as_generic_buckets() {
     let detections = scan_concept_drift(
-        &[source_file("src/utils.rs", LARGE_GENERIC_RUST_MODULE)],
+        &[SourceFile::new("src/utils.rs", LARGE_GENERIC_RUST_MODULE)],
         &options(),
     );
 
@@ -366,19 +379,19 @@ fn detects_real_rust_utils_files_as_generic_buckets() {
 #[test]
 fn skips_generic_bucket_drift_in_tests_by_default() {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "tests/utils/auth_token.ts",
             "export function parseAuthToken() {}",
         ),
-        source_file(
+        SourceFile::new(
             "tests/utils/cache_store.ts",
             "export function buildCacheStore() {}",
         ),
-        source_file(
+        SourceFile::new(
             "tests/utils/retry_policy.ts",
             "export function validateRetryPolicy() {}",
         ),
-        source_file(
+        SourceFile::new(
             "tests/utils/route_mapper.ts",
             "export function mapRoutePattern() {}",
         ),
@@ -400,7 +413,7 @@ fn skips_generic_bucket_drift_in_tests_by_default() {
 
 #[test]
 fn detects_stale_compatibility_paths_without_exit_boundary() {
-    let files = vec![source_file(
+    let files = vec![SourceFile::new(
         "src/api/user_legacy.ts",
         r#"
 export function mapLegacyUser(payload: LegacyUser) {
@@ -428,7 +441,7 @@ export function mapLegacyUser(payload: LegacyUser) {
 
 #[test]
 fn skips_plain_fallback_helpers_as_stale_compatibility_paths() {
-    let files = vec![source_file(
+    let files = vec![SourceFile::new(
         "src/api/user_mapper.ts",
         r#"
 export function fallbackUserMapper(payload: User) {
@@ -453,7 +466,7 @@ export function loadFallbackUser(payload: User) {
 
 #[test]
 fn skips_compatibility_paths_with_exit_boundary() {
-    let files = vec![source_file(
+    let files = vec![SourceFile::new(
         "src/api/user_legacy.ts",
         r#"
 // remove after mobile clients migrate to v3
@@ -475,7 +488,7 @@ export function mapLegacyUser(payload: LegacyUser) {
 
 #[test]
 fn skips_stale_compatibility_paths_in_tests_by_default() {
-    let files = vec![source_file(
+    let files = vec![SourceFile::new(
         "tests/api/user_legacy.test.ts",
         r#"
 export function mapLegacyUserFixture(payload: LegacyUser) {

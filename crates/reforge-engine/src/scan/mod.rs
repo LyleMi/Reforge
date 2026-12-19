@@ -26,6 +26,7 @@ use crate::model::{
     ParseFailure, ParseFailureReason, RawMetrics, Rule, RunResult, RunStats, RunSummary,
     SourceFailure, SuppressionSummary, TypeRawMetric,
 };
+use crate::pathing::display_path;
 
 mod anchors;
 mod churn;
@@ -133,13 +134,6 @@ pub(crate) struct ExecutionPlan {
 }
 
 impl ExecutionPlan {
-    pub(crate) const ALL: Self = Self {
-        codebase: true,
-        dataflow: true,
-        materialize_flow_ir: true,
-        selected_rules: [true; Rule::ALL.len()],
-    };
-
     pub(super) fn wants(self, rule: Rule) -> bool {
         self.codebase && self.selected_rules[rule as usize]
     }
@@ -147,12 +141,6 @@ impl ExecutionPlan {
     pub(super) fn wants_any(self, rules: &[Rule]) -> bool {
         rules.iter().any(|rule| self.wants(*rule))
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn detect_path(args: &EffectiveConfig) -> Result<Vec<DetectedEvidence>> {
-    let mut progress = NoopProgress;
-    Ok(run(args, &mut progress)?.detected_evidence)
 }
 
 pub(crate) struct MapSnapshot {
@@ -218,20 +206,6 @@ pub(crate) fn collect_map_snapshot(args: &EffectiveConfig) -> Result<MapSnapshot
         dependency_cycles,
         file_locs,
     })
-}
-
-pub(crate) fn run(args: &EffectiveConfig, progress: &mut dyn ProgressSink) -> Result<RunResult> {
-    run_with_plan(args, progress, ExecutionPlan::ALL)
-}
-
-pub(crate) fn run_with_plan(
-    args: &EffectiveConfig,
-    progress: &mut dyn ProgressSink,
-    plan: ExecutionPlan,
-) -> Result<RunResult> {
-    let root = resolve_scan_root(args)?;
-    let effective = effective_scan_config_with(args, Some(&ConfigFile::default()))?;
-    run_with_effective(args, progress, plan, root, effective)
 }
 
 pub(crate) fn run_with_plan_and_config(
@@ -457,32 +431,35 @@ fn merge_structure_raw_metrics(raw_metrics: &mut RawMetrics, parsed_sources: &[P
         }
     }
 
-    raw_metrics.functions = by_path
-        .values()
-        .flat_map(|metric| metric.functions.clone())
-        .map(|function| FunctionRawMetric {
-            path: function.path,
-            name: function.name,
-            line: function.line,
-            loc: function.loc,
-            complexity: function.complexity,
-            nesting_depth: function.nesting_depth,
-            parameter_count: function.parameter_count,
-            is_test: function.is_test,
-        })
-        .collect();
-    raw_metrics.types = by_path
-        .values()
-        .flat_map(|metric| metric.types.clone())
-        .map(|type_metric| TypeRawMetric {
-            path: type_metric.path,
-            name: type_metric.name,
-            line: type_metric.line,
-            loc: type_metric.loc,
-            member_count: type_metric.member_count,
-            is_test: type_metric.is_test,
-        })
-        .collect();
+    for metric in by_path.into_values() {
+        raw_metrics
+            .functions
+            .extend(
+                metric
+                    .functions
+                    .into_iter()
+                    .map(|function| FunctionRawMetric {
+                        path: function.path,
+                        name: function.name,
+                        line: function.line,
+                        loc: function.loc,
+                        complexity: function.complexity,
+                        nesting_depth: function.nesting_depth,
+                        parameter_count: function.parameter_count,
+                        is_test: function.is_test,
+                    }),
+            );
+        raw_metrics
+            .types
+            .extend(metric.types.into_iter().map(|type_metric| TypeRawMetric {
+                path: type_metric.path,
+                name: type_metric.name,
+                line: type_metric.line,
+                loc: type_metric.loc,
+                member_count: type_metric.member_count,
+                is_test: type_metric.is_test,
+            }));
+    }
 }
 
 include!("walk.rs");

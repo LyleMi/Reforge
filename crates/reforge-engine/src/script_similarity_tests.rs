@@ -1,13 +1,4 @@
 use super::*;
-use std::path::PathBuf;
-
-fn source_file(path: &str, source: &str) -> SourceFile {
-    SourceFile {
-        path: PathBuf::from(path),
-        display_path: path.to_string(),
-        source: source.into(),
-    }
-}
 
 fn options() -> SimilarFunctionOptions {
     SimilarFunctionOptions {
@@ -59,7 +50,7 @@ gamma() {
 "#;
 
     let scan =
-        scan_similar_functions_report(&[source_file("scripts/deploy.sh", source)], &options())?;
+        scan_similar_functions_report(&[SourceFile::new("scripts/deploy.sh", source)], &options())?;
 
     assert_eq!(scan.candidate_count, 3, "{scan:#?}");
     assert_eq!(scan.detections.len(), 1, "{scan:#?}");
@@ -106,8 +97,10 @@ function Invoke-Gamma($Rows) {
 }
 "#;
 
-    let scan =
-        scan_similar_functions_report(&[source_file("scripts/deploy.ps1", source)], &options())?;
+    let scan = scan_similar_functions_report(
+        &[SourceFile::new("scripts/deploy.ps1", source)],
+        &options(),
+    )?;
 
     assert_eq!(scan.candidate_count, 3, "{scan:#?}");
     assert_eq!(scan.detections.len(), 1, "{scan:#?}");

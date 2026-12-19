@@ -148,7 +148,7 @@ fn nested_override_updates_effective_value() {
 fn config_show_materializes_low_cohesion_preset_sources() {
     let mut value: toml::Value = toml::from_str(default_config()).unwrap();
     apply_override(&mut value, "codebase.preset='strict'").unwrap();
-    let mut sources = effective_sources(&value, None);
+    let mut sources = effective_sources(&value, None, None);
     sources.insert("codebase.preset".into(), "cli --set".into());
     materialize_low_module_cohesion_thresholds(&mut value, &mut sources).unwrap();
     assert_eq!(

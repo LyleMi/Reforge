@@ -27,19 +27,13 @@ impl OutputFormat {
             match path
                 .and_then(Path::extension)
                 .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref()
             {
-                Some(value) if value.eq_ignore_ascii_case("json") => Self::Json,
-                Some(value)
-                    if value.eq_ignore_ascii_case("yaml") || value.eq_ignore_ascii_case("yml") =>
-                {
-                    Self::Yaml
-                }
-                Some(value)
-                    if value.eq_ignore_ascii_case("html") || value.eq_ignore_ascii_case("htm") =>
-                {
-                    Self::Html
-                }
-                Some(value) if value.eq_ignore_ascii_case("sarif") => Self::Sarif,
+                Some("json") => Self::Json,
+                Some("yaml" | "yml") => Self::Yaml,
+                Some("html" | "htm") => Self::Html,
+                Some("sarif") => Self::Sarif,
                 _ => Self::Human,
             }
         })

@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -42,4 +42,33 @@ pub(crate) fn short_digest(domain: &str, value: &str) -> String {
     digest.update([0]);
     digest.update(value.as_bytes());
     format!("{domain}-{}", hex::encode(digest.finalize()))[..domain.len() + 17].into()
+}
+
+pub(crate) fn is_lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(crate) fn validate_sha256(label: &str, digest: &str) -> Result<()> {
+    if !is_lowercase_hex(digest, 64) {
+        bail!("{label} digest must be a lowercase SHA-256");
+    }
+    Ok(())
+}
+
+pub(crate) fn aggregate_kv_digest<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut values = pairs.into_iter().collect::<Vec<_>>();
+    values.sort();
+    let mut digest = Sha256::new();
+    for (key, value) in values {
+        digest.update(key.as_bytes());
+        digest.update([0]);
+        digest.update(value.as_bytes());
+        digest.update([0]);
+    }
+    hex::encode(digest.finalize())
 }

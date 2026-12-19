@@ -348,10 +348,10 @@ fn parse_top_level_constant(trimmed: &str) -> Option<(String, String)> {
         .unwrap_or(body);
     let (lhs, rhs_raw) = body.split_once('=')?;
     let name = lhs.split(':').next()?.trim();
-    if !is_constant_name(name) {
+    if !super::is_upper_snake_ident(name, 4, 56, true) {
         return None;
     }
-    let rhs = strip_trailing_comment_outside_quotes(rhs_raw)
+    let rhs = super::strip_trailing_comment_outside_quotes(rhs_raw)
         .trim()
         .trim_end_matches(';');
     if rhs.is_empty() || rhs.len() > 64 {
@@ -367,40 +367,56 @@ fn parse_top_level_constant(trimmed: &str) -> Option<(String, String)> {
     Some((name.to_string(), rhs.to_string()))
 }
 
-fn strip_trailing_comment_outside_quotes(text: &str) -> &str {
-    let bytes = text.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if let Some(active) = quote {
-            if byte == b'\\' {
-                i += 2;
-                continue;
-            }
-            if byte == active {
-                quote = None;
-            }
-            i += 1;
+pub(crate) fn cluster_vocabularies(vocabularies: &[VocabularySet]) -> Vec<Vec<&VocabularySet>> {
+    let mut ordered = vocabularies.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        left.path
+            .cmp(&right.path)
+            .then(left.line.cmp(&right.line))
+            .then(left.name.cmp(&right.name))
+    });
+    let mut used = vec![false; ordered.len()];
+    let mut clusters = Vec::new();
+    for i in 0..ordered.len() {
+        if used[i] {
             continue;
         }
-        if byte == b'#' || (byte == b'/' && bytes.get(i + 1) == Some(&b'/')) {
-            return &text[..i];
+        let seed = ordered[i];
+        let mut members = vec![seed];
+        let mut member_indices = vec![i];
+        for j in (i + 1)..ordered.len() {
+            let candidate = ordered[j];
+            if !used[j]
+                && candidate.path != seed.path
+                && vocab_sets_overlap(&seed.tokens, &candidate.tokens)
+            {
+                member_indices.push(j);
+                members.push(candidate);
+            }
         }
-        if matches!(byte, b'"' | b'\'') {
-            quote = Some(byte);
+        if members.len() >= 2 {
+            for idx in member_indices {
+                used[idx] = true;
+            }
+            clusters.push(members);
         }
-        i += 1;
     }
-    text
+    clusters
 }
 
-fn is_constant_name(name: &str) -> bool {
-    name.len() >= 4
-        && name.len() <= 56
-        && name.contains('_')
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
-        && name.chars().any(|ch| ch.is_ascii_uppercase())
+fn vocab_sets_overlap(left: &BTreeSet<String>, right: &BTreeSet<String>) -> bool {
+    let shared = left.intersection(right).count();
+    let union = left.union(right).count();
+    shared >= 3 && union > 0 && shared * 2 >= union
+}
+
+pub(crate) fn common_vocab_tokens(cluster: &[&VocabularySet]) -> Vec<String> {
+    let Some((first, rest)) = cluster.split_first() else {
+        return Vec::new();
+    };
+    let mut intersection = first.tokens.clone();
+    for item in rest {
+        intersection.retain(|token| item.tokens.contains(token));
+    }
+    intersection.into_iter().collect()
 }

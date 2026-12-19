@@ -1,14 +1,4 @@
-use std::path::PathBuf;
-
 use super::*;
-
-fn source_file(path: &str, source: &str) -> SourceFile {
-    SourceFile {
-        path: PathBuf::from(path),
-        display_path: path.to_string(),
-        source: source.into(),
-    }
-}
 
 fn options() -> StructureOptions {
     StructureOptions {
@@ -33,7 +23,7 @@ fn options() -> StructureOptions {
 }
 
 fn collected_functions(path: &str, source: &str) -> Result<Vec<FunctionMetric>> {
-    let parsed = parse_source_files(&[source_file(path, source)])?;
+    let parsed = parse_source_files(&[SourceFile::new(path, source)])?;
     let file = &parsed[0];
     let mut signals = FileSignals::default();
     Ok(collect_production_ast_signals(
@@ -113,15 +103,18 @@ fn function_proliferation_ignores_callbacks_but_counts_top_level_helpers() -> Re
     thresholds.max_functions_per_100_lines = 1;
     thresholds.max_small_function_ratio = 50;
     let callbacks = "function mount() { items.map(item => item.id).filter(item => item.active); }";
-    let callback_detections =
-        scan_structure(&[source_file("src/callbacks.js", callbacks)], &thresholds)?;
+    let callback_detections = scan_structure(
+        &[SourceFile::new("src/callbacks.js", callbacks)],
+        &thresholds,
+    )?;
     assert!(
         callback_detections
             .iter()
             .all(|item| item.kind != Rule::FunctionProliferation)
     );
     let helpers = "function one() {}\nfunction two() {}\nfunction three() {}\n";
-    let helper_detections = scan_structure(&[source_file("src/helpers.js", helpers)], &thresholds)?;
+    let helper_detections =
+        scan_structure(&[SourceFile::new("src/helpers.js", helpers)], &thresholds)?;
     assert!(
         helper_detections
             .iter()
@@ -144,7 +137,7 @@ fn cohesion_options() -> StructureOptions {
 #[test]
 fn reports_two_module_responsibility_clusters_deterministically() -> Result<()> {
     let detections = scan_structure(
-        &[source_file("src/monolith.js", cohesion_source())],
+        &[SourceFile::new("src/monolith.js", cohesion_source())],
         &cohesion_options(),
     )?;
     let detection = detections
@@ -181,7 +174,7 @@ fn reports_two_module_responsibility_clusters_deterministically() -> Result<()> 
 #[test]
 fn skips_split_modules_router_controller_callbacks_and_python() -> Result<()> {
     let split = [
-        source_file(
+        SourceFile::new(
             "src/render.js",
             &cohesion_source()
                 .lines()
@@ -189,7 +182,7 @@ fn skips_split_modules_router_controller_callbacks_and_python() -> Result<()> {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
-        source_file(
+        SourceFile::new(
             "src/diff.js",
             &cohesion_source()
                 .lines()
@@ -198,19 +191,19 @@ fn skips_split_modules_router_controller_callbacks_and_python() -> Result<()> {
                 .join("\n"),
         ),
     ];
-    let router = source_file(
+    let router = SourceFile::new(
         "src/router.js",
         "function route() { userHandler(); orderHandler(); auditHandler(); }\nfunction userHandler() {}\nfunction orderHandler() {}\nfunction auditHandler() {}\nfunction registryEntry() {}\nfunction controllerAction() {}",
     );
-    let callbacks = source_file(
+    let callbacks = SourceFile::new(
         "src/View.tsx",
         "function renderView() { return items.map(item => item.children.map(child => <div>{child}</div>)); }",
     );
-    let unresolved_calls = source_file(
+    let unresolved_calls = SourceFile::new(
         "src/dynamic.js",
         "function renderPage(renderHeader) { renderHeader(); this.renderBody(); registry.renderItem(); }\nfunction renderHeader() {}\nfunction renderBody() {}\nfunction diffPage() { tools.diffHeader(); diffBody.call(null); }\nfunction diffHeader() {}\nfunction diffBody() {}",
     );
-    let python = source_file("src/monolith.py", "def render_page():\n    pass\n");
+    let python = SourceFile::new("src/monolith.py", "def render_page():\n    pass\n");
     for files in [
         split.to_vec(),
         vec![router],
@@ -235,7 +228,7 @@ fn python_cohesion_source() -> &'static str {
 #[test]
 fn python_module_clusters_have_explicit_members_and_ignore_nested_scopes() -> Result<()> {
     let detections = scan_structure(
-        &[source_file("src/checks.py", python_cohesion_source())],
+        &[SourceFile::new("src/checks.py", python_cohesion_source())],
         &cohesion_options(),
     )?;
     let evidence = detections
@@ -268,7 +261,7 @@ fn python_module_clusters_have_explicit_members_and_ignore_nested_scopes() -> Re
             .replace("def render_header():", "@decorator\ndef render_header():"),
     ] {
         let detections = scan_structure(
-            &[source_file("src/checks.py", &source)],
+            &[SourceFile::new("src/checks.py", &source)],
             &cohesion_options(),
         )?;
         assert!(

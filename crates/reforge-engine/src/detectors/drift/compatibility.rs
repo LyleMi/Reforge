@@ -10,7 +10,7 @@ pub(super) fn collect_compatibility_paths(
     }
 
     for (index, line) in file.source.lines().enumerate() {
-        let code = mask_string_literals(strip_line_comment(line));
+        let code = code_without_quoted_literals(strip_line_comment(line));
         let code_words = split_identifier_words(&code);
         let Some(occurrence_name) = compatibility_occurrence_name(line, &code_words, path_intent)
         else {
@@ -39,80 +39,6 @@ pub(super) fn collect_compatibility_paths(
 
 pub(super) fn compatibility_path_intent(file_words: &[String]) -> usize {
     compatibility_intent_score(file_words)
-}
-
-pub(super) fn stale_compatibility_path_detections(
-    paths: &BTreeMap<String, Vec<Occurrence>>,
-) -> Vec<DetectedEvidence> {
-    let mut detections = Vec::new();
-
-    for occurrences in paths.values() {
-        let mut group = occurrences.clone();
-        group.sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
-        group.dedup_by(|left, right| left.path == right.path && left.line == right.line);
-
-        let threshold = 3;
-        if group.len() < threshold {
-            continue;
-        }
-
-        let Some(representative) = group.first() else {
-            continue;
-        };
-
-        detections.push(crate::model::DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::StaleCompatibilityPath,
-                representative.path.clone(),
-                Some(representative.line),
-                format!(
-                    "compatibility path has {} markers without a clear sunset or migration boundary",
-                    group.len()
-                ),
-                vec![DetectedMeasurement::threshold(
-                    crate::model::MetricId::GroupSize,
-                    group.len(),
-                    threshold,
-                    "markers",
-                )],
-            )
-            .with_related_locations(group.iter().map(related_location).collect())
-            .with_group_subject(),
-        ));
-    }
-
-    detections
-}
-
-fn mask_string_literals(line: &str) -> String {
-    let mut masked = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-
-    while let Some(character) = chars.next() {
-        if !matches!(character, '"' | '\'' | '`') {
-            masked.push(character);
-            continue;
-        }
-
-        let quote = character;
-        masked.push(' ');
-        let mut escaped = false;
-        for current in chars.by_ref() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if current == '\\' {
-                escaped = true;
-                continue;
-            }
-            if current == quote {
-                break;
-            }
-        }
-    }
-
-    masked
 }
 
 fn compatibility_occurrence_name(

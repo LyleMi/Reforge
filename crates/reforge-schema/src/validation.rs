@@ -95,26 +95,16 @@ fn comparison_unknown_reason(input: ComparisonInputs<'_>) -> Option<String> {
 }
 
 fn analysis_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    let Some(current_analysis) = input
-        .current
-        .provenance
-        .analyses
-        .get(&input.issue.analysis)
-    else {
+    let (Some(current), Some(baseline)) = (
+        input.current.provenance.analyses.get(&input.issue.analysis),
+        input.baseline.provenance.analyses.get(&input.issue.analysis),
+    ) else {
         return Some("analysis_not_evaluated".into());
     };
-    let Some(baseline_analysis) = input
-        .baseline
-        .provenance
-        .analyses
-        .get(&input.issue.analysis)
-    else {
-        return Some("analysis_not_evaluated".into());
-    };
-    if current_analysis.config_digest != baseline_analysis.config_digest {
+    if current.config_digest != baseline.config_digest {
         return Some("analysis_config_changed".into());
     }
-    if current_analysis.policy_digest != baseline_analysis.policy_digest {
+    if current.policy_digest != baseline.policy_digest {
         return Some("analysis_policy_changed".into());
     }
     None
@@ -172,13 +162,11 @@ fn rule_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
         .map(|evidence| evidence.rule.as_str())
         .collect::<BTreeSet<_>>()
     {
-        let current_rule = match input.current.provenance.rules.get(rule) {
-            Some(value) => value,
-            None => return Some(format!("rule_not_evaluated:{rule}")),
-        };
-        let baseline_rule = match input.baseline.provenance.rules.get(rule) {
-            Some(value) => value,
-            None => return Some(format!("rule_not_evaluated:{rule}")),
+        let (Some(current_rule), Some(baseline_rule)) = (
+            input.current.provenance.rules.get(rule),
+            input.baseline.provenance.rules.get(rule),
+        ) else {
+            return Some(format!("rule_not_evaluated:{rule}"));
         };
         if current_rule.semantic_version != baseline_rule.semantic_version {
             return Some(format!("rule_semantics_changed:{rule}"));
@@ -364,26 +352,25 @@ fn validate_issue_evidence(
 }
 
 pub fn issue_id(family: &str, subject: &Subject) -> String {
-    stable_id("ri7", &[family, &subject.identity()])
+    stable_id("ri7", [family, &subject.identity()])
 }
 
 pub fn evidence_id(rule: &str, semantic_anchor: &str) -> String {
-    stable_id("re7", &[rule, semantic_anchor])
+    stable_id("re7", [rule, semantic_anchor])
 }
 
 pub fn content_fingerprint(issue: &Issue) -> String {
-    let mut parts = vec![
-        match issue.kind {
-            IssueKind::Advisory => "advisory".to_owned(),
-            IssueKind::Policy => "policy".to_owned(),
-        },
-        issue.analysis.clone(),
-        issue.family.clone(),
-        issue.subject.identity(),
-    ];
+    let mut digest = Sha256::new();
+    let kind = match issue.kind {
+        IssueKind::Advisory => "advisory",
+        IssueKind::Policy => "policy",
+    };
+    for part in [kind, &issue.analysis, &issue.family, &issue.subject.identity()] {
+        hash_part(&mut digest, part);
+    }
     for evidence in &issue.evidence {
-        parts.push(evidence.id.clone());
-        let mut measurements = evidence.measurements.clone();
+        hash_part(&mut digest, &evidence.id);
+        let mut measurements = evidence.measurements.iter().collect::<Vec<_>>();
         measurements.sort_by(|left, right| {
             left.name
                 .cmp(&right.name)
@@ -396,48 +383,64 @@ pub fn content_fingerprint(issue: &Issue) -> String {
                 })
         });
         for measurement in measurements {
-            parts.push(format!(
-                "measurement:{}:{}:{}:{}",
-                measurement.name,
-                measurement.value,
-                measurement
-                    .threshold
-                    .map(|value| value.to_string())
-                    .unwrap_or_default(),
-                measurement.unit
-            ));
+            hash_part(
+                &mut digest,
+                &format!(
+                    "measurement:{}:{}:{}:{}",
+                    measurement.name,
+                    measurement.value,
+                    measurement
+                        .threshold
+                        .map(|value| value.to_string())
+                        .unwrap_or_default(),
+                    measurement.unit
+                ),
+            );
         }
         if let Some(witness) = &evidence.witness {
-            parts.push(format!(
-                "flow:{}:{}:{}:{}:{}:{}",
-                canonical_path(&witness.source.path),
-                witness.source.symbol,
-                canonical_path(&witness.sink.path),
-                witness.sink.symbol,
-                witness.function_hops,
-                witness.module_hops
-            ));
+            hash_part(
+                &mut digest,
+                &format!(
+                    "flow:{}:{}:{}:{}:{}:{}",
+                    canonical_path(&witness.source.path),
+                    witness.source.symbol,
+                    canonical_path(&witness.sink.path),
+                    witness.sink.symbol,
+                    witness.function_hops,
+                    witness.module_hops
+                ),
+            );
             for step in &witness.ordered_steps {
-                parts.push(format!(
-                    "step:{}:{}:{}:{:?}",
-                    canonical_path(&step.path),
-                    step.symbol,
-                    step.operation,
-                    step.resolution
-                ));
+                hash_part(
+                    &mut digest,
+                    &format!(
+                        "step:{}:{}:{}:{:?}",
+                        canonical_path(&step.path),
+                        step.symbol,
+                        step.operation,
+                        step.resolution
+                    ),
+                );
             }
         }
     }
-    let refs = parts.iter().map(String::as_str).collect::<Vec<_>>();
-    stable_id("rc7", &refs)
+    finish_id("rc7", digest)
 }
 
-fn stable_id(prefix: &str, parts: &[&str]) -> String {
+fn stable_id(prefix: &str, parts: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     let mut digest = Sha256::new();
     for part in parts {
-        digest.update(part.as_bytes());
-        digest.update([0]);
+        hash_part(&mut digest, part.as_ref());
     }
+    finish_id(prefix, digest)
+}
+
+fn hash_part(digest: &mut Sha256, part: &str) {
+    digest.update(part.as_bytes());
+    digest.update([0]);
+}
+
+fn finish_id(prefix: &str, digest: Sha256) -> String {
     let hash = hex::encode(digest.finalize());
     format!("{prefix}-{}", &hash[..20])
 }

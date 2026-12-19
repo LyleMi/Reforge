@@ -2,9 +2,10 @@ use super::*;
 
 use std::sync::LazyLock;
 
-#[path = "validation.rs"]
-mod validation;
-pub(super) use validation::*;
+pub(crate) fn validate_config(value: &toml::Value) -> Result<()> {
+    Config::parse_toml(&toml::to_string(value)?)?;
+    Ok(())
+}
 
 pub(super) fn config(command: ConfigCommand) -> Result<()> {
     match command.command {
@@ -21,8 +22,9 @@ pub(super) fn config(command: ConfigCommand) -> Result<()> {
             Ok(())
         }
         ConfigSubcommand::Show(show) => {
-            let (path, mut value) = load_config(show.source.config.as_deref(), &show.source.path)?;
-            let mut sources = effective_sources(&value, path.as_deref());
+            let (path, configured, mut value) =
+                load_config_parts(show.source.config.as_deref(), &show.source.path)?;
+            let mut sources = effective_sources(&value, path.as_deref(), configured.as_ref());
             for item in &show.overrides {
                 let key = item.split_once('=').context("--set expects key=value")?.0;
                 apply_override(&mut value, item)?;
@@ -65,7 +67,7 @@ pub(super) fn materialize_low_module_cohesion_thresholds(
         ("codebase.min-module-functions", functions),
         ("codebase.min-clustered-function-percent", percent),
     ] {
-        if value_at_path(value, key).is_none() {
+        if value_at(value, key).is_none() {
             apply_override(value, &format!("{key}={threshold}"))?;
             sources.insert(key.into(), source.clone());
         }
@@ -73,7 +75,7 @@ pub(super) fn materialize_low_module_cohesion_thresholds(
     Ok(())
 }
 
-fn value_at_path<'a>(root: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+pub(super) fn value_at<'a>(root: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
     path.split('.').try_fold(root, |value, key| value.get(key))
 }
 
@@ -104,10 +106,20 @@ pub(super) fn load_config(
     explicit: Option<&Path>,
     target: &Path,
 ) -> Result<(Option<PathBuf>, toml::Value)> {
+    let (path, _, value) = load_config_parts(explicit, target)?;
+    Ok((path, value))
+}
+
+fn load_config_parts(
+    explicit: Option<&Path>,
+    target: &Path,
+) -> Result<(Option<PathBuf>, Option<toml::Value>, toml::Value)> {
     let path = explicit
         .map(Path::to_owned)
         .or_else(|| discover_config(target));
-    let value = match &path {
+    let mut defaults: toml::Value =
+        toml::from_str(default_config()).expect("built-in configuration must be valid");
+    let configured = match &path {
         Some(path) => {
             if path.file_name().and_then(|name| name.to_str()) != Some(CONFIG_NAME) {
                 bail!(
@@ -116,16 +128,15 @@ pub(super) fn load_config(
             }
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read configuration {}", path.display()))?;
-            let configured: toml::Value = toml::from_str(&text)
+            let raw: toml::Value = toml::from_str(&text)
                 .with_context(|| format!("failed to parse configuration {}", path.display()))?;
-            validate_config(&configured)?;
-            let mut defaults: toml::Value = toml::from_str(default_config())?;
-            merge_config(&mut defaults, configured);
-            defaults
+            validate_config(&raw)?;
+            merge_config(&mut defaults, raw.clone());
+            Some(raw)
         }
-        None => toml::from_str(default_config()).expect("built-in configuration must be valid"),
+        None => None,
     };
-    Ok((path, value))
+    Ok((path, configured, defaults))
 }
 
 pub(super) fn merge_config(target: &mut toml::Value, configured: toml::Value) {
@@ -189,79 +200,44 @@ pub(super) fn apply_override(root: &mut toml::Value, input: &str) -> Result<()> 
     Ok(())
 }
 
-#[cfg(test)]
-pub(super) fn value_at<'a>(root: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
-    value_at_path(root, path)
-}
-
 pub(super) fn effective_sources(
     config: &toml::Value,
     path: Option<&Path>,
+    raw_configured: Option<&toml::Value>,
 ) -> BTreeMap<String, String> {
     let configured_label = path
         .map(|path| format!("config {}", path.display()))
         .unwrap_or_else(|| "built-in default".into());
-    let configured = configured_leaf_paths(path);
-    let mut output = BTreeMap::new();
-    record_sources(config, "", &configured, &configured_label, &mut output);
-    output
-}
-
-fn configured_leaf_paths(path: Option<&Path>) -> BTreeSet<String> {
-    let Some(path) =
-        path.filter(|path| path.file_name().and_then(|name| name.to_str()) == Some(CONFIG_NAME))
-    else {
-        return BTreeSet::new();
-    };
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeSet::new();
-    };
-    let Ok(raw) = toml::from_str::<toml::Value>(&text) else {
-        return BTreeSet::new();
-    };
-    let mut configured = BTreeSet::new();
-    collect_leaf_paths(&raw, "", &mut configured);
-    configured
-}
-
-fn collect_leaf_paths(value: &toml::Value, prefix: &str, output: &mut BTreeSet<String>) {
-    if let Some(table) = value.as_table() {
-        for (key, value) in table {
-            let path = nested_key(prefix, key);
-            collect_leaf_paths(value, &path, output);
-        }
-    } else {
-        output.insert(prefix.into());
+    let mut configured = BTreeSet::<String>::new();
+    if let Some(raw) = raw_configured {
+        visit_leaf_paths(raw, "", &mut |key| {
+            configured.insert(key.into());
+        });
     }
-}
-
-fn record_sources(
-    value: &toml::Value,
-    prefix: &str,
-    configured: &BTreeSet<String>,
-    configured_label: &str,
-    output: &mut BTreeMap<String, String>,
-) {
-    if let Some(table) = value.as_table() {
-        for (key, child) in table {
-            let path = nested_key(prefix, key);
-            record_sources(child, &path, configured, configured_label, output);
-        }
-    } else {
-        let source = if configured.contains(prefix) {
-            configured_label
+    let mut output = BTreeMap::new();
+    visit_leaf_paths(config, "", &mut |key| {
+        let source = if configured.contains(key) {
+            configured_label.as_str()
         } else {
             "built-in default"
         };
-        output.insert(prefix.into(), source.into());
-    }
+        output.insert(key.into(), source.into());
+    });
+    output
 }
 
-fn nested_key(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.into()
+fn visit_leaf_paths(value: &toml::Value, prefix: &str, visitor: &mut impl FnMut(&str)) {
+    if let Some(table) = value.as_table() {
+        for (key, child) in table {
+            let path = if prefix.is_empty() {
+                key.into()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            visit_leaf_paths(child, &path, visitor);
+        }
     } else {
-        format!("{prefix}.{key}")
+        visitor(prefix);
     }
 }
 

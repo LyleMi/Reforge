@@ -49,14 +49,63 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
-struct AnalyzeCommand {
+pub(crate) struct ScopeArgs {
     #[arg(default_value = ".")]
-    path: PathBuf,
+    pub(crate) path: PathBuf,
+    #[arg(long)]
+    pub(crate) config: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) include_hidden: bool,
+    #[arg(long)]
+    pub(crate) include_generated: bool,
+    #[arg(long)]
+    pub(crate) no_gitignore: bool,
+    #[arg(long)]
+    pub(crate) exclude_tests: bool,
+    /// Exclude a root-relative path or glob. Repeat as needed; quote shell patterns.
+    #[arg(long = "ignore-path")]
+    pub(crate) ignore_paths: Vec<String>,
+}
+
+impl ScopeArgs {
+    pub(crate) fn engine_config_from(&self, value: &toml::Value) -> Result<Config> {
+        let mut config = Config::parse_toml(&toml::to_string(value)?)?;
+        config.apply_scope_overrides(
+            self.include_hidden,
+            self.include_generated,
+            self.no_gitignore,
+            self.exclude_tests,
+            &self.ignore_paths,
+        );
+        Ok(config)
+    }
+
+    pub(crate) fn engine_config_with_analyses(
+        &self,
+        value: &toml::Value,
+        analyses: &[AnalysisArg],
+    ) -> Result<Config> {
+        let mut config = self.engine_config_from(value)?;
+        if !analyses.is_empty() {
+            config.set_enabled(analyses.iter().copied().map(Into::into).collect())?;
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn load_engine_config(&self) -> Result<Config> {
+        let (_, value) = load_config(self.config.as_deref(), &self.path)?;
+        validate_config(&value)?;
+        self.engine_config_from(&value)
+    }
+}
+
+#[derive(Debug, Args)]
+struct AnalyzeCommand {
+    #[command(flatten)]
+    scope: ScopeArgs,
     /// Select a core analysis. Repeat to combine analyses.
     #[arg(long, value_enum)]
     analysis: Vec<AnalysisArg>,
-    #[arg(long)]
-    config: Option<PathBuf>,
     /// Override a nested configuration key. Repeat as needed.
     #[arg(long = "set", value_name = "KEY=VALUE")]
     overrides: Vec<String>,
@@ -74,17 +123,6 @@ struct AnalyzeCommand {
     gate_rules: Vec<String>,
     #[arg(long)]
     reproducible: bool,
-    #[arg(long)]
-    include_hidden: bool,
-    #[arg(long)]
-    include_generated: bool,
-    #[arg(long)]
-    no_gitignore: bool,
-    #[arg(long)]
-    exclude_tests: bool,
-    /// Exclude a root-relative path or glob. Repeat as needed; quote shell patterns.
-    #[arg(long = "ignore-path")]
-    ignore_paths: Vec<String>,
     /// Write Codebase raw metrics to a separate JSON sidecar.
     #[arg(long)]
     metrics_output: Option<PathBuf>,
@@ -188,11 +226,6 @@ struct EffectiveConfigView {
     sources: BTreeMap<String, String>,
 }
 
-#[allow(dead_code)]
-fn main() -> Result<()> {
-    run_from(std::env::args_os())
-}
-
 pub fn run_from<I, T>(args: I) -> Result<()>
 where
     I: IntoIterator<Item = T>,
@@ -223,7 +256,8 @@ where
 }
 
 fn analyze(command: AnalyzeCommand) -> Result<()> {
-    let (_config_path, mut config) = load_config(command.config.as_deref(), &command.path)?;
+    let (_config_path, mut config) =
+        load_config(command.scope.config.as_deref(), &command.scope.path)?;
     for value in &command.overrides {
         apply_override(&mut config, value)?;
     }
@@ -252,19 +286,11 @@ fn analyze(command: AnalyzeCommand) -> Result<()> {
 }
 
 fn run_analysis(command: &AnalyzeCommand, config: &toml::Value) -> Result<Report> {
-    let mut config = Config::parse_toml(&toml::to_string(config)?)?;
-    if !command.analysis.is_empty() {
-        config.set_enabled(command.analysis.iter().copied().map(Into::into).collect())?;
-    }
-    config.apply_scope_overrides(
-        command.include_hidden,
-        command.include_generated,
-        command.no_gitignore,
-        command.exclude_tests,
-        &command.ignore_paths,
-    );
+    let config = command
+        .scope
+        .engine_config_with_analyses(config, &command.analysis)?;
     api::analyze(&AnalyzeOptions {
-        root: command.path.clone(),
+        root: command.scope.path.clone(),
         config,
         reproducible: command.reproducible,
         metrics_output: command.metrics_output.clone(),
@@ -347,19 +373,35 @@ fn init(command: InitCommand) -> Result<()> {
             path.display()
         );
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    ensure_parent_dir(&path)?;
     std::fs::write(&path, default_config())?;
     println!("Wrote {}", path.display());
     Ok(())
 }
 
+pub(crate) fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn write_text_output(path: Option<&Path>, rendered: &str) -> Result<()> {
+    if let Some(path) = path {
+        ensure_parent_dir(path)?;
+        std::fs::write(path, rendered)?;
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
 fn write_destination(path: Option<&Path>, report: &Report, format: OutputFormat) -> Result<()> {
     let result = if let Some(path) = path {
-        if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        ensure_parent_dir(path)?;
         write_report(File::create(path)?, report, format)
     } else {
         write_report(std::io::stdout().lock(), report, format)

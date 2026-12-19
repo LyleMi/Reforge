@@ -122,9 +122,9 @@ fn rule_execution(
         maturity: "preview".into(),
         enabled_source: reforge_schema::RuleActivation::Internal,
         observations: vec![CoverageObservation {
-            name: observation_name(entry.observation_source).into(),
+            name: entry.observation_source.metric_name().into(),
             count: observation_count(entry, context),
-            unit: observation_unit(entry.observation_source).into(),
+            unit: entry.observation_source.unit().into(),
         }],
         limitations,
     }
@@ -148,34 +148,6 @@ fn observation_count(
             .get(&entry.observation_source)
             .copied()
             .unwrap_or_default(),
-    }
-}
-
-fn observation_name(source: crate::model::ObservationSource) -> &'static str {
-    use crate::model::ObservationSource as O;
-    match source {
-        O::Repositories => "repositories_scanned",
-        O::Directories => "directories_scanned",
-        O::Files => "files_scanned",
-        O::Functions => "functions_analyzed",
-        O::Types => "types_analyzed",
-        O::FunctionPairs => "function_pairs_compared",
-        O::DependencyNodes => "dependency_nodes_analyzed",
-        O::DataflowSources => "dataflow_sources_evaluated",
-    }
-}
-
-fn observation_unit(source: crate::model::ObservationSource) -> &'static str {
-    use crate::model::ObservationSource as O;
-    match source {
-        O::Repositories => "repository",
-        O::Directories => "directory",
-        O::Files => "file",
-        O::Functions => "function",
-        O::Types => "type",
-        O::FunctionPairs => "function_pair",
-        O::DependencyNodes => "dependency_node",
-        O::DataflowSources => "dataflow_source",
     }
 }
 
@@ -292,28 +264,28 @@ fn is_dependency_graph_rule(kind: Rule) -> bool {
     )
 }
 
-include!("coverage_languages.rs");
+fn detected_language(path: &Path) -> Option<String> {
+    crate::lang::language_name_for_path(path)
+        .or_else(|| match path.extension()?.to_str()? {
+            "h" => Some("c"),
+            "cxx" | "hh" | "hpp" | "hxx" => Some("cpp"),
+            _ => None,
+        })
+        .map(str::to_owned)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
-
-    fn source_file(path: &str) -> SourceFile {
-        SourceFile {
-            path: PathBuf::from(path),
-            display_path: path.to_string(),
-            source: "".into(),
-        }
-    }
+    use std::path::Path;
 
     #[test]
     fn detects_bash_and_powershell_coverage_languages() {
         let files = vec![
-            source_file("scripts/build.sh"),
-            source_file("scripts/install.bash"),
-            source_file("scripts/deploy.ps1"),
-            source_file("scripts/module.psm1"),
+            SourceFile::new("scripts/build.sh", ""),
+            SourceFile::new("scripts/install.bash", ""),
+            SourceFile::new("scripts/deploy.ps1", ""),
+            SourceFile::new("scripts/module.psm1", ""),
         ];
 
         let languages = coverage_languages(&files, &[]);

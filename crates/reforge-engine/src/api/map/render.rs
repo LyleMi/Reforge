@@ -34,15 +34,10 @@ fn render_resources(out: &mut String, map: &WorkspaceMap) {
     }
     out.push_str("| Resource | Flags | Writers | Readers |\n| --- | --- | --- | --- |\n");
     for row in map.resources.iter().take(40) {
-        let flags = if row.flags.is_empty() {
-            "-".to_string()
-        } else {
-            row.flags.join(", ")
-        };
         out.push_str(&format!(
             "| `{}` | {} | {} | {} |\n",
             row.resource,
-            flags,
+            compact_list(&row.flags, row.flags.len()),
             compact_list(&row.writers, 3),
             compact_list(&row.readers, 3)
         ));
@@ -55,11 +50,6 @@ fn render_boundaries(out: &mut String, map: &WorkspaceMap) {
     if !map.boundaries.is_empty() {
         out.push_str("| Method | Route | Handler | Location | Guards | Writes | Flags |\n| --- | --- | --- | --- | --- | --- | --- |\n");
         for row in map.boundaries.iter().take(50) {
-            let flags = if row.flags.is_empty() {
-                "-".to_string()
-            } else {
-                row.flags.join(", ")
-            };
             out.push_str(&format!(
                 "| `{}` | `{}` | `{}` | `{}` | {} | {} | {} |\n",
                 row.method,
@@ -68,7 +58,7 @@ fn render_boundaries(out: &mut String, map: &WorkspaceMap) {
                 row.location,
                 compact_list(&row.guards, 3),
                 compact_list(&row.writes, 2),
-                flags
+                compact_list(&row.flags, row.flags.len())
             ));
         }
         out.push('\n');

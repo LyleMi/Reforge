@@ -5,8 +5,8 @@ use crate::lang::{LanguageFamily, adapter_for_path};
 mod js_routes;
 mod surfaces;
 
-use super::FileContext;
-use super::resources::{AccessMode, ResourceAccess, ResourceKind, quoted_literals};
+use super::resources::{AccessMode, ResourceAccess, ResourceKind, first_quoted_literal};
+use super::{FileContext, leading_spaces};
 
 const GUARD_CALL_PREFIXES: &[&str] = &[
     "require_",
@@ -216,21 +216,30 @@ fn find_paren_close_line(lines: &[&str], start_idx: usize, max_lines: usize) -> 
     let mut depth = 0isize;
     let mut saw_open = false;
     for (offset, line) in lines[start_idx..].iter().enumerate().take(max_lines) {
-        for ch in line.chars() {
-            match ch {
-                '(' => {
-                    depth += 1;
-                    saw_open = true;
-                }
-                ')' => depth -= 1,
-                _ => {}
-            }
-        }
+        let (delta, opened) = paren_delta(line);
+        depth += delta;
+        saw_open |= opened;
         if !saw_open || depth <= 0 {
             return start_idx + offset;
         }
     }
     start_idx
+}
+
+fn paren_delta(line: &str) -> (isize, bool) {
+    let mut delta = 0isize;
+    let mut opened = false;
+    for ch in line.chars() {
+        match ch {
+            '(' => {
+                delta += 1;
+                opened = true;
+            }
+            ')' => delta -= 1,
+            _ => {}
+        }
+    }
+    (delta, opened)
 }
 
 fn advance_past_python_decorators(lines: &[&str], mut cursor: usize) -> usize {
@@ -290,10 +299,7 @@ fn parse_python_route_decorator(trimmed: &str) -> Option<(HttpMethod, String)> {
             if receiver.contains('(') || receiver.contains(' ') {
                 continue;
             }
-            let route = quoted_literals(&trimmed[pos + needle.len()..])
-                .into_iter()
-                .next()
-                .unwrap_or_default();
+            let route = first_quoted_literal(&trimmed[pos + needle.len()..]).unwrap_or_default();
             if route.starts_with('/') || route.is_empty() {
                 return Some((method, route));
             }
@@ -313,18 +319,37 @@ fn parse_python_def_signature(lines: &[&str], def_idx: usize) -> Option<(String,
     }
     let mut depth = 0isize;
     for (offset, line) in lines[def_idx..].iter().enumerate().take(25) {
-        for ch in line.chars() {
-            match ch {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                _ => {}
-            }
-        }
+        depth += paren_delta(line).0;
         if depth <= 0 && line.contains(':') {
             return Some((name, def_idx + offset));
         }
     }
     Some((name, def_idx))
+}
+
+pub(crate) fn dominant_write_guards(
+    entries: &[BoundaryEntry],
+) -> (Vec<&BoundaryEntry>, Vec<(String, usize)>) {
+    let write_routes = entries
+        .iter()
+        .filter(|entry| entry.method.is_write() && !is_public_exempt_route(&entry.route_path))
+        .collect::<Vec<_>>();
+    if write_routes.len() < 4 {
+        return (write_routes, Vec::new());
+    }
+    let mut counts = BTreeMap::<&str, usize>::new();
+    for entry in &write_routes {
+        for guard in &entry.guards {
+            *counts.entry(guard.as_str()).or_insert(0) += 1;
+        }
+    }
+    let total = write_routes.len();
+    let dominant = counts
+        .into_iter()
+        .filter(|(_, count)| *count >= 3 && *count < total && *count * 4 >= total * 3)
+        .map(|(guard, count)| (guard.to_string(), count))
+        .collect();
+    (write_routes, dominant)
 }
 
 fn find_python_block_end(lines: &[&str], def_idx: usize, sig_end: usize) -> usize {
@@ -339,12 +364,6 @@ fn find_python_block_end(lines: &[&str], def_idx: usize, sig_end: usize) -> usiz
         end += 1;
     }
     end
-}
-
-pub(super) fn leading_spaces(line: &str) -> usize {
-    line.bytes()
-        .take_while(|byte| *byte == b' ' || *byte == b'\t')
-        .count()
 }
 
 fn extract_guards(sig_text: &str, body_lines: &[&str]) -> BTreeSet<String> {
@@ -384,14 +403,14 @@ fn collect_line_guard_calls(trimmed: &str, guards: &mut BTreeSet<String>) {
     }
 }
 
+fn is_ident_start_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+}
+
 fn find_call_ident<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     let bytes = line.as_bytes();
     for (pos, _) in line.match_indices(prefix) {
-        let before_ok = pos == 0 || {
-            let before = bytes[pos - 1];
-            !(before.is_ascii_alphanumeric() || before == b'_')
-        };
-        if !before_ok {
+        if !is_ident_start_boundary(bytes, pos) {
             continue;
         }
         let tail = &line[pos..];
@@ -437,20 +456,13 @@ fn body_has_write_call(body_lines: &[&str]) -> bool {
 
 fn write_call_prefix_matches(line: &str, prefix: &str) -> bool {
     let bytes = line.as_bytes();
-    for (pos, _) in line.match_indices(prefix) {
-        let before_ok = pos == 0 || {
-            let before = bytes[pos - 1];
-            !(before.is_ascii_alphanumeric() || before == b'_')
-        };
-        if !before_ok {
-            continue;
+    line.match_indices(prefix).any(|(pos, _)| {
+        if !is_ident_start_boundary(bytes, pos) {
+            return false;
         }
         let after = &line[pos + prefix.len()..];
-        if prefix.ends_with('_') || after.starts_with('(') || after.is_empty() {
-            return true;
-        }
-    }
-    false
+        prefix.ends_with('_') || after.starts_with('(') || after.is_empty()
+    })
 }
 
 fn extract_python_typed_params(sig_text: &str) -> Vec<(String, String)> {

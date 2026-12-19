@@ -18,7 +18,7 @@ function beta(records) {
 }
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/app.js", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.js", source)], &options())?;
 
     assert!(detections.is_empty());
     Ok(())
@@ -27,7 +27,7 @@ function beta(records) {
 #[test]
 fn same_names_with_different_structure_are_not_grouped() -> Result<()> {
     let files = vec![
-        source_file(
+        SourceFile::new(
             "src/a.js",
             r#"
 function process(items) {
@@ -39,7 +39,7 @@ function process(items) {
 }
 "#,
         ),
-        source_file(
+        SourceFile::new(
             "src/b.js",
             r#"
 function process(items) {
@@ -51,7 +51,7 @@ function process(items) {
 }
 "#,
         ),
-        source_file(
+        SourceFile::new(
             "src/c.js",
             r#"
 function process(items) {
@@ -108,17 +108,17 @@ function gamma(items) {
     strict.threshold = 0.95;
 
     assert_eq!(
-        scan_similar_functions(&[source_file("src/app.js", source)], &relaxed)?.len(),
+        scan_similar_functions(&[SourceFile::new("src/app.js", source)], &relaxed)?.len(),
         1
     );
-    assert!(scan_similar_functions(&[source_file("src/app.js", source)], &strict)?.is_empty());
+    assert!(scan_similar_functions(&[SourceFile::new("src/app.js", source)], &strict)?.is_empty());
     Ok(())
 }
 
 #[test]
 fn reports_candidate_count() -> Result<()> {
     let scan = scan_similar_functions_report(
-        &[source_file(
+        &[SourceFile::new(
             "src/app.js",
             javascript_three_similar_functions(),
         )],
@@ -134,7 +134,7 @@ fn reports_candidate_count() -> Result<()> {
 fn length_ratio_pruning_keeps_matching_group() -> Result<()> {
     let source = javascript_three_similar_functions();
 
-    let detections = scan_similar_functions(&[source_file("src/app.js", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.js", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     Ok(())
@@ -169,7 +169,7 @@ function gamma(rows) {
 }
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/app.js", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.js", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     Ok(())

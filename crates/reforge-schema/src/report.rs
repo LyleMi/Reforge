@@ -68,6 +68,20 @@ pub struct Report {
     pub baseline_comparison: Option<BaselineComparison>,
 }
 
+impl ReportSummary {
+    fn from_contents(coverage: &BTreeMap<String, AnalysisCoverage>, issues: &[Issue]) -> Self {
+        Self {
+            issue_count: issues.len(),
+            evidence_count: issues.iter().map(|issue| issue.evidence.len()).sum(),
+            scanned_files: coverage
+                .values()
+                .map(|analysis| analysis.scanned_files)
+                .max()
+                .unwrap_or_default(),
+        }
+    }
+}
+
 impl Report {
     pub fn new(input: ReportInput) -> Self {
         let ReportInput {
@@ -79,21 +93,13 @@ impl Report {
             mut issues,
         } = input;
         issues.sort_by(|left, right| left.id.cmp(&right.id));
-        let evidence_count = issues.iter().map(|issue| issue.evidence.len()).sum();
+        let summary = ReportSummary::from_contents(&coverage, &issues);
         Self {
             schema_version: REPORT_SCHEMA_VERSION,
             producer,
             target,
             provenance,
-            summary: ReportSummary {
-                issue_count: issues.len(),
-                evidence_count,
-                scanned_files: coverage
-                    .values()
-                    .map(|analysis| analysis.scanned_files)
-                    .max()
-                    .unwrap_or_default(),
-            },
+            summary,
             suppression,
             coverage,
             issues,
@@ -122,35 +128,29 @@ impl Report {
         {
             validate_rule_provenance(&self.provenance, rule)?;
         }
-        if self.summary.issue_count != self.issues.len()
-            || self.summary.evidence_count
-                != self
-                    .issues
-                    .iter()
-                    .map(|issue| issue.evidence.len())
-                    .sum::<usize>()
-            || self.summary.scanned_files
-                != self
-                    .coverage
-                    .values()
-                    .map(|analysis| analysis.scanned_files)
-                    .max()
-                    .unwrap_or_default()
-        {
+        if self.summary != ReportSummary::from_contents(&self.coverage, &self.issues) {
             bail!("report summary does not match coverage and issue contents");
         }
         Ok(())
     }
 
     pub fn validate_baseline(&self, baseline: &Self) -> Result<()> {
-        if self.producer.name != baseline.producer.name {
-            bail!("baseline producer does not match the current report");
-        }
-        if self.provenance.identity_scheme != baseline.provenance.identity_scheme {
-            bail!("baseline identity scheme does not match the current report");
-        }
-        if self.target.workspace_identity != baseline.target.workspace_identity {
-            bail!("baseline workspace does not match the current report");
+        for (label, current, previous) in [
+            ("producer", &self.producer.name, &baseline.producer.name),
+            (
+                "identity scheme",
+                &self.provenance.identity_scheme,
+                &baseline.provenance.identity_scheme,
+            ),
+            (
+                "workspace",
+                &self.target.workspace_identity,
+                &baseline.target.workspace_identity,
+            ),
+        ] {
+            if current != previous {
+                bail!("baseline {label} does not match the current report");
+            }
         }
         Ok(())
     }
@@ -169,46 +169,31 @@ impl Report {
     }
 
     pub fn compare_to(&self, baseline: &Self) -> BaselineComparison {
-        let current = self
+        let mut previous = baseline
             .issues
             .iter()
             .map(|issue| (issue.id.as_str(), issue))
             .collect::<BTreeMap<_, _>>();
-        let previous = baseline
-            .issues
-            .iter()
-            .map(|issue| (issue.id.as_str(), issue))
-            .collect::<BTreeMap<_, _>>();
-        let ids = current
-            .keys()
-            .chain(previous.keys())
-            .copied()
-            .collect::<BTreeSet<_>>();
-        let issues = ids
-            .into_iter()
-            .map(|id| {
-                let entry = match (current.get(id), previous.get(id)) {
-                    (Some(after), Some(before)) => comparison_entry(
-                        self,
-                        baseline,
-                        after,
-                        if after.content_fingerprint == before.content_fingerprint {
-                            BaselineState::Unchanged
-                        } else {
-                            BaselineState::Updated
-                        },
-                    ),
-                    (Some(issue), None) => {
-                        comparison_entry(self, baseline, issue, BaselineState::New)
-                    }
-                    (None, Some(issue)) => {
-                        comparison_entry(self, baseline, issue, BaselineState::Absent)
-                    }
-                    (None, None) => unreachable!(),
-                };
-                (id.to_owned(), entry)
-            })
-            .collect();
+        let mut issues = BTreeMap::new();
+        for after in &self.issues {
+            let state = match previous.remove(after.id.as_str()) {
+                Some(before) if after.content_fingerprint == before.content_fingerprint => {
+                    BaselineState::Unchanged
+                }
+                Some(_) => BaselineState::Updated,
+                None => BaselineState::New,
+            };
+            issues.insert(
+                after.id.clone(),
+                comparison_entry(self, baseline, after, state),
+            );
+        }
+        for (id, before) in previous {
+            issues.insert(
+                id.to_owned(),
+                comparison_entry(self, baseline, before, BaselineState::Absent),
+            );
+        }
         BaselineComparison { issues }
     }
 }
@@ -223,35 +208,35 @@ pub fn default_provenance(
             (
                 analysis.clone(),
                 AnalysisProvenance {
-                    config_digest: stable_id("cfg7", &[analysis]),
-                    policy_digest: stable_id("pol7", &[analysis]),
+                    config_digest: stable_id("cfg7", [analysis]),
+                    policy_digest: stable_id("pol7", [analysis]),
                 },
             )
         })
         .collect();
     let rules = coverage
         .values()
-        .flat_map(|analysis| analysis.rules.keys().cloned())
+        .flat_map(|analysis| analysis.rules.keys().map(String::as_str))
         .chain(
             issues
                 .iter()
-                .flat_map(|issue| issue.evidence.iter().map(|evidence| evidence.rule.clone())),
+                .flat_map(|issue| issue.evidence.iter().map(|evidence| evidence.rule.as_str())),
         )
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|rule| {
             (
-                rule.clone(),
+                rule.to_owned(),
                 RuleProvenance {
                     semantic_version: "0.0.0".into(),
-                    evaluation_digest: stable_id("eval7", &[&rule]),
+                    evaluation_digest: stable_id("eval7", [rule]),
                 },
             )
         })
         .collect();
     ReportProvenance {
         identity_scheme: crate::IDENTITY_SCHEME.into(),
-        scope_digest: stable_id("scope7", &["default"]),
+        scope_digest: stable_id("scope7", ["default"]),
         analyses,
         rules,
     }

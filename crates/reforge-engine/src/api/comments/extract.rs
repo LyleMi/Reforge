@@ -11,9 +11,6 @@ pub(crate) fn supported(path: &Path) -> bool {
 }
 
 pub(super) fn parse(path: &Path, source: &str) -> Result<Tree> {
-    if !supported(path) {
-        bail!("unsupported comment language");
-    }
     let language = super::languages::language(path).context("unsupported comment language")?;
     let mut parser = Parser::new();
     parser.set_language(&language)?;

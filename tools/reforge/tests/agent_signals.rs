@@ -1,39 +1,22 @@
 mod common;
 
-use common::{analyze_json, binary, commit_all, init_git, temp_dir};
+use common::{TestWorkspace, binary, finding_messages, issue_messages};
 
 #[test]
 fn vocabulary_drift_detects_overlapping_status_sets_and_suggests_reuse() {
-    let root = temp_dir("vocab");
-    init_git(&root);
-    std::fs::create_dir_all(root.join("shared")).unwrap();
-    std::fs::create_dir_all(root.join("workers")).unwrap();
-    std::fs::write(
-        root.join("shared/states.py"),
+    let ws = TestWorkspace::git_repo("vocab");
+    ws.write(
+        "shared/states.py",
         "TERMINAL_STATES = {\"completed\", \"failed\", \"cancelled\", \"timed_out\"}\n",
-    )
-    .unwrap();
-    commit_all(&root, "baseline");
-
-    std::fs::write(
-        root.join("workers/poller.py"),
+    );
+    ws.commit_all("baseline");
+    ws.write(
+        "workers/poller.py",
         "DONE_STATUSES = {\"completed\", \"failed\", \"cancelled\", \"aborted\"}\n",
-    )
-    .unwrap();
+    );
 
-    let output = binary()
-        .args([
-            "check",
-            root.to_str().unwrap(),
-            "--rule",
-            "reforge.codebase.vocabulary_drift",
-            "--output",
-            "json",
-        ])
-        .output()
-        .unwrap();
+    let (output, parsed) = ws.check_json(&["--rule", "reforge.codebase.vocabulary_drift"]);
     assert!(!output.status.success());
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         parsed["findings"][0]["rule"],
         "reforge.codebase.vocabulary_drift"
@@ -42,45 +25,29 @@ fn vocabulary_drift_detects_overlapping_status_sets_and_suggests_reuse() {
         parsed["findings"][0]["reuse_candidates"][0]["path"],
         "shared/states.py"
     );
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn split_resource_ownership_detects_multi_module_sql_writes_and_state_readers() {
-    let root = temp_dir("resource");
-    std::fs::create_dir_all(root.join("domain")).unwrap();
-    std::fs::create_dir_all(root.join("routes")).unwrap();
-    std::fs::create_dir_all(root.join("audit")).unwrap();
-    std::fs::write(
-        root.join("reforge.toml"),
+    let ws = TestWorkspace::new("resource");
+    ws.write(
+        "reforge.toml",
         "version = 2\n[rules]\nenable = [\"reforge.codebase.split_resource_ownership\"]\n[codebase]\nchurn = \"off\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("domain/records.py"),
+    );
+    ws.write(
+        "domain/records.py",
         "def save_record(cur, pid):\n    cur.execute(\"UPDATE records SET status = 'approved' WHERE id = %s\", (pid,))\n    data = open('local-state.json').read()\n    return data\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("routes/approvals.py"),
+    );
+    ws.write(
+        "routes/approvals.py",
         "def force_save(cur, pid):\n    cur.execute(\"UPDATE records SET status = 'approved' WHERE id = %s\", (pid,))\n    data = open('local-state.json').read()\n    return data\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("audit/reader.py"),
+    );
+    ws.write(
+        "audit/reader.py",
         "def inspect():\n    return open('local-state.json').read()\n",
-    )
-    .unwrap();
+    );
 
-    let report = analyze_json(&root);
-    let messages = report["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|iss| iss["evidence"].as_array().unwrap())
-        .map(|ev| ev["message"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
+    let messages = issue_messages(&ws.analyze_json());
     assert!(
         messages.iter().any(|m| m.contains("sql_table:records")),
         "expected sql_table:records split write, got {messages:?}"
@@ -89,25 +56,21 @@ fn split_resource_ownership_detects_multi_module_sql_writes_and_state_readers() 
         messages.iter().any(|m| m.contains("local-state.json")),
         "expected local-state.json split read, got {messages:?}"
     );
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn ignored_boundary_input_catches_unused_cli_and_schema_fields_but_skips_forwarded() {
-    let root = temp_dir("ignored-input");
-    std::fs::write(
-        root.join("reforge.toml"),
+    let ws = TestWorkspace::new("ignored-input");
+    ws.write(
+        "reforge.toml",
         "version = 2\n[rules]\nenable = [\"reforge.codebase.ignored_boundary_input\"]\n[codebase]\nchurn = \"off\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("cli.py"),
+    );
+    ws.write(
+        "cli.py",
         "import argparse\ndef main():\n    p = argparse.ArgumentParser()\n    p.add_argument('--active-flag')\n    p.add_argument('--orphan-knob')\n    args = p.parse_args()\n    return args.active_flag\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("routes.py"),
+    );
+    ws.write(
+        "routes.py",
         "\
 class ProfileRequest(BaseModel):
     reference: str
@@ -122,18 +85,9 @@ def update_profile(payload: ProfileRequest):
 def forward_profile(payload: ProfileRequest):
     return process_profile(payload)
 ",
-    )
-    .unwrap();
+    );
 
-    let report = analyze_json(&root);
-    let messages = report["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|iss| iss["evidence"].as_array().unwrap())
-        .map(|ev| ev["message"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-
+    let messages = issue_messages(&ws.analyze_json());
     assert!(
         messages.iter().any(|m| m.contains("--orphan-knob")),
         "expected unused CLI flag --orphan-knob, got {messages:?}"
@@ -152,20 +106,17 @@ def forward_profile(payload: ProfileRequest):
         !messages.iter().any(|m| m.contains("forward_profile")),
         "forwarding handler must not be flagged"
     );
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn deviant_entry_guard_catches_get_write_missing_guard_and_missing_sql_scope() {
-    let root = temp_dir("deviant");
-    std::fs::write(
-        root.join("reforge.toml"),
+    let ws = TestWorkspace::new("deviant");
+    ws.write(
+        "reforge.toml",
         "version = 2\n[rules]\nenable = [\"reforge.codebase.deviant_entry_guard\"]\n[codebase]\nchurn = \"off\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("routes.py"),
+    );
+    ws.write(
+        "routes.py",
         "\
 @router.get('/items')
 def list_items(cur):
@@ -200,18 +151,9 @@ def create_c(actor=Depends(require_write)):
 def create_d():
     return 4
 ",
-    )
-    .unwrap();
+    );
 
-    let report = analyze_json(&root);
-    let messages = report["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|iss| iss["evidence"].as_array().unwrap())
-        .map(|ev| ev["message"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-
+    let messages = issue_messages(&ws.analyze_json());
     assert!(
         messages
             .iter()
@@ -230,20 +172,17 @@ def create_d():
             .any(|m| m.contains("items") && m.contains("org_id")),
         "expected missing org_id scope outlier on items, got {messages:?}"
     );
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn anti_gaming_catches_line_golf_waiver_silent_swallow_and_trivial_wrapper() {
-    let root = temp_dir("gaming");
-    std::fs::write(
-        root.join("reforge.toml"),
+    let ws = TestWorkspace::new("gaming");
+    ws.write(
+        "reforge.toml",
         "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n[codebase]\nchurn = \"off\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("slop.py"),
+    );
+    ws.write(
+        "slop.py",
         "\
 def good_typed(alpha: int, beta: str) -> dict:
     return {'a': alpha, 'b': beta}
@@ -258,18 +197,9 @@ def caller(x):
     except Exception:
         pass
 ",
-    )
-    .unwrap();
+    );
 
-    let report = analyze_json(&root);
-    let messages = report["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .flat_map(|iss| iss["evidence"].as_array().unwrap())
-        .map(|ev| ev["message"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-
+    let messages = issue_messages(&ws.analyze_json());
     assert!(
         !messages.iter().any(|m| m.contains("good_typed")),
         "normal typed def must not trigger line_golf: {messages:?}"
@@ -278,20 +208,133 @@ def caller(x):
     assert!(messages.iter().any(|m| m.contains("[unreasoned_waiver]")));
     assert!(messages.iter().any(|m| m.contains("[silent_swallow]")));
     assert!(messages.iter().any(|m| m.contains("[trivial_wrapper]")));
+}
 
-    std::fs::remove_dir_all(root).unwrap();
+#[test]
+fn anti_gaming_covers_multilang_line_golf_swallows_waivers_and_fragmented_splits() {
+    let ws = TestWorkspace::new("gaming-multilang");
+    ws.write(
+        "reforge.toml",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n[codebase]\nchurn = \"off\"\n",
+    );
+    ws.write(
+        "ui.tsx",
+        "\
+// @ts-expect-error fix
+// @ts-expect-error legacy browser API lacks typing support
+export function BadView() {
+  const a = 1; const b = 2; const c = 3;
+  try { run(); } catch (err) { /* ignore */ }
+  try { run(); } catch (err) { void err; }
+  try { run(); } catch { /* restricted file URLs deny local storage */ }
+  return <aside><div className=\"a\"><h2>Title</h2><span>1</span><input /><select><option>A</option></select></div><p>{a + b + c}</p><button>Clear</button><span>footer</span></aside>;
+}
+",
+    );
+    ws.write(
+        "engine.rs",
+        "\
+#[allow(clippy::all)]
+pub fn run(res: Result<(), ()>) {
+    match res {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+    match res {
+        Ok(()) => {}
+        Err(_) => {} // cleanup failure is safe to discard on shutdown
+    }
+    let _ = (s1(1), s2(2), s3(3), s4(4), s5(5));
+}
+
+fn s1(v: i32) -> i32 { v + 1 }
+fn s2(v: i32) -> i32 { v + 2 }
+fn s3(v: i32) -> i32 { v + 3 }
+fn s4(v: i32) -> i32 { v + 4 }
+fn s5(v: i32) -> i32 { v + 5 }
+",
+    );
+    ws.write(
+        "vacuous.py",
+        "\
+def load():
+    try:
+        return fetch()
+    except Exception:
+        return []  # ignore
+",
+    );
+
+    let messages = issue_messages(&ws.analyze_json());
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[line_golf]") && m.contains("semicolon-separated")),
+        "expected JS/TS packed statements: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[line_golf]") && m.contains("compressed single-line JSX")),
+        "expected compressed JSX line_golf: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[unreasoned_waiver]") && m.contains("@ts-expect-error")),
+        "expected vacuous @ts-expect-error waiver: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[unreasoned_waiver]") && m.contains("clippy::all")),
+        "expected blanket clippy::all waiver: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[silent_swallow]") && m.contains("void err")),
+        "expected JS no-op catch swallow: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[silent_swallow]") && m.contains("Rust `Err(_)`")),
+        "expected Rust Err(_) swallow: {messages:?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("[silent_swallow]") && m.contains("return []")),
+        "expected Python vacuous-comment swallow: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m.contains("[fragmented_split]")),
+        "expected fragmented_split detection: {messages:?}"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.contains("Rust `Err(_)`"))
+            .count(),
+        1,
+        "substantive comment on Rust Err(_) must not trigger silent_swallow: {messages:?}"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.contains("@ts-expect-error"))
+            .count(),
+        1,
+        "substantive @ts-expect-error reason must not trigger unreasoned_waiver: {messages:?}"
+    );
 }
 
 #[test]
 fn architecture_contracts_and_surface_ratchets_enforce_declared_rules() {
-    let root = temp_dir("contracts");
-    init_git(&root);
-    std::fs::create_dir_all(root.join("lib")).unwrap();
-    std::fs::create_dir_all(root.join("skills")).unwrap();
-    std::fs::create_dir_all(root.join("domain")).unwrap();
-    std::fs::create_dir_all(root.join("routes")).unwrap();
-    std::fs::write(
-        root.join("reforge.toml"),
+    let ws = TestWorkspace::git_repo("contracts");
+    ws.write(
+        "reforge.toml",
         r#"version = 2
 [rules]
 enable = ["reforge.codebase.architecture_contract"]
@@ -319,40 +362,26 @@ forbid-new-cli-flags = true
 forbid-new-env-vars = true
 forbid-new-compat-branches = true
 "#,
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("domain/records.py"),
+    );
+    ws.write(
+        "domain/records.py",
         "def save_record(cur):\n    cur.execute('UPDATE records SET status = 1 WHERE id = 1')\n",
-    )
-    .unwrap();
-    commit_all(&root, "clean baseline");
+    );
+    ws.commit_all("clean baseline");
 
     // Introduce layer violation, owner violation, GET-write violation, and ratchet violations in diff.
-    std::fs::write(
-        root.join("lib/bad.py"),
+    ws.write(
+        "lib/bad.py",
         "from skills.helper import run\nimport os\ndef load():\n    if os.getenv('SECRET_TOGGLE'):\n        return run()\n    if legacy_mode:\n        return None\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("routes/bad_route.py"),
+    );
+    ws.write(
+        "routes/bad_route.py",
         "@router.get('/oops')\ndef oops(cur):\n    cur.execute('UPDATE records SET status = 2 WHERE id = 1')\n",
-    )
-    .unwrap();
+    );
 
-    let output = binary()
-        .args(["check", root.to_str().unwrap(), "--output", "json"])
-        .output()
-        .unwrap();
+    let (output, parsed) = ws.check_json(&[]);
     assert!(!output.status.success());
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let messages = parsed["findings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["message"].as_str().unwrap().to_string())
-        .collect::<Vec<_>>();
-
+    let messages = finding_messages(&parsed);
     assert!(
         messages.iter().any(|m| m.contains("lib-no-skills")),
         "{messages:?}"
@@ -375,28 +404,22 @@ forbid-new-compat-branches = true
             .any(|m| m.contains("compatibility/fallback")),
         "{messages:?}"
     );
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn reforge_map_emits_deterministic_markdown_and_json_truth_tables() {
-    let root = temp_dir("map");
-    std::fs::create_dir_all(root.join("domain")).unwrap();
-    std::fs::create_dir_all(root.join("routes")).unwrap();
-    std::fs::write(
-        root.join("domain/tasks.py"),
+    let ws = TestWorkspace::new("map");
+    ws.write(
+        "domain/tasks.py",
         "DEFAULT_TIMEOUT = 30\ndef save(cur):\n    cur.execute('UPDATE tasks SET status = 1')\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("routes/tasks.py"),
+    );
+    ws.write(
+        "routes/tasks.py",
         "DEFAULT_TIMEOUT = 60\n@router.get('/tasks/export')\ndef export(cur):\n    cur.execute('UPDATE tasks SET status = 2')\n",
-    )
-    .unwrap();
+    );
 
     let md = binary()
-        .args(["map", root.to_str().unwrap(), "--output", "markdown"])
+        .args(["map", ws.to_str().unwrap(), "--output", "markdown"])
         .output()
         .unwrap();
     assert!(
@@ -410,14 +433,8 @@ fn reforge_map_emits_deterministic_markdown_and_json_truth_tables() {
     assert!(md_text.contains("MULTI-WRITER"));
     assert!(md_text.contains("DEFAULT_TIMEOUT"));
 
-    let json_out = binary()
-        .args(["map", root.to_str().unwrap(), "--output", "json"])
-        .output()
-        .unwrap();
+    let (json_out, parsed) = ws.map_json();
     assert!(json_out.status.success());
-    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(parsed["summary"]["constant_conflict_count"], 1);
     assert_eq!(parsed["summary"]["flagged_resource_count"], 1);
-
-    std::fs::remove_dir_all(root).unwrap();
 }

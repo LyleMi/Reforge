@@ -1,43 +1,39 @@
-use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use reforge_schema::{REPORT_SCHEMA_VERSION, Report};
 
 pub fn load_report(path: &Path) -> Result<Report> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .with_context(|| format!("failed to open report {}", path.display()))?
-        .read_to_end(&mut bytes)?;
-    let extension = path
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to open report {}", path.display()))?;
+    let is_yaml = path
         .extension()
         .and_then(|value| value.to_str())
-        .unwrap_or("json");
-    let report: Report =
-        if extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml") {
-            serde_yaml::from_slice(&bytes)
-                .map_err(|error| unsupported_schema_error(&bytes, error.into()))?
-        } else {
-            serde_json::from_slice(&bytes)
-                .map_err(|error| unsupported_schema_error(&bytes, error.into()))?
-        };
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+    let parsed: Result<Report> = if is_yaml {
+        serde_yaml::from_slice(&bytes).map_err(Into::into)
+    } else {
+        serde_json::from_slice(&bytes).map_err(Into::into)
+    };
+    let report = parsed.map_err(|error| unsupported_schema_error(&bytes, is_yaml, error))?;
     report.validate()?;
     Ok(report)
 }
 
-fn unsupported_schema_error(bytes: &[u8], original: anyhow::Error) -> anyhow::Error {
-    let version = serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .or_else(|| serde_yaml::from_slice::<serde_json::Value>(bytes).ok())
-        .and_then(|value| {
-            value
-                .get("schema_version")
-                .and_then(serde_json::Value::as_u64)
-        });
-    if version.is_some_and(|version| version < u64::from(REPORT_SCHEMA_VERSION)) {
+fn unsupported_schema_error(bytes: &[u8], is_yaml: bool, original: anyhow::Error) -> anyhow::Error {
+    let parsed = if is_yaml {
+        serde_yaml::from_slice::<serde_json::Value>(bytes).ok()
+    } else {
+        serde_json::from_slice::<serde_json::Value>(bytes).ok()
+    };
+    let version = parsed.and_then(|value| {
+        value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+    });
+    if let Some(version) = version.filter(|&v| v < u64::from(REPORT_SCHEMA_VERSION)) {
         anyhow::anyhow!(
-            "older Reforge report schema {} is unsupported; regenerate it with Reforge 0.2; see docs/upgrading-to-0.2.md",
-            version.unwrap_or_default()
+            "older Reforge report schema {version} is unsupported; regenerate it with Reforge 0.2; see docs/upgrading-to-0.2.md"
         )
     } else {
         original

@@ -1,12 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::detectors::facts::boundaries::is_public_exempt_route;
+use crate::detectors::facts::boundaries::dominant_write_guards;
 use crate::detectors::facts::resources::TENANT_SCOPE_COLUMNS;
 use crate::detectors::facts::{
     BoundaryEntry, HttpMethod, ResourceAccess, ResourceKind, WorkspaceFacts,
 };
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+
+struct DeviantEmission<'a> {
+    path: &'a str,
+    line: usize,
+    message: String,
+    span_lines: Option<usize>,
+    related: Vec<RelatedLocation>,
+    subject_kind: &'a str,
+    subject_name: &'a str,
+    discriminator: String,
+}
 
 pub(super) fn detect(facts: &WorkspaceFacts) -> Vec<DetectedEvidence> {
     let mut detections = Vec::new();
@@ -51,76 +62,41 @@ fn detect_get_with_write_outliers(entries: &[BoundaryEntry], out: &mut Vec<Detec
                 entity_key: Some(format!("deviant_write_site:{}:{write_line}", entry.path)),
             });
         }
-        out.push(DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::DeviantEntryGuard,
-                entry.path.clone(),
-                Some(entry.line),
-                format!(
-                    "GET route `{}` (`{}`) performs a {write_kind}, deviating from {clean_count} read-only GET sibling routes",
-                    entry.route_path, entry.handler_name
-                ),
-                vec![DetectedMeasurement::measurement(
-                    MetricId::FunctionLoc,
-                    entry.span_lines(),
-                    "lines",
-                )],
-            )
-            .with_related_locations(related)
-            .with_symbol_subject(
-                "route",
-                &entry.handler_name,
-                Some(format!("GET:{}:L{}", entry.route_path, entry.line)),
+        out.push(deviant_detection(DeviantEmission {
+            path: &entry.path,
+            line: entry.line,
+            message: format!(
+                "GET route `{}` (`{}`) performs a {write_kind}, deviating from {clean_count} read-only GET sibling routes",
+                entry.route_path, entry.handler_name
             ),
-        ));
+            span_lines: Some(entry.span_lines()),
+            related,
+            subject_kind: "route",
+            subject_name: &entry.handler_name,
+            discriminator: format!("GET:{}:L{}", entry.route_path, entry.line),
+        }));
     }
 }
 
 fn detect_missing_majority_guards(entries: &[BoundaryEntry], out: &mut Vec<DetectedEvidence>) {
-    let write_routes = entries
-        .iter()
-        .filter(|entry| entry.method.is_write() && !is_public_exempt_route(&entry.route_path))
-        .collect::<Vec<_>>();
-    if write_routes.len() < 4 {
-        return;
-    }
-
-    let mut guard_counts = BTreeMap::<&str, usize>::new();
-    for entry in &write_routes {
-        for guard in &entry.guards {
-            *guard_counts.entry(guard.as_str()).or_insert(0) += 1;
-        }
-    }
-
+    let (write_routes, dominant_guards) = dominant_write_guards(entries);
     let total = write_routes.len();
-    let dominant_guards = guard_counts
-        .into_iter()
-        .filter(|(_, count)| *count >= 3 && *count < total && *count * 4 >= total * 3)
-        .collect::<Vec<_>>();
-
     for (guard, present_count) in dominant_guards {
         for entry in write_routes
             .iter()
-            .filter(|entry| !entry.guards.contains(guard))
+            .filter(|entry| !entry.guards.contains(&guard))
         {
-            out.push(DetectedEvidence::from(
-                DetectedEvidenceInput::new(
-                    Rule::DeviantEntryGuard,
-                    entry.path.clone(),
-                    Some(entry.line),
-                    format!(
-                        "{} route `{}` (`{}`) omits majority guard `{guard}` used by {present_count}/{total} sibling write routes",
-                        entry.method.as_str(),
-                        entry.route_path,
-                        entry.handler_name
-                    ),
-                    vec![DetectedMeasurement::measurement(
-                        MetricId::FunctionLoc,
-                        entry.span_lines(),
-                        "lines",
-                    )],
-                )
-                .with_related_locations(vec![RelatedLocation {
+            out.push(deviant_detection(DeviantEmission {
+                path: &entry.path,
+                line: entry.line,
+                message: format!(
+                    "{} route `{}` (`{}`) omits majority guard `{guard}` used by {present_count}/{total} sibling write routes",
+                    entry.method.as_str(),
+                    entry.route_path,
+                    entry.handler_name
+                ),
+                span_lines: Some(entry.span_lines()),
+                related: vec![RelatedLocation {
                     path: entry.path.clone(),
                     line: entry.line,
                     name: Some(entry.handler_name.clone()),
@@ -128,13 +104,11 @@ fn detect_missing_majority_guards(entries: &[BoundaryEntry], out: &mut Vec<Detec
                         "deviant_guard:{}:{}:{}:{guard}",
                         entry.path, entry.line, entry.handler_name
                     )),
-                }])
-                .with_symbol_subject(
-                    "route",
-                    &entry.handler_name,
-                    Some(format!("{guard}:L{}", entry.line)),
-                ),
-            ));
+                }],
+                subject_kind: "route",
+                subject_name: &entry.handler_name,
+                discriminator: format!("{guard}:L{}", entry.line),
+            }));
         }
     }
 }
@@ -173,17 +147,14 @@ fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<
                 .iter()
                 .filter(|access| !access.filter_columns.contains(*scope_col))
             {
-                out.push(DetectedEvidence::from(
-                    DetectedEvidenceInput::new(
-                        Rule::DeviantEntryGuard,
-                        outlier.path.clone(),
-                        Some(outlier.line),
-                        format!(
-                            "SQL query on `{table}` omits majority scope column `{scope_col}` present in {with_col}/{total} sibling queries"
-                        ),
-                        Vec::new(),
-                    )
-                    .with_related_locations(vec![RelatedLocation {
+                out.push(deviant_detection(DeviantEmission {
+                    path: &outlier.path,
+                    line: outlier.line,
+                    message: format!(
+                        "SQL query on `{table}` omits majority scope column `{scope_col}` present in {with_col}/{total} sibling queries"
+                    ),
+                    span_lines: None,
+                    related: vec![RelatedLocation {
                         path: outlier.path.clone(),
                         line: outlier.line,
                         name: Some(format!("sql_table:{table}")),
@@ -191,14 +162,40 @@ fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<
                             "deviant_sql_scope:{table}:{}:{}:{scope_col}",
                             outlier.path, outlier.line
                         )),
-                    }])
-                    .with_symbol_subject(
-                        "sql_query",
-                        table,
-                        Some(format!("{scope_col}:L{}", outlier.line)),
-                    ),
-                ));
+                    }],
+                    subject_kind: "sql_query",
+                    subject_name: table,
+                    discriminator: format!("{scope_col}:L{}", outlier.line),
+                }));
             }
         }
     }
+}
+
+fn deviant_detection(item: DeviantEmission<'_>) -> DetectedEvidence {
+    let metrics = item
+        .span_lines
+        .map(|span| {
+            vec![DetectedMeasurement::measurement(
+                MetricId::FunctionLoc,
+                span,
+                "lines",
+            )]
+        })
+        .unwrap_or_default();
+    DetectedEvidence::from(
+        DetectedEvidenceInput::new(
+            Rule::DeviantEntryGuard,
+            item.path,
+            Some(item.line),
+            item.message,
+            metrics,
+        )
+        .with_related_locations(item.related)
+        .with_symbol_subject(
+            item.subject_kind,
+            item.subject_name,
+            Some(item.discriminator),
+        ),
+    )
 }

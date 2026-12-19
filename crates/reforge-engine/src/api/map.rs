@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::Serialize;
 
-use crate::detectors::facts::boundaries::is_public_exempt_route;
+use crate::detectors::facts::boundaries::{dominant_write_guards, is_public_exempt_route};
+use crate::detectors::facts::resources::{is_split_state_readers, is_split_writers};
+use crate::detectors::facts::vocabulary::{cluster_vocabularies, common_vocab_tokens};
 use crate::detectors::facts::{
     AccessMode, BoundaryEntry, ResourceAccess, ResourceKind, WorkspaceFacts,
     extract_workspace_facts, is_cli_flag_unused, module_bucket,
 };
-use crate::execution::{EffectiveConfig, ProgressMode};
 use crate::scan::collect_map_snapshot;
 
 use super::Config;
@@ -105,13 +106,7 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
         .root
         .canonicalize()
         .with_context(|| format!("failed to resolve map root {}", options.root.display()))?;
-    let mut args = EffectiveConfig::defaults_for_path(root);
-    args.progress = ProgressMode::Never;
-    args.filters.include_hidden = options.config.scope.include_hidden;
-    args.filters.include_generated = options.config.scope.include_generated;
-    args.filters.no_gitignore = options.config.scope.no_gitignore;
-    args.filters.exclude_tests = options.config.scope.exclude_tests;
-    args.filters.ignore_paths = options.config.scope.ignore_paths.clone();
+    let args = options.config.effective_config(root, false);
 
     let snapshot = collect_map_snapshot(&args)?;
     let facts = extract_workspace_facts(
@@ -205,10 +200,11 @@ fn summarize_resources(accesses: &[ResourceAccess]) -> Vec<ResourceMapEntry> {
                 .iter()
                 .map(|p| module_bucket(p))
                 .collect::<BTreeSet<_>>();
-            if kind != ResourceKind::EnvVar && (writer_buckets.len() >= 2 || writers.len() >= 3) {
+            if kind != ResourceKind::EnvVar && is_split_writers(writers.len(), writer_buckets.len())
+            {
                 flags.push("MULTI-WRITER".to_string());
             }
-            if kind == ResourceKind::StateFile && reader_buckets.len() >= 3 {
+            if kind == ResourceKind::StateFile && is_split_state_readers(reader_buckets.len()) {
                 flags.push("MULTI-READER".to_string());
             }
             ResourceMapEntry {
@@ -236,7 +232,11 @@ fn summarize_resources(accesses: &[ResourceAccess]) -> Vec<ResourceMapEntry> {
 }
 
 fn summarize_boundaries(entries: &[BoundaryEntry]) -> Vec<BoundaryMapEntry> {
-    let dominant_guards = dominant_write_guards(entries);
+    let (_, dominant) = dominant_write_guards(entries);
+    let dominant_guards = dominant
+        .into_iter()
+        .map(|(guard, _)| guard)
+        .collect::<Vec<_>>();
     let mut rows = entries
         .iter()
         .map(|entry| boundary_map_row(entry, &dominant_guards))
@@ -249,27 +249,6 @@ fn summarize_boundaries(entries: &[BoundaryEntry]) -> Vec<BoundaryMapEntry> {
             .then(left.location.cmp(&right.location))
     });
     rows
-}
-
-fn dominant_write_guards(entries: &[BoundaryEntry]) -> Vec<String> {
-    let write_routes = entries
-        .iter()
-        .filter(|entry| entry.method.is_write() && !is_public_exempt_route(&entry.route_path))
-        .collect::<Vec<_>>();
-    if write_routes.len() < 4 {
-        return Vec::new();
-    }
-    let mut guard_counts = BTreeMap::<&str, usize>::new();
-    for entry in &write_routes {
-        for guard in &entry.guards {
-            *guard_counts.entry(guard.as_str()).or_insert(0) += 1;
-        }
-    }
-    guard_counts
-        .into_iter()
-        .filter(|(_, count)| *count >= 3 && *count * 4 >= write_routes.len() * 3)
-        .map(|(guard, _)| guard.to_string())
-        .collect()
 }
 
 fn boundary_map_row(entry: &BoundaryEntry, dominant_guards: &[String]) -> BoundaryMapEntry {
@@ -319,64 +298,24 @@ fn summarize_unused_flags(facts: &WorkspaceFacts) -> Vec<UnusedFlagEntry> {
 }
 
 fn summarize_vocabularies(facts: &WorkspaceFacts) -> Vec<VocabularyClusterEntry> {
-    let mut clusters = Vec::new();
-    let mut used = vec![false; facts.vocabularies.len()];
-    for i in 0..facts.vocabularies.len() {
-        if used[i] {
-            continue;
-        }
-        let members = collect_vocab_peers(i, &facts.vocabularies, &mut used);
-        if members.len() >= 2 {
-            used[i] = true;
-            clusters.push(build_vocab_cluster(&members));
-        }
-    }
-    clusters
-}
-
-fn collect_vocab_peers<'a>(
-    seed_index: usize,
-    all: &'a [crate::detectors::facts::VocabularySet],
-    used: &mut [bool],
-) -> Vec<&'a crate::detectors::facts::VocabularySet> {
-    let seed = &all[seed_index];
-    let mut members = vec![seed];
-    for (used_slot, candidate) in used[seed_index + 1..]
-        .iter_mut()
-        .zip(&all[seed_index + 1..])
-    {
-        if *used_slot || candidate.path == seed.path {
-            continue;
-        }
-        let shared = seed.tokens.intersection(&candidate.tokens).count();
-        let union = seed.tokens.union(&candidate.tokens).count();
-        if shared >= 3 && union > 0 && shared * 2 >= union {
-            *used_slot = true;
-            members.push(candidate);
-        }
-    }
-    members
-}
-
-fn build_vocab_cluster(
-    members: &[&crate::detectors::facts::VocabularySet],
-) -> VocabularyClusterEntry {
-    let mut common = members[0].tokens.clone();
-    for member in &members[1..] {
-        common = common.intersection(&member.tokens).cloned().collect();
-    }
-    let shared_tokens = if common.is_empty() {
-        members[0].tokens.iter().take(8).cloned().collect()
-    } else {
-        common.into_iter().take(8).collect()
-    };
-    VocabularyClusterEntry {
-        shared_tokens,
-        locations: members
-            .iter()
-            .map(|m| format!("{}:{} ({})", m.path, m.line, m.name))
-            .collect(),
-    }
+    cluster_vocabularies(&facts.vocabularies)
+        .into_iter()
+        .map(|members| {
+            let common = common_vocab_tokens(&members);
+            let shared_tokens = if common.is_empty() {
+                members[0].tokens.iter().take(8).cloned().collect()
+            } else {
+                common.into_iter().take(8).collect()
+            };
+            VocabularyClusterEntry {
+                shared_tokens,
+                locations: members
+                    .iter()
+                    .map(|m| format!("{}:{} ({})", m.path, m.line, m.name))
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 fn summarize_constant_conflicts(facts: &WorkspaceFacts) -> Vec<ConstantConflictEntry> {

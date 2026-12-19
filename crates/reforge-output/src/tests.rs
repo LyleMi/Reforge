@@ -90,10 +90,22 @@ fn report_with_issue() -> Report {
     })
 }
 
+fn set_single_baseline(report: &mut Report, state: BaselineState, reason: Option<&str>) {
+    let issue_id = report.issues[0].id.clone();
+    report.baseline_comparison = Some(BaselineComparison {
+        issues: BTreeMap::from([(
+            issue_id,
+            BaselineEntry {
+                state,
+                reason: reason.map(str::to_owned),
+            },
+        )]),
+    });
+}
+
 #[test]
 fn sarif_omits_missing_and_unknown_baseline_states() {
     let mut report = report_with_issue();
-    let issue_id = report.issues[0].id.clone();
     let without_baseline = sarif(&report);
     assert!(
         without_baseline["runs"][0]["results"][0]
@@ -101,15 +113,7 @@ fn sarif_omits_missing_and_unknown_baseline_states() {
             .is_none()
     );
 
-    report.baseline_comparison = Some(BaselineComparison {
-        issues: BTreeMap::from([(
-            issue_id,
-            BaselineEntry {
-                state: BaselineState::Unknown,
-                reason: Some("scope_changed".into()),
-            },
-        )]),
-    });
+    set_single_baseline(&mut report, BaselineState::Unknown, Some("scope_changed"));
     let unknown = sarif(&report);
     let result = &unknown["runs"][0]["results"][0];
     assert!(result.get("baselineState").is_none());
@@ -125,15 +129,7 @@ fn sarif_emits_only_standard_baseline_state_values() {
         (BaselineState::Absent, "absent"),
     ] {
         let mut report = report_with_issue();
-        report.baseline_comparison = Some(BaselineComparison {
-            issues: BTreeMap::from([(
-                report.issues[0].id.clone(),
-                BaselineEntry {
-                    state,
-                    reason: None,
-                },
-            )]),
-        });
+        set_single_baseline(&mut report, state, None);
         assert_eq!(
             sarif(&report)["runs"][0]["results"][0]["baselineState"],
             expected
@@ -155,26 +151,21 @@ fn human_output_includes_language_capability_receipts() {
 #[test]
 fn human_output_summarizes_disabled_rules_without_losing_machine_coverage() {
     let mut report = report_with_issue();
+    let rule_exec = |enabled_source| reforge_schema::RuleExecution {
+        maturity: "preview".into(),
+        enabled_source,
+        status: CoverageStatus::Observed,
+        observations: Vec::new(),
+        limitations: Vec::new(),
+    };
     report.coverage.get_mut("codebase").unwrap().rules = BTreeMap::from([
         (
             "reforge.codebase.large_file".into(),
-            reforge_schema::RuleExecution {
-                maturity: "preview".into(),
-                enabled_source: reforge_schema::RuleActivation::Enable,
-                status: CoverageStatus::Observed,
-                observations: Vec::new(),
-                limitations: Vec::new(),
-            },
+            rule_exec(reforge_schema::RuleActivation::Enable),
         ),
         (
             "reforge.codebase.long_function".into(),
-            reforge_schema::RuleExecution {
-                maturity: "preview".into(),
-                enabled_source: reforge_schema::RuleActivation::Disabled,
-                status: CoverageStatus::Observed,
-                observations: Vec::new(),
-                limitations: Vec::new(),
-            },
+            rule_exec(reforge_schema::RuleActivation::Disabled),
         ),
     ]);
     report.provenance = default_provenance(&report.coverage, &report.issues);

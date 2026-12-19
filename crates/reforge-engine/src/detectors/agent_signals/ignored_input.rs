@@ -225,67 +225,51 @@ fn binding_is_forwarded_whole(param_name: &str, body: &str) -> bool {
     {
         return true;
     }
-    if contains_double_star_unpack(body, param_name) {
-        return true;
-    }
-    for line in body.lines().skip(1) {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#')
-            || trimmed.starts_with("def ")
-            || trimmed.starts_with("async def ")
-        {
-            continue;
-        }
-        if is_passed_as_call_arg(trimmed, param_name) {
-            return true;
-        }
-    }
-    false
-}
-
-fn contains_double_star_unpack(body: &str, param_name: &str) -> bool {
-    let needle = format!("**{param_name}");
-    for line in body.lines() {
+    let unpack_needle = format!("**{param_name}");
+    for (idx, line) in body.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
         let code = strip_code_line_literals_and_comments(trimmed);
-        let bytes = code.as_bytes();
-        for (idx, _) in code.match_indices(&needle) {
-            let previous = code[..idx].trim_end().chars().next_back();
-            let before_ok =
-                previous.is_none_or(|ch| matches!(ch, '(' | ',' | '{' | '[' | ':' | '=' | ';'));
-            let after_idx = idx + needle.len();
-            let after_ok = after_idx >= bytes.len() || {
-                let b = bytes[after_idx];
-                !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'[')
-            };
-            if before_ok && after_ok {
-                return true;
-            }
+        if has_double_star_unpack(&code, &unpack_needle) {
+            return true;
+        }
+        if idx > 0
+            && !trimmed.starts_with("def ")
+            && !trimmed.starts_with("async def ")
+            && is_passed_as_call_arg(&code, param_name)
+        {
+            return true;
         }
     }
     false
 }
 
-fn is_passed_as_call_arg(line: &str, param_name: &str) -> bool {
-    let code = strip_code_line_literals_and_comments(line);
+fn has_double_star_unpack(code: &str, needle: &str) -> bool {
+    let bytes = code.as_bytes();
+    code.match_indices(needle).any(|(idx, _)| {
+        let before_ok = code[..idx]
+            .trim_end()
+            .chars()
+            .next_back()
+            .is_none_or(|ch| matches!(ch, '(' | ',' | '{' | '[' | ':' | '=' | ';'));
+        let after_ok = bytes
+            .get(idx + needle.len())
+            .is_none_or(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'['));
+        before_ok && after_ok
+    })
+}
+
+fn is_passed_as_call_arg(code: &str, param_name: &str) -> bool {
     if !code.contains('(') {
         return false;
     }
     let bytes = code.as_bytes();
-    for (idx, _) in code.match_indices(param_name) {
-        let after_idx = idx + param_name.len();
-        let before_byte = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
-        let after_byte = bytes.get(after_idx).copied();
-        let before_delim = matches!(before_byte, Some(b'(' | b',' | b' ' | b'='));
-        let after_delim = matches!(after_byte, Some(b')' | b',' | b' '));
-        let not_attr = after_byte != Some(b'.') && after_byte != Some(b'[');
-        let not_ident_char = before_byte.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_'));
-        if before_delim && after_delim && not_attr && not_ident_char {
-            return true;
-        }
-    }
-    false
+    code.match_indices(param_name).any(|(idx, _)| {
+        let before = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+        let after = bytes.get(idx + param_name.len()).copied();
+        matches!(before, Some(b'(' | b',' | b' ' | b'='))
+            && matches!(after, Some(b')' | b',' | b' '))
+    })
 }

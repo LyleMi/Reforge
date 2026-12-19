@@ -267,7 +267,7 @@ impl ParameterBindingCollector<'_, '_> {
                     self.collect_javascript_typescript_children(node);
                 }
             }
-            kind if is_binding_identifier_kind(kind) => self.push_identifier(node, false),
+            kind if is_binding_identifier_kind(kind) => self.push_identifier(node),
             _ => self.collect_javascript_typescript_children(node),
         }
     }
@@ -279,10 +279,10 @@ impl ParameterBindingCollector<'_, '_> {
         }
     }
 
-    fn push_identifier(&mut self, node: Node<'_>, skip_self: bool) {
+    fn push_identifier(&mut self, node: Node<'_>) {
         if let Ok(text) = node.utf8_text(self.source.as_bytes()) {
             let name = normalize_identifier(text);
-            if !name.is_empty() && (!skip_self || name != "self") {
+            if !name.is_empty() {
                 self.names.push(name);
             }
         }
@@ -342,18 +342,16 @@ pub(super) fn collect_data_clumps(
     let names = function
         .parameter_names
         .iter()
+        .map(String::as_str)
         .filter(|name| name.len() > 1)
-        .cloned()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
 
     if names.len() < 3 || options.min_data_clump_occurrences == 0 {
         return;
     }
 
     signals.data_clumps.push((
-        names.join(", "),
+        names.into_iter().collect::<Vec<_>>().join(", "),
         Occurrence {
             path: file.display_path.clone(),
             line: function.line,

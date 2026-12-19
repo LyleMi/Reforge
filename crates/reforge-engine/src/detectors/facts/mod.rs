@@ -106,18 +106,80 @@ fn collect_code_identifiers(ctx: &FileContext<'_>, counts: &mut BTreeMap<String,
     let family = crate::lang::adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
     let mut in_triple_quote = false;
     for line in &ctx.lines {
-        let trimmed = line.trim();
-        let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
-        if triple_count % 2 == 1 {
-            in_triple_quote = !in_triple_quote;
-            continue;
-        }
-        if in_triple_quote || triple_count > 0 {
+        if advance_triple_quote_line(line.trim(), &mut in_triple_quote) {
             continue;
         }
         let code = strip_code_line_literals_and_comments_for_family(line, family);
         tokenize_identifiers(&code, counts);
     }
+}
+
+pub(crate) fn advance_triple_quote_line(trimmed: &str, in_triple_quote: &mut bool) -> bool {
+    let triple_count = trimmed.matches("\"\"\"").count() + trimmed.matches("'''").count();
+    if triple_count % 2 == 1 {
+        *in_triple_quote = !*in_triple_quote;
+        return true;
+    }
+    *in_triple_quote || triple_count > 0
+}
+
+pub(crate) fn is_outside_quotes(line: &str, byte_pos: usize) -> bool {
+    let mut quote: Option<u8> = None;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < byte_pos && i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(_) if byte == b'\\' => i += 1,
+            Some(q) if byte == q => quote = None,
+            None if matches!(byte, b'"' | b'\'' | b'`') => quote = Some(byte),
+            _ => {}
+        }
+        i += 1;
+    }
+    quote.is_none()
+}
+
+pub(crate) fn strip_trailing_comment_outside_quotes(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(_) if byte == b'\\' => i += 2,
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None if byte == b'#' || (byte == b'/' && bytes.get(i + 1) == Some(&b'/')) => {
+                return &text[..i];
+            }
+            None => {
+                if matches!(byte, b'"' | b'\'') {
+                    quote = Some(byte);
+                }
+                i += 1;
+            }
+        }
+    }
+    text
+}
+
+pub(crate) fn is_upper_snake_ident(
+    name: &str,
+    min_len: usize,
+    max_len: usize,
+    require_underscore: bool,
+) -> bool {
+    (min_len..=max_len).contains(&name.len())
+        && (!require_underscore || name.contains('_'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && name.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 pub(crate) fn strip_code_line_literals_and_comments(line: &str) -> String {
@@ -281,6 +343,12 @@ pub(crate) fn module_bucket(display_path: &str) -> String {
         1 | 2 => parts[0].to_string(),
         _ => format!("{}/{}", parts[0], parts[1]),
     }
+}
+
+pub(crate) fn leading_spaces(line: &str) -> usize {
+    line.bytes()
+        .take_while(|byte| *byte == b' ' || *byte == b'\t')
+        .count()
 }
 
 pub(crate) fn contains_bounded_token(

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-use crate::io::{read_json, write_json};
+use crate::io::{read_json, validate_sha256, write_json};
 use crate::model::{
     CalibrationSummary, DimensionSummary, GroupSummary, LabelFile, PacketSite, Rate, ReviewPacket,
     SiteLabel,
@@ -70,17 +70,6 @@ pub(crate) fn summarize(request: SummaryRequest<'_>) -> Result<()> {
     )
 }
 
-fn validate_sha256(label: &str, digest: &str) -> Result<()> {
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        bail!("{label} digest must be a lowercase SHA-256");
-    }
-    Ok(())
-}
-
 fn validate_reviewer_isolation(a: &LabelFile, b: &LabelFile) -> Result<()> {
     if a.reviewer.model == b.reviewer.model
         && a.reviewer.version == b.reviewer.version
@@ -130,17 +119,7 @@ fn group_summary(input: GroupInputs<'_>) -> GroupSummary {
     let dimensions = dimension_summaries(&input);
     let fixture = fixture_rate(&input);
     let unsupported = unsupported_rate(&input);
-    let failures = threshold_failures(ThresholdInputs {
-        candidates: &candidates,
-        candidate_repositories,
-        max_repository_share,
-        quiet: &quiet,
-        quiet_repositories,
-        dimensions: &dimensions,
-        fixture,
-        unsupported,
-    });
-    GroupSummary {
+    let mut summary = GroupSummary {
         rule: input.rule.into(),
         language: input.language.into(),
         candidate_sites: candidates.len(),
@@ -150,10 +129,13 @@ fn group_summary(input: GroupInputs<'_>) -> GroupSummary {
         quiet_repositories,
         fixture_recall: fixture,
         unsupported_coverage: unsupported,
-        eligible_for_stable_advisory: failures.is_empty(),
+        eligible_for_stable_advisory: false,
         dimensions,
-        failures,
-    }
+        failures: Vec::new(),
+    };
+    summary.failures = threshold_failures(&summary);
+    summary.eligible_for_stable_advisory = summary.failures.is_empty();
+    summary
 }
 
 fn dimension_summaries(input: &GroupInputs<'_>) -> BTreeMap<String, DimensionSummary> {
@@ -181,51 +163,36 @@ fn judgment_pairs(input: &GroupInputs<'_>, dimension: &str) -> Vec<(bool, bool, 
         .map(|site| {
             let a = input.reviewer_a[site.id.as_str()].judgments[dimension];
             let b = input.reviewer_b[site.id.as_str()].judgments[dimension];
-            let final_value = input
-                .adjudicated
-                .map(|labels| labels[site.id.as_str()].judgments[dimension])
-                .unwrap_or(a && b);
-            (a, b, final_value)
+            (a, b, final_judgment(input, site, dimension))
         })
         .collect()
 }
 
-struct ThresholdInputs<'a> {
-    candidates: &'a [&'a PacketSite],
-    candidate_repositories: usize,
-    max_repository_share: f64,
-    quiet: &'a [&'a PacketSite],
-    quiet_repositories: usize,
-    dimensions: &'a BTreeMap<String, DimensionSummary>,
-    fixture: Rate,
-    unsupported: Rate,
+pub(crate) fn core_thresholds_met(group: &GroupSummary) -> bool {
+    core_threshold_failures(group).is_empty()
 }
 
-fn threshold_failures(input: ThresholdInputs<'_>) -> Vec<String> {
+fn core_threshold_failures(group: &GroupSummary) -> Vec<String> {
     [
         (
-            candidate_distribution_failed(&input),
+            group.candidate_sites < 40
+                || group.candidate_repositories < 5
+                || group.max_repository_share > 0.25,
             "candidate distribution threshold not met",
         ),
         (
-            quiet_distribution_failed(&input),
+            group.quiet_sites < 20 || group.quiet_repositories < 3,
             "quiet/negative distribution threshold not met",
         ),
         (
-            dimension_lower_bound_failed(&input, "detection_claim_correctness", 0.90),
-            "detection correctness Wilson lower bound below 0.90",
+            group.fixture_recall.total == 0
+                || group.fixture_recall.successes as f64 / (group.fixture_recall.total as f64)
+                    < 0.90,
+            "fixture recall below 0.90",
         ),
         (
-            dimension_lower_bound_failed(&input, "useful_for_inspection", 0.80),
-            "usefulness Wilson lower bound below 0.80",
-        ),
-        (
-            reviewer_agreement_failed(&input),
-            "reviewer agreement threshold not met",
-        ),
-        (fixture_recall_failed(&input), "fixture recall below 0.90"),
-        (
-            unsupported_coverage_failed(&input),
+            group.unsupported_coverage.total == 0
+                || group.unsupported_coverage.successes != group.unsupported_coverage.total,
             "unsupported coverage is not 100% honest",
         ),
     ]
@@ -235,37 +202,37 @@ fn threshold_failures(input: ThresholdInputs<'_>) -> Vec<String> {
     .collect()
 }
 
-fn candidate_distribution_failed(input: &ThresholdInputs<'_>) -> bool {
-    input.candidates.len() < 40
-        || input.candidate_repositories < 5
-        || input.max_repository_share > 0.25
-}
-
-fn quiet_distribution_failed(input: &ThresholdInputs<'_>) -> bool {
-    input.quiet.len() < 20 || input.quiet_repositories < 3
-}
-
-fn dimension_lower_bound_failed(
-    input: &ThresholdInputs<'_>,
-    dimension: &str,
-    minimum: f64,
-) -> bool {
-    input.dimensions[dimension].positive_rate.wilson_95_lower < minimum
-}
-
-fn reviewer_agreement_failed(input: &ThresholdInputs<'_>) -> bool {
-    input
-        .dimensions
-        .values()
-        .any(|value| value.raw_agreement < 0.80 || value.cohens_kappa < 0.60)
-}
-
-fn fixture_recall_failed(input: &ThresholdInputs<'_>) -> bool {
-    input.fixture.total == 0 || input.fixture.successes as f64 / (input.fixture.total as f64) < 0.90
-}
-
-fn unsupported_coverage_failed(input: &ThresholdInputs<'_>) -> bool {
-    input.unsupported.total == 0 || input.unsupported.successes != input.unsupported.total
+fn threshold_failures(group: &GroupSummary) -> Vec<String> {
+    let mut failures = core_threshold_failures(group);
+    failures.extend(
+        [
+            (
+                group.dimensions["detection_claim_correctness"]
+                    .positive_rate
+                    .wilson_95_lower
+                    < 0.90,
+                "detection correctness Wilson lower bound below 0.90",
+            ),
+            (
+                group.dimensions["useful_for_inspection"]
+                    .positive_rate
+                    .wilson_95_lower
+                    < 0.80,
+                "usefulness Wilson lower bound below 0.80",
+            ),
+            (
+                group
+                    .dimensions
+                    .values()
+                    .any(|value| value.raw_agreement < 0.80 || value.cohens_kappa < 0.60),
+                "reviewer agreement threshold not met",
+            ),
+        ]
+        .into_iter()
+        .filter(|(failed, _)| *failed)
+        .map(|(_, message)| message.into()),
+    );
+    failures
 }
 
 fn final_judgment(input: &GroupInputs<'_>, site: &PacketSite, dimension: &str) -> bool {

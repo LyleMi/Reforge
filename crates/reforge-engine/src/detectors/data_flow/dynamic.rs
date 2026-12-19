@@ -244,27 +244,11 @@ impl DynamicAnalyzer<'_> {
         line: usize,
         name: String,
     ) {
-        for source in sources {
-            if *source != target {
-                self.graph.add_edge(FlowEdge {
-                    from: *source,
-                    to: target,
-                    kind,
-                    resolution: if matches!(
-                        kind,
-                        FlowEdgeKind::FieldRead | FlowEdgeKind::FieldWrite | FlowEdgeKind::Mutation
-                    ) {
-                        FlowResolution::Modeled
-                    } else {
-                        FlowResolution::Exact
-                    },
-                    path: self.file.file.display_path.clone(),
-                    line,
-                    name: name.clone(),
-                    call_site: None,
-                    transition: CallTransition::None,
-                });
-            }
-        }
+        self.graph.connect_sources(
+            sources,
+            target,
+            kind,
+            (&self.file.file.display_path, line, &name),
+        );
     }
 }

@@ -14,7 +14,7 @@ fn coverage() -> BTreeMap<String, AnalysisCoverage> {
 }
 
 fn report(evidence: Vec<Evidence>) -> Report {
-    let issue = Issue::new(IssueInput {
+    report_with_issues(vec![Issue::new(IssueInput {
         kind: IssueKind::Advisory,
         analysis: "codebase".into(),
         family: "reforge.codebase.large_file".into(),
@@ -24,9 +24,11 @@ fn report(evidence: Vec<Evidence>) -> Report {
         title: "Large file: src/lib.rs".into(),
         guidance: "Split cohesive responsibilities.".into(),
         evidence,
-    });
+    })])
+}
+
+fn report_with_issues(issues: Vec<Issue>) -> Report {
     let coverage = coverage();
-    let issues = vec![issue];
     Report::new(ReportInput {
         producer: Producer {
             name: "reforge.analyze".into(),
@@ -45,10 +47,39 @@ fn report(evidence: Vec<Evidence>) -> Report {
     })
 }
 
+fn large_file_report() -> Report {
+    report(vec![Evidence::new(
+        "reforge.codebase.large_file",
+        "src/lib.rs",
+        "large file",
+    )])
+}
+
+fn without_issues(source: &Report) -> Report {
+    let mut cleared = source.clone();
+    cleared.issues.clear();
+    cleared.summary.issue_count = 0;
+    cleared.summary.evidence_count = 0;
+    cleared
+}
+
+fn large_file_issue(key: &str, path: &str, title: &str, evidence: Evidence) -> Issue {
+    Issue::new(IssueInput {
+        kind: IssueKind::Advisory,
+        analysis: "codebase".into(),
+        family: "reforge.codebase.large_file".into(),
+        subject: Subject::File {
+            entity: EntityRef::new(key, path, None),
+        },
+        title: title.into(),
+        guidance: "split".into(),
+        evidence: vec![evidence],
+    })
+}
+
 #[test]
 fn compact_round_trip_and_old_field_rejection() {
-    let evidence = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "large file");
-    let report = report(vec![evidence]);
+    let report = large_file_report();
     let bytes = serde_json::to_vec(&report).unwrap();
     let parsed: Report = serde_json::from_slice(&bytes).unwrap();
     parsed.validate().unwrap();
@@ -65,11 +96,7 @@ fn compact_round_trip_and_old_field_rejection() {
 
 #[test]
 fn input_structures_preserve_the_schema_27_json_and_yaml_contract() {
-    let report = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
+    let report = large_file_report();
     let json = serde_json::to_value(&report).unwrap();
     let yaml = serde_yaml::to_string(&report).unwrap();
     let from_yaml: Report = serde_yaml::from_str(&yaml).unwrap();
@@ -96,12 +123,7 @@ fn input_structures_preserve_the_schema_27_json_and_yaml_contract() {
 
 #[test]
 fn coverage_round_trip_rejects_the_transitional_rule_shape() {
-    let mut value = serde_json::to_value(report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]))
-    .unwrap();
+    let mut value = serde_json::to_value(large_file_report()).unwrap();
     value["coverage"]["codebase"]["languages"] = serde_json::json!({
         "rust": {
             "status": "partial",
@@ -136,11 +158,7 @@ fn coverage_round_trip_rejects_the_transitional_rule_shape() {
 
 #[test]
 fn issue_analysis_must_name_coverage() {
-    let mut value = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
+    let mut value = large_file_report();
     value.issues[0].analysis = "dataflow".into();
     assert!(
         value
@@ -163,8 +181,7 @@ fn dataflow_evidence_identity_includes_policy_source_and_sink() {
 
 #[test]
 fn schema_27_ids_and_derived_summary_are_enforced() {
-    let evidence = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "large file");
-    let valid = report(vec![evidence]);
+    let valid = large_file_report();
     assert!(valid.issues[0].id.starts_with("ri7-"));
     assert!(valid.issues[0].evidence[0].id.starts_with("re7-"));
 
@@ -266,11 +283,7 @@ fn measurements_are_json_numbers() {
 
 #[test]
 fn baseline_allows_producer_version_and_analysis_set_changes() {
-    let current = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
+    let current = large_file_report();
 
     let mut different = current.clone();
     different.producer.version = "other".into();
@@ -312,15 +325,8 @@ fn baseline_allows_producer_version_and_analysis_set_changes() {
 
 #[test]
 fn coverage_downgrade_does_not_resolve_disappearing_issues() {
-    let baseline = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
-    let mut current = baseline.clone();
-    current.issues.clear();
-    current.summary.issue_count = 0;
-    current.summary.evidence_count = 0;
+    let baseline = large_file_report();
+    let mut current = without_issues(&baseline);
     current.coverage.get_mut("codebase").unwrap().status = CoverageStatus::Partial;
 
     assert_eq!(current.coverage_downgrades(&baseline), ["codebase"]);
@@ -346,63 +352,24 @@ fn baseline_matrix_distinguishes_updated_new_absent_and_unchanged() {
         unit: "lines".into(),
     });
     let absent = Evidence::new("reforge.codebase.large_file", "src/c.rs", "absent");
-    let mut baseline = report(vec![unchanged.clone()]);
-    baseline.issues.extend([
-        Issue::new(IssueInput {
-            kind: IssueKind::Advisory,
-            analysis: "codebase".into(),
-            family: "reforge.codebase.large_file".into(),
-            subject: Subject::File {
-                entity: EntityRef::new("file:b", "src/b.rs", None),
-            },
-            title: "B".into(),
-            guidance: "split".into(),
-            evidence: vec![updated.clone()],
-        }),
-        Issue::new(IssueInput {
-            kind: IssueKind::Advisory,
-            analysis: "codebase".into(),
-            family: "reforge.codebase.large_file".into(),
-            subject: Subject::File {
-                entity: EntityRef::new("file:c", "src/c.rs", None),
-            },
-            title: "C".into(),
-            guidance: "split".into(),
-            evidence: vec![absent],
-        }),
+    let baseline = report_with_issues(vec![
+        large_file_issue(
+            "file",
+            "./src\\lib.rs",
+            "Large file: src/lib.rs",
+            unchanged.clone(),
+        ),
+        large_file_issue("file:b", "src/b.rs", "B", updated.clone()),
+        large_file_issue("file:c", "src/c.rs", "C", absent),
     ]);
-    baseline.summary.issue_count = baseline.issues.len();
-    baseline.summary.evidence_count = baseline.issues.len();
 
     updated.measurements[0].value = 701.0;
     let new = Evidence::new("reforge.codebase.large_file", "src/d.rs", "new");
-    let mut current = report(vec![unchanged]);
-    current.issues.extend([
-        Issue::new(IssueInput {
-            kind: IssueKind::Advisory,
-            analysis: "codebase".into(),
-            family: "reforge.codebase.large_file".into(),
-            subject: Subject::File {
-                entity: EntityRef::new("file:b", "src/b.rs", None),
-            },
-            title: "B changed prose".into(),
-            guidance: "split".into(),
-            evidence: vec![updated],
-        }),
-        Issue::new(IssueInput {
-            kind: IssueKind::Advisory,
-            analysis: "codebase".into(),
-            family: "reforge.codebase.large_file".into(),
-            subject: Subject::File {
-                entity: EntityRef::new("file:d", "src/d.rs", None),
-            },
-            title: "D".into(),
-            guidance: "split".into(),
-            evidence: vec![new],
-        }),
+    let current = report_with_issues(vec![
+        large_file_issue("file", "./src\\lib.rs", "Large file: src/lib.rs", unchanged),
+        large_file_issue("file:b", "src/b.rs", "B changed prose", updated),
+        large_file_issue("file:d", "src/d.rs", "D", new),
     ]);
-    current.summary.issue_count = current.issues.len();
-    current.summary.evidence_count = current.issues.len();
 
     let states = current.compare_to(&baseline).issues;
     assert!(
@@ -429,16 +396,9 @@ fn baseline_matrix_distinguishes_updated_new_absent_and_unchanged() {
 
 #[test]
 fn scope_change_keeps_disappearing_issues_unknown() {
-    let baseline = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
-    let mut current = baseline.clone();
+    let baseline = large_file_report();
+    let mut current = without_issues(&baseline);
     current.provenance.scope_digest = "different-scope".into();
-    current.issues.clear();
-    current.summary.issue_count = 0;
-    current.summary.evidence_count = 0;
 
     let comparison = current.compare_to(&baseline);
     let entry = comparison.issues.get(&baseline.issues[0].id).unwrap();
@@ -479,15 +439,8 @@ fn content_fingerprint_ignores_prose_lines_and_order_but_tracks_measurements() {
 
 #[test]
 fn observed_inventory_growth_does_not_make_baseline_comparison_unknown() {
-    let baseline = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
-    let mut current = baseline.clone();
-    current.issues.clear();
-    current.summary.issue_count = 0;
-    current.summary.evidence_count = 0;
+    let baseline = large_file_report();
+    let mut current = without_issues(&baseline);
     current.coverage.get_mut("codebase").unwrap().scanned_files = 200;
     assert_eq!(
         current.compare_to(&baseline).issues[&baseline.issues[0].id].state,
@@ -502,11 +455,7 @@ fn observed_inventory_growth_does_not_make_baseline_comparison_unknown() {
 
 #[test]
 fn present_baseline_issues_are_unknown_when_scope_or_rule_semantics_change() {
-    let baseline = report(vec![Evidence::new(
-        "reforge.codebase.large_file",
-        "src/lib.rs",
-        "large file",
-    )]);
+    let baseline = large_file_report();
     let id = &baseline.issues[0].id;
     let mut current = baseline.clone();
     current.provenance.scope_digest = "changed".into();
@@ -524,5 +473,82 @@ fn present_baseline_issues_are_unknown_when_scope_or_rule_semantics_change() {
     assert_eq!(
         current.compare_to(&baseline).issues[id].state,
         BaselineState::Unknown
+    );
+}
+
+#[test]
+fn unresolved_limitation_counts_deduplicates_shared_rules_and_sums_languages() {
+    let lim = |code: &str, count| CoverageLimitation {
+        code: code.into(),
+        count,
+        message: "unresolved".into(),
+    };
+    let cap = |code: &str, count| CapabilityReceipt {
+        status: CoverageStatus::Partial,
+        limitations: vec![lim(code, count)],
+    };
+    let lang = |functions, capabilities| LanguageCoverage {
+        status: CoverageStatus::Observed,
+        files: 1,
+        functions,
+        capabilities,
+        limitations: Vec::new(),
+    };
+    let rule = |code: &str, count| RuleExecution {
+        status: CoverageStatus::Partial,
+        maturity: "preview".into(),
+        enabled_source: RuleActivation::Enable,
+        observations: Vec::new(),
+        limitations: vec![lim(code, count)],
+    };
+    let mut cov = AnalysisCoverage {
+        status: CoverageStatus::Partial,
+        scanned_files: 2,
+        languages: BTreeMap::from([
+            (
+                "rust".into(),
+                lang(
+                    2,
+                    BTreeMap::from([
+                        ("direct_calls".into(), cap("unresolved_direct_call", 5)),
+                        (
+                            "call_return_composition".into(),
+                            cap("unresolved_direct_call", 5),
+                        ),
+                    ]),
+                ),
+            ),
+            (
+                "python".into(),
+                lang(
+                    1,
+                    BTreeMap::from([("direct_calls".into(), cap("unresolved_direct_call", 3))]),
+                ),
+            ),
+        ]),
+        rules: BTreeMap::from([
+            (
+                "reforge.dataflow.excessive_relay".into(),
+                rule("unresolved_flow_edge", 8),
+            ),
+            (
+                "reforge.dataflow.flow_fan_out".into(),
+                rule("unresolved_flow_edge", 8),
+            ),
+        ]),
+        limitations: vec![
+            lim("unresolved_flow_edge", 8),
+            lim("language_unsupported", 2),
+        ],
+    };
+    let counts = cov.unresolved_limitation_counts();
+    assert_eq!(counts.get("unresolved_direct_call"), Some(&8));
+    assert_eq!(counts.get("unresolved_flow_edge"), Some(&8));
+    assert!(!counts.contains_key("language_unsupported"));
+    cov.limitations.clear();
+    assert_eq!(
+        cov.unresolved_limitation_counts()
+            .get("unresolved_flow_edge"),
+        Some(&8)
     );
 }

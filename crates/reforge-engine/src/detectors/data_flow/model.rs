@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
+use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::model::{
-    FlowEdgeKind, FlowLocation, FlowProgram, FlowProgramEdge, FlowResolution, FlowUnresolvedRecord,
+    DetectedEvidence, DetectedMeasurement, DetectedSubject, FlowEdgeKind, FlowLocation,
+    FlowProgram, FlowProgramEdge, FlowResolution, FlowUnresolvedRecord, FlowWitness,
+    FlowWitnessStep, RelatedLocation, Rule,
 };
 
 pub(super) type NodeId = usize;
@@ -41,6 +44,15 @@ pub(super) struct FunctionRecord {
     pub return_node: NodeId,
 }
 
+pub(super) struct FlowDetection {
+    pub rule: Rule,
+    pub source: NodeId,
+    pub message: String,
+    pub metrics: Vec<DetectedMeasurement>,
+    pub related: Vec<RelatedLocation>,
+    pub witness: FlowWitness,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct FlowGraph {
     pub nodes: Vec<FlowLocation>,
@@ -65,6 +77,134 @@ impl FlowGraph {
         if edge.from != edge.to {
             self.edges.push(edge);
         }
+    }
+
+    pub fn connect_sources(
+        &mut self,
+        sources: &[NodeId],
+        target: NodeId,
+        kind: FlowEdgeKind,
+        site: (&str, usize, &str),
+    ) {
+        let (path, line, name) = site;
+        let resolution = if matches!(
+            kind,
+            FlowEdgeKind::FieldRead | FlowEdgeKind::FieldWrite | FlowEdgeKind::Mutation
+        ) {
+            FlowResolution::Modeled
+        } else {
+            FlowResolution::Exact
+        };
+        for &source in sources {
+            self.add_edge(FlowEdge {
+                from: source,
+                to: target,
+                kind,
+                resolution,
+                path: path.to_string(),
+                line,
+                name: name.to_string(),
+                call_site: None,
+                transition: CallTransition::None,
+            });
+        }
+    }
+
+    pub fn is_module_hop(&self, edge_index: usize) -> bool {
+        let edge = &self.edges[edge_index];
+        self.nodes[edge.from].module != self.nodes[edge.to].module
+    }
+
+    pub fn function_hops(&self, edges: &[usize]) -> usize {
+        edges
+            .iter()
+            .filter(|&&index| self.edges[index].kind == FlowEdgeKind::ArgumentToParameter)
+            .count()
+    }
+
+    pub fn module_hops(&self, edges: &[usize]) -> usize {
+        edges
+            .iter()
+            .filter(|&&index| self.is_module_hop(index))
+            .count()
+    }
+
+    pub fn witness_steps(&self, edges: &[usize]) -> Vec<FlowWitnessStep> {
+        edges
+            .iter()
+            .map(|&index| {
+                let edge = &self.edges[index];
+                FlowWitnessStep {
+                    kind: edge.kind,
+                    resolution: edge.resolution,
+                    from: self.nodes[edge.from].id.clone(),
+                    to: self.nodes[edge.to].id.clone(),
+                    path: edge.path.clone(),
+                    line: edge.line,
+                    name: edge.name.clone(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn outgoing_edges(&self, exact_only: bool) -> BTreeMap<NodeId, Vec<usize>> {
+        let mut outgoing = BTreeMap::<NodeId, Vec<usize>>::new();
+        for (index, edge) in self.edges.iter().enumerate() {
+            if !exact_only || edge.resolution == FlowResolution::Exact {
+                outgoing.entry(edge.from).or_default().push(index);
+            }
+        }
+        outgoing
+    }
+
+    pub fn exact_witness(
+        &self,
+        policy: String,
+        source: NodeId,
+        sink: NodeId,
+        edges: &[usize],
+        conforming_path: Option<Vec<RelatedLocation>>,
+    ) -> FlowWitness {
+        let function_hops = self.function_hops(edges);
+        FlowWitness {
+            policy,
+            source: self.nodes[source].clone(),
+            ordered_steps: self.witness_steps(edges),
+            sink: self.nodes[sink].clone(),
+            module_hops: self.module_hops(edges),
+            function_hops,
+            call_edges: function_hops,
+            path_steps: edges.len(),
+            truncated: false,
+            resolution: FlowResolution::Exact,
+            limitations: Vec::new(),
+            conforming_path,
+        }
+    }
+
+    pub fn build_detection(&self, item: FlowDetection) -> DetectedEvidence {
+        let source = &self.nodes[item.source];
+        let mut detection = DetectedEvidence::from(
+            DetectedEvidenceInput::new(
+                item.rule,
+                source.path.clone(),
+                Some(source.line),
+                item.message,
+                item.metrics,
+            )
+            .with_related_locations(item.related)
+            .with_subject(
+                DetectedSubject::Symbol {
+                    declaration_kind: "function".into(),
+                    name: source.function.clone(),
+                    signature: None,
+                },
+                source.language.clone(),
+            ),
+        );
+        detection.flow_witness = Some(item.witness);
+        detection.normalize_flow_anchor();
+        detection
     }
 
     pub fn finish(&mut self) {

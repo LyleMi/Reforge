@@ -136,36 +136,57 @@ fn low_module_cohesion_config_rejects_invalid_boundaries() {
     .unwrap();
 }
 
-#[test]
-fn low_module_cohesion_report_is_schema_stable_and_python_is_observed() {
-    let root = std::env::temp_dir().join(format!(
-        "reforge-low-module-cohesion-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("monolith.js"),
-        "function renderPage(){renderHeader();renderBody();}\nfunction renderHeader(){}\nfunction renderBody(){}\nfunction diffPage(){diffHeader();diffBody();}\nfunction diffHeader(){}\nfunction diffBody(){}\n",
-    )
-    .unwrap();
-    let config = Config::parse_toml(
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.low_module_cohesion\"]\n[codebase]\nmin-module-functions = 6\nmin-clustered-function-percent = 100\nchurn = \"off\"\n",
-    )
-    .unwrap();
-    let analyze_once = || {
+struct TestRoot(PathBuf);
+
+impl TestRoot {
+    fn new(prefix: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("reforge-{prefix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Self(root)
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let path = self.0.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn analyze(&self, config: Config) -> Report {
         analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config: config.clone(),
+            root: self.0.clone(),
+            config,
             reproducible: true,
             metrics_output: None,
             flow_ir_output: None,
             diagnostics_output: None,
         })
         .unwrap()
-    };
-    let first = analyze_once();
-    let second = analyze_once();
+    }
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn low_module_cohesion_report_is_schema_stable_and_python_is_observed() {
+    let root = TestRoot::new("low-module-cohesion");
+    root.write(
+        "monolith.js",
+        "function renderPage(){renderHeader();renderBody();}\nfunction renderHeader(){}\nfunction renderBody(){}\nfunction diffPage(){diffHeader();diffBody();}\nfunction diffHeader(){}\nfunction diffBody(){}\n",
+    );
+    let config = Config::parse_toml(
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.low_module_cohesion\"]\n[codebase]\nmin-module-functions = 6\nmin-clustered-function-percent = 100\nchurn = \"off\"\n",
+    )
+    .unwrap();
+    let first = root.analyze(config.clone());
+    let second = root.analyze(config.clone());
     first.validate().unwrap();
     let serialized = serde_json::to_vec(&first).unwrap();
     let round_trip: Report = serde_json::from_slice(&serialized).unwrap();
@@ -178,65 +199,34 @@ fn low_module_cohesion_report_is_schema_stable_and_python_is_observed() {
         round_trip.issues[0].evidence[0].id
     );
 
-    std::fs::remove_file(root.join("monolith.js")).unwrap();
-    std::fs::write(root.join("monolith.py"), "def render_page():\n    pass\n").unwrap();
-    let python = analyze_once();
+    std::fs::remove_file(root.0.join("monolith.js")).unwrap();
+    root.write("monolith.py", "def render_page():\n    pass\n");
+    let python = root.analyze(config);
     assert!(python.issues.is_empty());
     assert_eq!(
         python.coverage["codebase"].rules["reforge.codebase.low_module_cohesion"].status,
         CoverageStatus::Observed
     );
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-fn options(root: &Path, config: &Path, enabled: BTreeSet<Analysis>) -> AnalyzeOptions {
-    let mut config = Config::parse_toml(&std::fs::read_to_string(config).unwrap()).unwrap();
-    config.set_enabled(enabled).unwrap();
-    AnalyzeOptions {
-        root: root.to_path_buf(),
-        config,
-        reproducible: true,
-        metrics_output: None,
-        flow_ir_output: None,
-        diagnostics_output: None,
-    }
 }
 
 #[test]
 fn selected_analyses_are_isolated_and_combined_parse_is_shared() {
-    let root = std::env::temp_dir().join(format!("reforge-analysis-set-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("lib.rs"),
+    let root = TestRoot::new("analysis-set");
+    root.write(
+        "lib.rs",
         "fn first(x: String) { second(x); }\nfn second(x: String) { third(x); }\nfn third(x: String) { let consumed = x; }\n// filler\n// filler\n// filler\n// filler\n// filler\n// filler\n// filler\n// filler\n",
-    )
-    .unwrap();
-    let config = root.join("engine.toml");
-    std::fs::write(
-        &config,
-        "version = 2\n[codebase]\nmax-file-lines = 5\nchurn = \"off\"\n[dataflow.search]\nmax-function-hops = 8\nmax-path-steps = 30\nmax-module-hops = 8\nmax-paths-per-source = 100\nmax-sinks-per-source = 100\nwork-budget = 10000\n[dataflow.relay]\nmin-function-hops = 4\nmin-module-hops = 2\nmin-relay-percent = 90\n[dataflow.fan-out]\nmin-sinks = 4\nmin-modules = 3\n",
-    )
-    .unwrap();
-
-    let codebase = analyze(&options(
-        &root,
-        &config,
-        BTreeSet::from([Analysis::Codebase]),
-    ))
-    .unwrap();
-    let dataflow = analyze(&options(
-        &root,
-        &config,
-        BTreeSet::from([Analysis::Dataflow]),
-    ))
-    .unwrap();
-    let combined = analyze(&options(
-        &root,
-        &config,
-        BTreeSet::from([Analysis::Codebase, Analysis::Dataflow]),
-    ))
-    .unwrap();
+    );
+    let base_toml = "version = 2\n[codebase]\nmax-file-lines = 5\nchurn = \"off\"\n[dataflow.search]\nmax-function-hops = 8\nmax-path-steps = 30\nmax-module-hops = 8\nmax-paths-per-source = 100\nmax-sinks-per-source = 100\nwork-budget = 10000\n[dataflow.relay]\nmin-function-hops = 4\nmin-module-hops = 2\nmin-relay-percent = 90\n[dataflow.fan-out]\nmin-sinks = 4\nmin-modules = 3\n";
+    let run = |enabled: &[Analysis]| {
+        let mut config = Config::parse_toml(base_toml).unwrap();
+        config
+            .set_enabled(enabled.iter().copied().collect())
+            .unwrap();
+        root.analyze(config)
+    };
+    let codebase = run(&[Analysis::Codebase]);
+    let dataflow = run(&[Analysis::Dataflow]);
+    let combined = run(&[Analysis::Codebase, Analysis::Dataflow]);
 
     assert_eq!(codebase.coverage.keys().collect::<Vec<_>>(), ["codebase"]);
     assert_eq!(dataflow.coverage.keys().collect::<Vec<_>>(), ["dataflow"]);
@@ -258,7 +248,6 @@ fn selected_analyses_are_isolated_and_combined_parse_is_shared() {
         .collect::<BTreeSet<_>>();
     assert_eq!(combined_ids, independent);
     assert_eq!(combined.summary.scanned_files, 1);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -279,58 +268,31 @@ fn every_registry_rule_has_exactly_one_analysis_owner() {
 
 #[test]
 fn dataflow_retains_discovered_unsupported_languages() {
-    let root =
-        std::env::temp_dir().join(format!("reforge-dataflow-language-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+    let root = TestRoot::new("dataflow-language");
+    root.write("main.go", "package main\nfunc main() {}\n");
 
     let mut config = Config::defaults();
     config
         .set_enabled(BTreeSet::from([Analysis::Dataflow]))
         .unwrap();
-    let report = analyze(&AnalyzeOptions {
-        root: root.clone(),
-        config,
-        reproducible: true,
-        metrics_output: None,
-        flow_ir_output: None,
-        diagnostics_output: None,
-    })
-    .unwrap();
+    let report = root.analyze(config);
     let language = &report.coverage["dataflow"].languages["go"];
     assert_eq!(language.status, CoverageStatus::Unsupported);
     assert_eq!(language.files, 1);
     assert_eq!(language.limitations[0].code, "language_unsupported");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn dataflow_unresolved_call_limitations_are_scoped_to_their_language_and_capability() {
-    let root =
-        std::env::temp_dir().join(format!("reforge-dataflow-receipts-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("main.rs"), "fn main() { missing_function(); }\n").unwrap();
-    std::fs::write(
-        root.join("identity.py"),
-        "def identity(value):\n    return value\n",
-    )
-    .unwrap();
+    let root = TestRoot::new("dataflow-receipts");
+    root.write("main.rs", "fn main() { missing_function(); }\n");
+    root.write("identity.py", "def identity(value):\n    return value\n");
 
     let mut config = Config::defaults();
     config
         .set_enabled(BTreeSet::from([Analysis::Dataflow]))
         .unwrap();
-    let report = analyze(&AnalyzeOptions {
-        root: root.clone(),
-        config,
-        reproducible: true,
-        metrics_output: None,
-        flow_ir_output: None,
-        diagnostics_output: None,
-    })
-    .unwrap();
+    let report = root.analyze(config);
     let rust = &report.coverage["dataflow"].languages["rust"];
     let python = &report.coverage["dataflow"].languages["python"];
 
@@ -350,8 +312,6 @@ fn dataflow_unresolved_call_limitations_are_scoped_to_their_language_and_capabil
     );
     assert!(python.capabilities["direct_calls"].limitations.is_empty());
     assert!(python.capabilities["syntax"].limitations.is_empty());
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -372,15 +332,8 @@ fn every_core_rule_has_a_specific_description() {
 
 #[test]
 fn redefined_names_respect_selection_exclusions_and_analysis_isolation() {
-    let root =
-        std::env::temp_dir().join(format!("reforge-redefinition-api-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("test_checks.py"),
-        "def check(): pass\ndef check(): pass\n",
-    )
-    .unwrap();
+    let root = TestRoot::new("redefinition-api");
+    root.write("test_checks.py", "def check(): pass\ndef check(): pass\n");
     for (settings, expected) in [
         ("[rules]\nenable = [\"reforge.codebase.redefined_name\"]", 1),
         (
@@ -401,36 +354,22 @@ fn redefined_names_respect_selection_exclusions_and_analysis_isolation() {
             "version = 2\n{settings}\n[codebase]\nchurn = \"off\"\n"
         ))
         .unwrap();
-        let report = analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config,
-            reproducible: true,
-            metrics_output: None,
-            flow_ir_output: None,
-            diagnostics_output: None,
-        })
-        .unwrap();
+        let report = root.analyze(config);
         report.validate().unwrap();
         assert_eq!(report.issues.len(), expected, "{settings}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn independent_redefinition_groups_keep_distinct_report_identities() {
-    let root = std::env::temp_dir().join(format!(
-        "reforge-redefinition-groups-{}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = TestRoot::new("redefinition-groups");
     let source = "def first(): pass\ndef first(): pass\ndef second(): pass\ndef second(): pass\nclass A:\n def method(self): pass\n def method(self): pass\nclass B:\n def method(self): pass\n def method(self): pass\n";
-    std::fs::write(root.join("checks.py"), source).unwrap();
-    let options = AnalyzeOptions {
-        root: root.clone(),
-        config: Config::parse_toml("version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n").unwrap(),
-        reproducible: true, metrics_output: None, flow_ir_output: None, diagnostics_output: None,
-    };
-    let before = analyze(&options).unwrap();
+    root.write("checks.py", source);
+    let config = Config::parse_toml(
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n",
+    )
+    .unwrap();
+    let before = root.analyze(config.clone());
     before.validate().unwrap();
     assert_eq!(
         before
@@ -448,25 +387,24 @@ fn independent_redefinition_groups_keep_distinct_report_identities() {
             .collect::<BTreeSet<_>>()
     };
     assert_eq!(ids(&before).len(), 4);
-    std::fs::write(root.join("checks.py"), format!("# shifted\n\n{source}")).unwrap();
-    let after = analyze(&options).unwrap();
+    root.write("checks.py", &format!("# shifted\n\n{source}"));
+    let after = root.analyze(config);
     assert_eq!(ids(&before), ids(&after));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn whole_file_copies_cover_unparsed_sources_and_respect_thresholds() {
-    let root = std::env::temp_dir().join(format!("reforge-file-copies-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = TestRoot::new("file-copies");
     for path in ["first.c", "second.c"] {
-        std::fs::write(root.join(path), "int value = 1;\n").unwrap();
+        root.write(path, "int value = 1;\n");
     }
     let run = |minimum| {
-        analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config: Config::parse_toml(&format!("version = 2\n[rules]\nenable = [\"reforge.codebase.duplicate_file\"]\n[codebase]\nchurn = \"off\"\nmin-duplicate-file-lines = {minimum}\n")).unwrap(),
-            reproducible: true, metrics_output: None, flow_ir_output: None, diagnostics_output: None,
-        }).unwrap()
+        root.analyze(
+            Config::parse_toml(&format!(
+                "version = 2\n[rules]\nenable = [\"reforge.codebase.duplicate_file\"]\n[codebase]\nchurn = \"off\"\nmin-duplicate-file-lines = {minimum}\n"
+            ))
+            .unwrap(),
+        )
     };
     let report = run(1);
     report.validate().unwrap();
@@ -477,17 +415,14 @@ fn whole_file_copies_cover_unparsed_sources_and_respect_thresholds() {
     );
     assert!(run(2).issues.is_empty());
     assert!(Config::parse_toml("version = 2\n[codebase]\nmin-duplicate-file-lines = 0\n").is_err());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn selected_detectors_preserve_evidence_and_mark_disabled_work_unobserved() {
-    let root =
-        std::env::temp_dir().join(format!("reforge-selected-detectors-{}", std::process::id()));
-    std::fs::create_dir_all(root.join("shared")).unwrap();
+    let root = TestRoot::new("selected-detectors");
     let source = "def check(): pass\ndef check(): pass\n";
     for file in ["shared/helpers.py", "shared/utils.py"] {
-        std::fs::write(root.join(file), source).unwrap();
+        root.write(file, source);
     }
     let selected = [
         "reforge.codebase.redefined_name",
@@ -501,11 +436,12 @@ fn selected_detectors_preserve_evidence_and_mark_disabled_work_unobserved() {
         .collect::<Vec<_>>();
     let run = |rules: &[&str]| {
         let encoded = serde_json::to_string(rules).unwrap();
-        analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config: Config::parse_toml(&format!("version = 2\n[rules]\nenable = {encoded}\n[codebase]\nchurn = \"off\"\nmin-duplicate-file-lines = 1\n")).unwrap(),
-            reproducible: true, metrics_output: None, flow_ir_output: None, diagnostics_output: None,
-        }).unwrap()
+        root.analyze(
+            Config::parse_toml(&format!(
+                "version = 2\n[rules]\nenable = {encoded}\n[codebase]\nchurn = \"off\"\nmin-duplicate-file-lines = 1\n"
+            ))
+            .unwrap(),
+        )
     };
     let full = run(&all);
     let focused = run(&selected);
@@ -533,5 +469,4 @@ fn selected_detectors_preserve_evidence_and_mark_disabled_work_unobserved() {
         assert_eq!(receipt.status, CoverageStatus::NotApplicable);
         assert!(receipt.observations.is_empty());
     }
-    std::fs::remove_dir_all(root).unwrap();
 }

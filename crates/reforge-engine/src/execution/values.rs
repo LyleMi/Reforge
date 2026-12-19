@@ -89,13 +89,3 @@ impl ThresholdPreset {
         }
     }
 }
-
-impl ProgressMode {
-    pub fn enabled(self, stderr_is_tty: bool) -> bool {
-        match self {
-            ProgressMode::Auto => stderr_is_tty,
-            ProgressMode::Always => true,
-            ProgressMode::Never => false,
-        }
-    }
-}

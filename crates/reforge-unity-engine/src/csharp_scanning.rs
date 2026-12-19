@@ -1,10 +1,10 @@
-fn scan_csharp(root: &Path, config: &Config, scan: &mut Scan) -> Result<()> {
-    for path in scan
-        .paths
-        .clone()
-        .iter()
-        .filter(|path| extension(path) == Some("cs"))
-    {
+fn scan_csharp(
+    root: &Path,
+    paths: &[PathBuf],
+    config: &Config,
+    scan: &mut Scan,
+) -> Result<()> {
+    for path in paths.iter().filter(|path| extension(path) == Some("cs")) {
         scan_csharp_file(root, config, scan, path)?;
     }
     Ok(())
@@ -13,10 +13,7 @@ fn scan_csharp(root: &Path, config: &Config, scan: &mut Scan) -> Result<()> {
 fn scan_csharp_file(root: &Path, config: &Config, scan: &mut Scan, path: &Path) -> Result<()> {
     let source = fs::read_to_string(path)?;
     let display_path = display(root, path);
-    let runtime = !display_path
-        .split('/')
-        .any(|part| part.eq_ignore_ascii_case("editor"));
-    if runtime {
+    if !is_editor_path(&display_path) {
         record_editor_api_usage(scan, &display_path, &source);
     }
     if source.contains("MonoBehaviour") || source.contains("ScriptableObject") {
@@ -35,8 +32,6 @@ fn record_editor_api_usage(scan: &mut Scan, path: &str, source: &str) {
                 path,
                 line + 1,
                 "UnityEditor API is reachable from runtime code",
-                1,
-                1,
             );
         }
     }
@@ -58,7 +53,7 @@ fn record_unity_type_signals(scan: &mut Scan, config: &Config, path: &str, sourc
     }
     let lifecycle = LIFECYCLE_METHODS
         .iter()
-        .filter(|name| source.contains(&format!(" {name}(")))
+        .filter(|pattern| source.contains(*pattern))
         .count();
     if lifecycle > config.max_lifecycle_methods {
         push!(
@@ -104,8 +99,6 @@ fn record_expensive_frame_calls(scan: &mut Scan, path: &str, source: &str) {
                 path,
                 line + 1,
                 "Unity frame-loop path performs a repeated object or resource lookup",
-                1,
-                1,
             );
         }
     }

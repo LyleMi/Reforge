@@ -16,7 +16,7 @@ fn write_human(mut writer: impl Write, report: &Report) -> Result<()> {
         writeln!(writer, "No issues reported.")?;
     }
     let mut issues = report.issues.iter().collect::<Vec<_>>();
-    issues.sort_by_key(|issue| issue_sort_key(report, issue));
+    issues.sort_by_cached_key(|issue| issue_sort_key(report, issue));
     for issue in issues {
         write_human_issue(&mut writer, issue)?;
     }
@@ -27,10 +27,10 @@ fn write_human(mut writer: impl Write, report: &Report) -> Result<()> {
     Ok(())
 }
 
-fn issue_sort_key(
+fn issue_sort_key<'a>(
     report: &Report,
-    issue: &reforge_schema::Issue,
-) -> (u8, u8, String, String, String, String) {
+    issue: &'a reforge_schema::Issue,
+) -> (u8, u8, &'a str, &'a str, String, &'a str) {
     let kind = match issue.kind {
         reforge_schema::IssueKind::Policy => 0,
         reforge_schema::IssueKind::Advisory => 1,
@@ -50,10 +50,10 @@ fn issue_sort_key(
     (
         kind,
         baseline,
-        issue.analysis.clone(),
-        issue.family.clone(),
+        issue.analysis.as_str(),
+        issue.family.as_str(),
         issue.subject.identity(),
-        issue.id.clone(),
+        issue.id.as_str(),
     )
 }
 
@@ -79,49 +79,38 @@ fn write_human_coverage(
         "  {}: {:?} ({})",
         analysis, coverage.status, coverage.scanned_files
     )?;
-    for limitation in &coverage.limitations {
-        write_human_limitation(writer, "    ", limitation)?;
-    }
+    write_human_limitations(writer, "    ", &coverage.limitations)?;
     for (language, receipt) in &coverage.languages {
         writeln!(
             writer,
             "    language {language}: {:?} ({} files, {} functions)",
             receipt.status, receipt.files, receipt.functions
         )?;
-        for limitation in &receipt.limitations {
-            write_human_limitation(writer, "      ", limitation)?;
-        }
+        write_human_limitations(writer, "      ", &receipt.limitations)?;
         for (capability, capability_receipt) in &receipt.capabilities {
             writeln!(
                 writer,
                 "      capability {capability}: {:?}",
                 capability_receipt.status
             )?;
-            for limitation in &capability_receipt.limitations {
-                write_human_limitation(writer, "        ", limitation)?;
-            }
+            write_human_limitations(writer, "        ", &capability_receipt.limitations)?;
         }
     }
-    write_human_rules(writer, coverage)?;
-    Ok(())
+    write_human_rules(writer, coverage)
 }
 
 fn write_human_rules(
     writer: &mut impl Write,
     coverage: &reforge_schema::AnalysisCoverage,
 ) -> Result<()> {
+    let mut disabled = 0usize;
     for (rule, execution) in &coverage.rules {
-        if execution.enabled_source != reforge_schema::RuleActivation::Disabled {
+        if execution.enabled_source == reforge_schema::RuleActivation::Disabled {
+            disabled += 1;
+        } else {
             write_human_rule(writer, rule, execution)?;
         }
     }
-    let disabled = coverage
-        .rules
-        .values()
-        .filter(|execution| {
-            execution.enabled_source == reforge_schema::RuleActivation::Disabled
-        })
-        .count();
     if disabled > 0 {
         writeln!(
             writer,
@@ -148,21 +137,20 @@ fn write_human_rule(
             observation.name, observation.count, observation.unit
         )?;
     }
-    for limitation in &execution.limitations {
-        write_human_limitation(writer, "      ", limitation)?;
-    }
-    Ok(())
+    write_human_limitations(writer, "      ", &execution.limitations)
 }
 
-fn write_human_limitation(
+fn write_human_limitations(
     writer: &mut impl Write,
     indent: &str,
-    limitation: &reforge_schema::CoverageLimitation,
+    limitations: &[reforge_schema::CoverageLimitation],
 ) -> Result<()> {
-    writeln!(
-        writer,
-        "{}{} ({}): {}",
-        indent, limitation.code, limitation.count, limitation.message
-    )?;
+    for limitation in limitations {
+        writeln!(
+            writer,
+            "{indent}{} ({}): {}",
+            limitation.code, limitation.count, limitation.message
+        )?;
+    }
     Ok(())
 }

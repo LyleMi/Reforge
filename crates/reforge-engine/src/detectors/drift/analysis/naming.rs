@@ -6,16 +6,13 @@ pub(super) fn field_overlap(left: &BTreeSet<String>, right: &BTreeSet<String>) -
     common as f64 / left.len().max(right.len()) as f64
 }
 
-pub(super) fn shared_fields(group: &[TypeShape]) -> Vec<String> {
-    let mut fields = group
-        .first()
-        .map(|shape| shape.fields.clone())
-        .unwrap_or_default();
-    for shape in group.iter().skip(1) {
-        fields = fields
-            .intersection(&shape.fields)
-            .cloned()
-            .collect::<BTreeSet<_>>();
+pub(super) fn shared_fields(group: &[&TypeShape]) -> Vec<String> {
+    let Some((first, rest)) = group.split_first() else {
+        return Vec::new();
+    };
+    let mut fields = first.fields.clone();
+    for shape in rest {
+        fields.retain(|field| shape.fields.contains(field));
     }
     fields.into_iter().collect()
 }
@@ -98,9 +95,7 @@ pub(super) fn brace_delta(line: &str) -> isize {
 
 pub(super) fn related_location(occurrence: &Occurrence) -> RelatedLocation {
     RelatedLocation {
-        path: occurrence.path.clone(),
-        line: occurrence.line,
-        name: occurrence.name.clone(),
         entity_key: None,
+        ..occurrence.clone()
     }
 }

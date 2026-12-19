@@ -1,5 +1,10 @@
-fn scan_meta_and_assets(root: &Path, config: &Config, scan: &mut Scan) -> Result<()> {
-    let guid_paths = collect_meta_guids(root, &scan.paths);
+fn scan_meta_and_assets(
+    root: &Path,
+    paths: &[PathBuf],
+    config: &Config,
+    scan: &mut Scan,
+) -> Result<()> {
+    let guid_paths = collect_meta_guids(root, paths);
     record_duplicate_guids(scan, &guid_paths);
     let known_guids = guid_paths.keys().cloned().collect::<BTreeSet<_>>();
     let package_cache = root.join("Library/PackageCache").is_dir();
@@ -16,8 +21,8 @@ fn scan_meta_and_assets(root: &Path, config: &Config, scan: &mut Scan) -> Result
         known_guids: &known_guids,
         package_cache,
     };
-    for path in scan.paths.clone() {
-        scan_asset(&context, scan, &path);
+    for path in paths {
+        scan_asset(&context, scan, path);
     }
     Ok(())
 }
@@ -64,16 +69,12 @@ struct AssetScanContext<'a> {
 
 fn scan_asset(context: &AssetScanContext<'_>, scan: &mut Scan, path: &Path) {
     if extension(path) == Some("meta") {
-        let target = PathBuf::from(path.to_string_lossy().trim_end_matches(".meta"));
-        if !target.exists() {
+        if !path.with_extension("").exists() {
             push!(
                 scan,
                 "orphan_meta",
                 &display(context.root, path),
-                1,
                 "Unity meta file has no matching asset",
-                1,
-                1,
             );
         }
         return;
@@ -84,15 +85,12 @@ fn scan_asset(context: &AssetScanContext<'_>, scan: &mut Scan, path: &Path) {
     {
         return;
     }
-    if !PathBuf::from(format!("{}.meta", path.display())).exists() {
+    if !meta_path(path).exists() {
         push!(
             scan,
             "missing_meta",
             &display(context.root, path),
-            1,
             "Unity asset has no matching meta file",
-            1,
-            1,
         );
     }
     let Ok(bytes) = fs::read(path) else { return };
@@ -119,26 +117,21 @@ fn scan_yaml_asset(
         .lines()
         .filter(|line| line.starts_with("--- !u!"))
         .count();
-    match extension(path) {
-        Some("unity") if objects > context.config.max_scene_objects => push!(
+    if let Some((rule, noun, limit)) = match extension(path) {
+        Some("unity") => Some(("large_scene", "scene", context.config.max_scene_objects)),
+        Some("prefab") => Some(("large_prefab", "prefab", context.config.max_prefab_objects)),
+        _ => None,
+    } && objects > limit
+    {
+        push!(
             scan,
-            "large_scene",
+            rule,
             &display(context.root, path),
             1,
-            &format!("Unity scene contains {objects} serialized objects"),
+            &format!("Unity {noun} contains {objects} serialized objects"),
             objects,
-            context.config.max_scene_objects,
-        ),
-        Some("prefab") if objects > context.config.max_prefab_objects => push!(
-            scan,
-            "large_prefab",
-            &display(context.root, path),
-            1,
-            &format!("Unity prefab contains {objects} serialized objects"),
-            objects,
-            context.config.max_prefab_objects,
-        ),
-        _ => {}
+            limit,
+        );
     }
     if context.package_cache {
         record_broken_guids(context.root, scan, path, text, context.known_guids);
@@ -165,15 +158,7 @@ fn record_broken_guids(
                     "Unity asset contains an unresolved GUID reference",
                 )
             };
-            push!(
-                scan,
-                rule,
-                &display(root, path),
-                index + 1,
-                message,
-                1,
-                1,
-            );
+            push!(scan, rule, &display(root, path), index + 1, message);
         }
     }
 }

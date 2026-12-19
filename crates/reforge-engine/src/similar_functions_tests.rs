@@ -1,13 +1,5 @@
 use super::*;
 
-fn source_file(path: &str, source: &str) -> SourceFile {
-    SourceFile {
-        path: PathBuf::from(path),
-        display_path: path.to_string(),
-        source: source.into(),
-    }
-}
-
 fn options() -> SimilarFunctionOptions {
     SimilarFunctionOptions {
         min_group_size: 3,
@@ -65,7 +57,7 @@ fn gamma(numbers: &[i32]) -> i32 {
 }
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/lib.rs", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     assert_eq!(metric_value(&detections[0], "group.size"), Some(3));
@@ -119,14 +111,14 @@ mod tests {
 }
 "#;
 
-    let scan = scan_similar_functions_report(&[source_file("src/lib.rs", source)], &options())?;
+    let scan = scan_similar_functions_report(&[SourceFile::new("src/lib.rs", source)], &options())?;
 
     assert_eq!(scan.candidate_count, 0);
     assert!(scan.detections.is_empty());
 
     let mut opts = options();
     opts.include_test_similarity = true;
-    let included = scan_similar_functions_report(&[source_file("src/lib.rs", source)], &opts)?;
+    let included = scan_similar_functions_report(&[SourceFile::new("src/lib.rs", source)], &opts)?;
 
     assert_eq!(included.candidate_count, 3);
     assert_eq!(included.detections.len(), 1);
@@ -138,7 +130,7 @@ mod tests {
 fn ignores_short_trivial_functions() -> Result<()> {
     let source = "fn a() { 1 }\nfn b() { 2 }\nfn c() { 3 }\n";
 
-    let detections = scan_similar_functions(&[source_file("src/lib.rs", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
 
     assert!(detections.is_empty());
     Ok(())
@@ -163,7 +155,7 @@ items.map((entry) => {
 });
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/app.js", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.js", source)], &options())?;
 
     assert!(detections.is_empty());
     Ok(())
@@ -173,7 +165,7 @@ items.map((entry) => {
 fn detects_similar_javascript_functions_with_normalized_names_and_literals() -> Result<()> {
     let source = javascript_three_similar_functions();
 
-    let detections = scan_similar_functions(&[source_file("src/app.js", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.js", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     assert_eq!(metric_value(&detections[0], "group.size"), Some(3));
@@ -221,7 +213,7 @@ function gamma(rows: Item[]): number {
 }
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/app.ts", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.ts", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     assert_eq!(metric_value(&detections[0], "group.size"), Some(3));
@@ -254,7 +246,8 @@ class Gamma {
 }
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/Models.cs", source)], &options())?;
+    let detections =
+        scan_similar_functions(&[SourceFile::new("src/Models.cs", source)], &options())?;
 
     assert_eq!(detections.len(), 1, "{detections:#?}");
     assert_eq!(metric_value(&detections[0], "group.size"), Some(3));
@@ -292,7 +285,7 @@ def gamma(rows):
     return acc
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/app.py", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.py", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     Ok(())
@@ -340,7 +333,7 @@ func Gamma(rows []Item) int {
 }
 "#;
 
-    let detections = scan_similar_functions(&[source_file("src/app.go", source)], &options())?;
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.go", source)], &options())?;
 
     assert_eq!(detections.len(), 1);
     Ok(())
@@ -557,7 +550,7 @@ end
     ];
 
     for (path, source) in cases {
-        let scan = scan_similar_functions_report(&[source_file(path, source)], &options())?;
+        let scan = scan_similar_functions_report(&[SourceFile::new(path, source)], &options())?;
         assert_eq!(scan.candidate_count, 3, "{path}: {scan:#?}");
         assert_eq!(scan.detections.len(), 1, "{path}: {scan:#?}");
         assert_eq!(metric_value(&scan.detections[0], "group.size"), Some(3));

@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Config, EffectiveConfig};
+use super::Config;
 
 mod classify;
 mod extract;
@@ -119,12 +119,7 @@ pub fn pick(root: &Path, config: &Config, selection: &Selection) -> Result<Inven
     } else {
         target.clone()
     };
-    let mut args = EffectiveConfig::defaults_for_path(target.clone());
-    args.filters.include_hidden = config.scope.include_hidden;
-    args.filters.include_generated = config.scope.include_generated;
-    args.filters.no_gitignore = config.scope.no_gitignore;
-    args.filters.exclude_tests = config.scope.exclude_tests;
-    args.filters.ignore_paths = config.scope.ignore_paths.clone();
+    let args = config.effective_config(target.clone(), false);
     let paths = crate::scan::comment_source_paths(&target, &args)?;
     let mut result = collect_inventory(base, paths)?;
     let known = result

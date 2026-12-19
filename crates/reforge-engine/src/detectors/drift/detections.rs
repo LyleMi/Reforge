@@ -3,7 +3,7 @@ fn parallel_implementation_detections(
     _options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
     let threshold = 3;
-    let mut groups = BTreeMap::<String, Vec<Occurrence>>::new();
+    let mut groups = BTreeMap::<(Option<LanguageFamily>, String), Vec<Occurrence>>::new();
 
     for function in functions.iter().filter(|function| !function.is_test) {
         if !function
@@ -19,18 +19,20 @@ fn parallel_implementation_detections(
             continue;
         }
         groups
-            .entry(key)
+            .entry((function.language, key))
             .or_default()
             .push(function.occurrence.clone());
     }
 
     groups_to_detections(
-        groups,
+        groups.into_iter().map(|((_, key), group)| (key, group)),
         OccurrenceGroupSpec {
             threshold,
+            min_unique_files: 2,
             kind: Rule::ParallelImplementation,
             message: parallel_implementation_message,
-            require_cross_file: true,
+            unit: "occurrences",
+            dedup_by_name: true,
         },
     )
 }
@@ -40,7 +42,7 @@ fn shadowed_abstraction_detections(
     _options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
     let threshold = 3;
-    let mut groups = BTreeMap::<String, Vec<Occurrence>>::new();
+    let mut groups = BTreeMap::<(Option<LanguageFamily>, String), Vec<Occurrence>>::new();
 
     for function in functions.iter().filter(|function| !function.is_test) {
         let has_helper_signal = function
@@ -56,18 +58,20 @@ fn shadowed_abstraction_detections(
             continue;
         }
         groups
-            .entry(key)
+            .entry((function.language, key))
             .or_default()
             .push(function.occurrence.clone());
     }
 
     groups_to_detections(
-        groups,
+        groups.into_iter().map(|((_, key), group)| (key, group)),
         OccurrenceGroupSpec {
             threshold,
+            min_unique_files: 2,
             kind: Rule::ShadowedAbstraction,
             message: shadowed_abstraction_message,
-            require_cross_file: true,
+            unit: "occurrences",
+            dedup_by_name: true,
         },
     )
 }
@@ -77,7 +81,7 @@ fn duplicate_type_shape_detections(
     options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
     let threshold = options.min_data_shape_occurrences.max(2);
-    let mut ordered = shapes.to_vec();
+    let mut ordered = shapes.iter().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
         left.occurrence
             .path
@@ -93,8 +97,8 @@ fn duplicate_type_shape_detections(
             continue;
         }
 
-        let group = similar_shape_group(&ordered, &used, index);
-
+        let indices = similar_shape_indices(&ordered, &used, index);
+        let group = indices.iter().map(|&i| ordered[i]).collect::<Vec<_>>();
         let unique_files = group
             .iter()
             .map(|shape| shape.occurrence.path.as_str())
@@ -104,36 +108,28 @@ fn duplicate_type_shape_detections(
             continue;
         }
 
-        mark_used_shapes(&ordered, &group, &mut used);
+        for i in indices {
+            used[i] = true;
+        }
         detections.push(duplicate_shape_detection(&group, threshold));
     }
 
     detections
 }
-fn similar_shape_group(ordered: &[TypeShape], used: &[bool], index: usize) -> Vec<TypeShape> {
-    let mut group = vec![ordered[index].clone()];
+
+fn similar_shape_indices(ordered: &[&TypeShape], used: &[bool], index: usize) -> Vec<usize> {
+    let mut indices = vec![index];
     for candidate_index in index + 1..ordered.len() {
         if !used[candidate_index]
             && field_overlap(&ordered[index].fields, &ordered[candidate_index].fields) >= 0.75
         {
-            group.push(ordered[candidate_index].clone());
+            indices.push(candidate_index);
         }
     }
-    group
+    indices
 }
 
-fn mark_used_shapes(ordered: &[TypeShape], group: &[TypeShape], used: &mut [bool]) {
-    for shape in group {
-        if let Some(position) = ordered.iter().position(|item| {
-            item.occurrence.path == shape.occurrence.path
-                && item.occurrence.line == shape.occurrence.line
-        }) {
-            used[position] = true;
-        }
-    }
-}
-
-fn duplicate_shape_detection(group: &[TypeShape], threshold: usize) -> DetectedEvidence {
+fn duplicate_shape_detection(group: &[&TypeShape], threshold: usize) -> DetectedEvidence {
     let fields = shared_fields(group);
     let representative = &group[0].occurrence;
     crate::model::DetectedEvidence::from(
@@ -239,47 +235,43 @@ fn generic_bucket_detections(
 fn adapter_boundary_bypass_detections(
     bypasses: &BTreeMap<BypassKind, Vec<Occurrence>>,
 ) -> Vec<DetectedEvidence> {
-    let mut detections = Vec::new();
-
-    for (kind, occurrences) in bypasses {
-        let mut group = occurrences.clone();
-        group.sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
-        group.dedup_by(|left, right| left.path == right.path && left.line == right.line);
-
-        let unique_files = group
+    groups_to_detections(
+        bypasses
             .iter()
-            .map(|occurrence| occurrence.path.as_str())
-            .collect::<BTreeSet<_>>()
-            .len();
-        let threshold = 4;
-        if group.len() < threshold || unique_files < 3 {
-            continue;
-        }
+            .map(|(kind, items)| (kind.label().to_string(), items.clone())),
+        OccurrenceGroupSpec {
+            threshold: 4,
+            min_unique_files: 3,
+            kind: Rule::AdapterBoundaryBypass,
+            message: |label, count| {
+                format!("{count} direct {label} calls bypass existing boundary files")
+            },
+            unit: "bypasses",
+            dedup_by_name: false,
+        },
+    )
+}
 
-        let representative = &group[0];
-        detections.push(crate::model::DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::AdapterBoundaryBypass,
-                representative.path.clone(),
-                Some(representative.line),
+fn stale_compatibility_path_detections(
+    paths: &BTreeMap<String, Vec<Occurrence>>,
+) -> Vec<DetectedEvidence> {
+    groups_to_detections(
+        paths
+            .iter()
+            .map(|(path, items)| (path.clone(), items.clone())),
+        OccurrenceGroupSpec {
+            threshold: 3,
+            min_unique_files: 1,
+            kind: Rule::StaleCompatibilityPath,
+            message: |_, count| {
                 format!(
-                    "{} direct {} calls bypass existing boundary files",
-                    group.len(),
-                    kind.label()
-                ),
-                vec![DetectedMeasurement::threshold(
-                    crate::model::MetricId::GroupSize,
-                    group.len(),
-                    threshold,
-                    "bypasses",
-                )],
-            )
-            .with_related_locations(group.iter().map(related_location).collect())
-            .with_group_subject(),
-        ));
-    }
-
-    detections
+                    "compatibility path has {count} markers without a clear sunset or migration boundary"
+                )
+            },
+            unit: "markers",
+            dedup_by_name: false,
+        },
+    )
 }
 
 fn group_occurrences(
@@ -295,7 +287,7 @@ fn group_occurrences(
 }
 
 fn groups_to_detections(
-    groups: BTreeMap<String, Vec<Occurrence>>,
+    groups: impl IntoIterator<Item = (String, Vec<Occurrence>)>,
     spec: OccurrenceGroupSpec,
 ) -> Vec<DetectedEvidence> {
     let mut detections = Vec::new();
@@ -303,7 +295,9 @@ fn groups_to_detections(
     for (key, mut group) in groups {
         group.sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
         group.dedup_by(|left, right| {
-            left.path == right.path && left.line == right.line && left.name == right.name
+            left.path == right.path
+                && left.line == right.line
+                && (!spec.dedup_by_name || left.name == right.name)
         });
 
         let unique_files = group
@@ -311,7 +305,7 @@ fn groups_to_detections(
             .map(|occurrence| occurrence.path.as_str())
             .collect::<BTreeSet<_>>()
             .len();
-        if group.len() < spec.threshold || (spec.require_cross_file && unique_files < 2) {
+        if group.len() < spec.threshold || unique_files < spec.min_unique_files {
             continue;
         }
 
@@ -326,7 +320,7 @@ fn groups_to_detections(
                     crate::model::MetricId::GroupSize,
                     group.len(),
                     spec.threshold,
-                    "occurrences",
+                    spec.unit,
                 )],
             )
             .with_related_locations(group.iter().map(related_location).collect())

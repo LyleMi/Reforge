@@ -1,7 +1,28 @@
 use reforge_schema::Report;
 
+fn physical_location(path: &str, line: Option<usize>) -> serde_json::Value {
+    serde_json::json!({
+        "artifactLocation": { "uri": path },
+        "region": { "startLine": line.unwrap_or(1) }
+    })
+}
+
 pub(super) fn sarif(report: &Report) -> serde_json::Value {
-    let rule_ids = report.provenance.rules.keys().map(String::as_str);
+    let rules = report
+        .provenance
+        .rules
+        .iter()
+        .map(|(rule, provenance)| {
+            serde_json::json!({
+                "id": rule,
+                "name": rule.rsplit('.').next().unwrap_or(rule),
+                "properties": {
+                    "semanticVersion": provenance.semantic_version,
+                    "evaluationDigest": provenance.evaluation_digest
+                }
+            })
+        })
+        .collect::<Vec<_>>();
     serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -9,17 +30,7 @@ pub(super) fn sarif(report: &Report) -> serde_json::Value {
             "tool": { "driver": {
                 "name": report.producer.name,
                 "version": report.producer.version,
-                "rules": rule_ids.map(|rule| {
-                    let provenance = report.provenance.rules.get(rule);
-                    serde_json::json!({
-                        "id": rule,
-                        "name": rule.rsplit('.').next().unwrap_or(rule),
-                        "properties": {
-                            "semanticVersion": provenance.map(|value| value.semantic_version.as_str()),
-                            "evaluationDigest": provenance.map(|value| value.evaluation_digest.as_str())
-                        }
-                    })
-                }).collect::<Vec<_>>()
+                "rules": rules
             } },
             "results": report.issues.iter().map(|issue| {
                 let location = issue.evidence.iter().flat_map(|evidence| &evidence.locations).next();
@@ -30,10 +41,7 @@ pub(super) fn sarif(report: &Report) -> serde_json::Value {
                         "threadFlows": [{
                             "locations": witness.ordered_steps.iter().map(|step| serde_json::json!({
                                 "location": {
-                                    "physicalLocation": {
-                                        "artifactLocation": { "uri": step.path },
-                                        "region": { "startLine": step.line.unwrap_or(1) }
-                                    },
+                                    "physicalLocation": physical_location(&step.path, step.line),
                                     "message": { "text": step.operation }
                                 }
                             })).collect::<Vec<_>>()
@@ -58,11 +66,8 @@ pub(super) fn sarif(report: &Report) -> serde_json::Value {
                         "reforgeContent/v7": issue.content_fingerprint
                     },
                     "properties": properties,
-                    "locations": location.map(|location| vec![serde_json::json!({
-                        "physicalLocation": {
-                            "artifactLocation": { "uri": location.path },
-                            "region": { "startLine": location.line.unwrap_or(1) }
-                        }
+                    "locations": location.map(|loc| vec![serde_json::json!({
+                        "physicalLocation": physical_location(&loc.path, loc.line)
                     })]).unwrap_or_default(),
                     "codeFlows": code_flows
                 });

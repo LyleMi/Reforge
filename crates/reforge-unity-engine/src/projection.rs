@@ -8,7 +8,7 @@ fn project_issues(detections: Vec<Detection>) -> Vec<Issue> {
         let subject = detection_subject(definition.subject, &detection);
         let evidence = project_evidence(detection);
         groups
-            .entry((qualified_family(definition.family), subject.canonicalized()))
+            .entry((unity_id(definition.family), subject.canonicalized()))
             .or_default()
             .push(evidence);
     }
@@ -70,11 +70,7 @@ fn project_evidence(detection: Detection) -> Evidence {
                 .join("|")
         )
     };
-    let mut evidence = Evidence::new(
-        qualified_rule(detection.rule),
-        &anchor,
-        detection.message,
-    );
+    let mut evidence = Evidence::new(unity_id(detection.rule), &anchor, detection.message);
     evidence.measurements.push(Measurement {
         name: "group.size".into(),
         value: detection.value as f64,
@@ -131,6 +127,12 @@ macro_rules! detection {
 }
 
 macro_rules! push {
+    ($scan:expr, $rule:expr, $path:expr, $message:expr $(,)?) => {
+        push!($scan, $rule, $path, 1, $message, 1, 1)
+    };
+    ($scan:expr, $rule:expr, $path:expr, $line:expr, $message:expr $(,)?) => {
+        push!($scan, $rule, $path, $line, $message, 1, 1)
+    };
     ($scan:expr, $rule:expr, $path:expr, $line:expr, $message:expr, $value:expr, $threshold:expr $(,)?) => {
         $scan.detections.push(detection!(
             $rule,
@@ -143,11 +145,8 @@ macro_rules! push {
     };
 }
 
-fn qualified_rule(rule: &str) -> String {
-    format!("reforge.unity.{rule}")
-}
-fn qualified_family(family: &str) -> String {
-    format!("reforge.unity.{family}")
+fn unity_id(name: &str) -> String {
+    format!("reforge.unity.{name}")
 }
 
 fn guidance(family: &str) -> &'static str {
