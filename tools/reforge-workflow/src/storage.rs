@@ -4,11 +4,13 @@ use std::io::{Read, Write};
 use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
-use reforge_schema::Report;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::{ApplicationArtifact, ApprovalArtifact, PlanArtifact, RunArtifact, SCHEMA_VERSION};
+use crate::{
+    ApplicationArtifact, ApprovalArtifact, ChecksArtifact, PlanArtifact, RunArtifact,
+    SCHEMA_VERSION, VerificationArtifact,
+};
 
 pub(crate) fn snapshot(root: &Path, run_dir: &Path) -> Result<BTreeMap<String, String>> {
     let root = root.canonicalize()?;
@@ -105,6 +107,13 @@ pub(crate) fn normalize_write_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+pub(crate) fn normalize_write_paths(paths: &[String]) -> Result<Vec<String>> {
+    paths
+        .iter()
+        .map(|path| normalize_write_path(path))
+        .collect()
+}
+
 pub(crate) fn load_run(run: &Path) -> Result<RunArtifact> {
     let value: serde_json::Value = serde_json::from_slice(
         &std::fs::read(run.join("run.json"))
@@ -129,12 +138,7 @@ pub(crate) fn validate_approval(plan: &PlanArtifact, approval: &ApprovalArtifact
     if approval.plan_hash != json_hash(plan)? {
         bail!("plan.json changed after approval");
     }
-    let expected_write_set = plan
-        .write_set
-        .iter()
-        .map(|path| normalize_write_path(path))
-        .collect::<Result<Vec<_>>>()?;
-    if approval.write_set != expected_write_set {
+    if approval.write_set != normalize_write_paths(&plan.write_set)? {
         bail!("approval write set does not match the approved plan");
     }
     Ok(())
@@ -146,9 +150,8 @@ pub(crate) fn validate_application(
     plan: &PlanArtifact,
 ) -> Result<()> {
     let approval: ApprovalArtifact = read_json(&run_dir.join("approval.json"))?;
-    let application: ApplicationArtifact = read_json(&run_dir.join("application.json"))?;
+    let application: ApplicationArtifact = read_versioned_json(&run_dir.join("application.json"))?;
     validate_approval(plan, &approval)?;
-    validate_artifact_version(application.artifact_schema_version)?;
     let current = snapshot(Path::new(&run.workspace_root), run_dir)?;
     let changed = changed_paths(&approval.workspace_snapshot, &current);
     enforce_write_set(&changed, &approval.write_set)?;
@@ -157,15 +160,34 @@ pub(crate) fn validate_application(
             "workspace changed after mark-applied; run mark-applied again is not allowed after leaving Applied"
         );
     }
-    if application.changed_paths
-        != changed_paths(
-            &approval.workspace_snapshot,
-            &application.workspace_snapshot,
-        )
-    {
+    if application.changed_paths != changed {
         bail!("application changed paths do not match its workspace snapshot");
     }
     Ok(())
+}
+
+pub(crate) trait VersionedArtifact {
+    fn schema_version(&self) -> u16;
+}
+
+macro_rules! impl_versioned_artifact {
+    ($($ty:ty),+ $(,)?) => {
+        $(impl VersionedArtifact for $ty {
+            fn schema_version(&self) -> u16 {
+                self.artifact_schema_version
+            }
+        })+
+    };
+}
+
+impl_versioned_artifact!(ApplicationArtifact, ChecksArtifact, VerificationArtifact);
+
+pub(crate) fn read_versioned_json<T: DeserializeOwned + VersionedArtifact>(
+    path: &Path,
+) -> Result<T> {
+    let artifact: T = read_json(path)?;
+    validate_artifact_version(artifact.schema_version())?;
+    Ok(artifact)
 }
 
 pub(crate) fn validate_artifact_version(version: u16) -> Result<()> {
@@ -190,10 +212,6 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     file.sync_all()?;
     std::fs::rename(temporary, path)?;
     Ok(())
-}
-
-pub(crate) fn copy_report(destination: &Path, report: &Report) -> Result<()> {
-    write_json(destination, report)
 }
 
 pub(crate) fn safe_name(value: &str) -> String {

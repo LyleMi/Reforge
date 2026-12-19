@@ -101,6 +101,22 @@ fn main() -> Result<()> {
     }
 }
 
+fn store_reports(run_dir: &Path, prefix: &str, reports: &[Report]) -> Result<Vec<String>> {
+    let mut stored = Vec::with_capacity(reports.len());
+    for (index, report) in reports.iter().enumerate() {
+        let name = format!("{prefix}-{index}-{}.json", safe_name(&report.producer.name));
+        write_json(&run_dir.join("reports").join(&name), report)?;
+        stored.push(name);
+    }
+    Ok(stored)
+}
+
+fn load_validated_plan(run: &RunArtifact, run_dir: &Path) -> Result<PlanArtifact> {
+    let plan: PlanArtifact = read_json(&run_dir.join("plan.json"))?;
+    validation::plan(run, &plan)?;
+    Ok(plan)
+}
+
 fn start(args: StartArgs) -> Result<()> {
     if args.run.exists() {
         bail!("run directory {} already exists", args.run.display());
@@ -108,12 +124,7 @@ fn start(args: StartArgs) -> Result<()> {
     let reports = load_and_merge(&args.reports)?;
     let first = reports.first().context("at least one report is required")?;
     std::fs::create_dir_all(args.run.join("reports"))?;
-    let mut stored = Vec::new();
-    for (index, report) in reports.iter().enumerate() {
-        let name = format!("initial-{index}-{}.json", safe_name(&report.producer.name));
-        copy_report(&args.run.join("reports").join(&name), report)?;
-        stored.push(name);
-    }
+    let stored = store_reports(&args.run, "initial", &reports)?;
     let artifact = RunArtifact {
         artifact_schema_version: SCHEMA_VERSION,
         phase: Phase::Imported,
@@ -151,7 +162,6 @@ fn import_plan(args: PlanArgs) -> Result<()> {
     let mut run = load_run(&args.run)?;
     validation::require_phase(&run, Phase::Imported)?;
     let plan: PlanArtifact = read_json(&args.artifact)?;
-    validate_artifact_version(plan.artifact_schema_version)?;
     validation::plan(&run, &plan)?;
     write_json(&args.run.join("plan.json"), &plan)?;
     run.phase = Phase::Planned;
@@ -163,17 +173,12 @@ fn import_plan(args: PlanArgs) -> Result<()> {
 fn approve(args: RunArgs) -> Result<()> {
     let mut run = load_run(&args.run)?;
     validation::require_phase(&run, Phase::Planned)?;
-    let plan: PlanArtifact = read_json(&args.run.join("plan.json"))?;
-    validation::plan(&run, &plan)?;
+    let plan = load_validated_plan(&run, &args.run)?;
     let root = Path::new(&run.workspace_root);
     let approval = ApprovalArtifact {
         artifact_schema_version: SCHEMA_VERSION,
         plan_hash: json_hash(&plan)?,
-        write_set: plan
-            .write_set
-            .iter()
-            .map(|path| normalize_write_path(path))
-            .collect::<Result<_>>()?,
+        write_set: normalize_write_paths(&plan.write_set)?,
         workspace_snapshot: snapshot(root, &args.run)?,
     };
     write_json(&args.run.join("approval.json"), &approval)?;
@@ -186,8 +191,7 @@ fn approve(args: RunArgs) -> Result<()> {
 fn mark_applied(args: RunArgs) -> Result<()> {
     let mut run = load_run(&args.run)?;
     validation::require_phase(&run, Phase::Approved)?;
-    let plan: PlanArtifact = read_json(&args.run.join("plan.json"))?;
-    validation::plan(&run, &plan)?;
+    let plan = load_validated_plan(&run, &args.run)?;
     let approval: ApprovalArtifact = read_json(&args.run.join("approval.json"))?;
     validate_approval(&plan, &approval)?;
     let current = snapshot(Path::new(&run.workspace_root), &args.run)?;
@@ -217,8 +221,7 @@ fn check(args: CheckArgs) -> Result<()> {
         Path::new(&run.workspace_root),
     )?;
     let success = result.success;
-    let mut checks: ChecksArtifact = read_json(&args.run.join("checks.json"))?;
-    validate_artifact_version(checks.artifact_schema_version)?;
+    let mut checks: ChecksArtifact = read_versioned_json(&args.run.join("checks.json"))?;
     checks.checks.push(result);
     write_json(&args.run.join("checks.json"), &checks)?;
     if !success {
@@ -231,8 +234,7 @@ fn check(args: CheckArgs) -> Result<()> {
 fn verify(args: VerifyArgs) -> Result<()> {
     let mut run = load_run(&args.run)?;
     validation::require_phase(&run, Phase::Applied)?;
-    let plan: PlanArtifact = read_json(&args.run.join("plan.json"))?;
-    validation::plan(&run, &plan)?;
+    let plan = load_validated_plan(&run, &args.run)?;
     validate_application(&run, &args.run, &plan)?;
     let fresh = load_and_merge(&args.reports)?;
     for report in &fresh {
@@ -241,8 +243,7 @@ fn verify(args: VerifyArgs) -> Result<()> {
         }
     }
     let initial = load_stored_reports(&args.run, &run.initial_reports)?;
-    let checks: ChecksArtifact = read_json(&args.run.join("checks.json"))?;
-    validate_artifact_version(checks.artifact_schema_version)?;
+    let checks: ChecksArtifact = read_versioned_json(&args.run.join("checks.json"))?;
     let changes = verification::issue_changes(&run, &plan, &initial, &fresh);
     let mut failed = Vec::new();
     let mut needs_input = Vec::new();
@@ -265,18 +266,11 @@ fn verify(args: VerifyArgs) -> Result<()> {
         ));
     }
     checks::evaluate(&plan, &checks, &mut failed, &mut needs_input);
+    verification::evaluate_suppressions(&initial, &fresh, &mut failed);
     verification::evaluate_coverage(&initial, &fresh, &plan, &mut failed, &mut needs_input);
     needs_input.extend(verification::missing_producers(&run, &fresh));
     let (outcome, reasons) = verification::outcome(failed, needs_input);
-    let mut stored = Vec::new();
-    for (index, report) in fresh.iter().enumerate() {
-        let name = format!(
-            "verification-{index}-{}.json",
-            safe_name(&report.producer.name)
-        );
-        copy_report(&args.run.join("reports").join(&name), report)?;
-        stored.push(name);
-    }
+    let stored = store_reports(&args.run, "verification", &fresh)?;
     write_json(
         &args.run.join("verification.json"),
         &VerificationArtifact {
@@ -320,9 +314,7 @@ fn validate_run(args: RunArgs) -> Result<()> {
     let _ = load_stored_reports(&args.run, &run.initial_reports)?;
     let mut plan = None;
     if !matches!(run.phase, Phase::Imported) {
-        let artifact: PlanArtifact = read_json(&args.run.join("plan.json"))?;
-        validation::plan(&run, &artifact)?;
-        plan = Some(artifact);
+        plan = Some(load_validated_plan(&run, &args.run)?);
     }
     if matches!(
         run.phase,
@@ -342,11 +334,9 @@ fn validate_run(args: RunArgs) -> Result<()> {
         )?;
     }
     if run.phase == Phase::Verified {
-        let verification: VerificationArtifact = read_json(&args.run.join("verification.json"))?;
-        validate_artifact_version(verification.artifact_schema_version)?;
+        let _: VerificationArtifact = read_versioned_json(&args.run.join("verification.json"))?;
     }
-    let checks: ChecksArtifact = read_json(&args.run.join("checks.json"))?;
-    validate_artifact_version(checks.artifact_schema_version)?;
+    let _: ChecksArtifact = read_versioned_json(&args.run.join("checks.json"))?;
     println!("Workflow artifacts are valid (phase {:?}).", run.phase);
     Ok(())
 }
@@ -357,7 +347,7 @@ fn load_and_merge(paths: &[PathBuf]) -> Result<Vec<Report>> {
     let mut revision: Option<Option<String>> = None;
     let mut issues = BTreeMap::<String, Issue>::new();
     for path in paths {
-        let report = load_report(path)?;
+        let report = reforge_output::load_report(path)?;
         if identity
             .as_ref()
             .is_some_and(|value| value != &report.target.workspace_identity)
@@ -384,14 +374,10 @@ fn load_and_merge(paths: &[PathBuf]) -> Result<Vec<Report>> {
     Ok(reports)
 }
 
-fn load_report(path: &Path) -> Result<Report> {
-    reforge_output::load_report(path)
-}
-
 fn load_stored_reports(run: &Path, names: &[String]) -> Result<Vec<Report>> {
     names
         .iter()
-        .map(|name| load_report(&run.join("reports").join(name)))
+        .map(|name| reforge_output::load_report(&run.join("reports").join(name)))
         .collect()
 }
 #[cfg(test)]

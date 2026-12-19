@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 
 use crate::{
-    CheckKind, Phase, PlanArtifact, RunArtifact, normalize_write_path, path_allowed,
-    validate_artifact_version,
+    CheckKind, Phase, PlanArtifact, RunArtifact, normalize_write_path, normalize_write_paths,
+    path_allowed, validate_artifact_version,
 };
 
 pub(crate) fn plan(run: &RunArtifact, plan: &PlanArtifact) -> Result<()> {
@@ -35,10 +35,7 @@ fn normalize_write_set(plan: &PlanArtifact) -> Result<Vec<String>> {
     if plan.write_set.is_empty() {
         bail!("plan write_set must not be empty");
     }
-    plan.write_set
-        .iter()
-        .map(|path| normalize_write_path(path))
-        .collect()
+    normalize_write_paths(&plan.write_set)
 }
 
 fn validate_required_checks(plan: &PlanArtifact) -> Result<()> {
