@@ -7,14 +7,14 @@ Release installers fetch the platform archive (Linux x86_64, macOS x86_64/aarch6
 ```sh
 # Linux / macOS (default: ${REFORGE_INSTALL_DIR:-$HOME/.local/bin})
 curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.sh | sh -s -- --version v0.2.0 --bin-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.sh | sh -s -- --version v0.3.1 --bin-dir "$HOME/.local/bin"
 ```
 
 ```powershell
 # Windows x86_64 (default: %LOCALAPPDATA%\Reforge\bin)
 $installer = Join-Path $env:TEMP "install-reforge.ps1"
 irm https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.ps1 -OutFile $installer
-& $installer  # optional: -Version v0.2.0 -BinDir C:\Tools\Reforge
+& $installer  # optional: -Version v0.3.1 -BinDir C:\Tools\Reforge
 ```
 
 From a source checkout, run `scripts/install-reforge.{sh,ps1,bat}` (`cargo install --path`).
@@ -31,6 +31,22 @@ reforge analyze . --analysis codebase --analysis dataflow --reproducible # Combi
 - **Debug sidecars (opt-in):** `--metrics-output metrics.json`, `--flow-ir-output flow-ir.json`, `--diagnostics-output diagnostics.json`.
 - **Inspect & override:** `reforge init`, `reforge config {validate,show}`, `reforge rules --output json`, `--set key=value`.
 - **Comments:** `reforge comments pick . --candidates` and `reforge comments clean . --text '...' [--apply | --all --apply]` ([comments.md](comments.md)).
+
+## Diff checks & architecture maps
+
+```sh
+# Diff-scoped structural review & anti-gaming guards (working tree, staged, ref range, or explicit files)
+reforge check . --staged
+reforge check . --diff main...HEAD --baseline reforge-baseline.json
+reforge check . --files src/auth.ts --output json
+
+# Deterministic repository truth tables (resources, routes, vocabularies, topology)
+reforge map .                                 # Markdown summary
+reforge map . --output json --output-file map.json
+```
+
+- `reforge check` evaluates changed files against repository-level rules and fails closed on config tampering (`--allow-config-changes` to opt out after review), test weakening, or coverage regressions; pass `--advisory` to report without exiting non-zero ([agent-workflows.md](agent-workflows.md)).
+- `reforge map` exports a deterministic snapshot of observed workspace facts for human review or agent context.
 
 ## Reading reports
 

@@ -1,6 +1,19 @@
 # HTML report
 
-The offline React UI renders schema 27 reports (Issues, Evidence, measurements, typed Dataflow witnesses, per-analysis coverage, suppressions, optional baseline comparison) without raw metrics, Flow IR, or arbitrary JSON extensions.
+The offline React UI renders schema 27 reports (`reforge analyze . --output html --output-file reforge-report.html`) directly in any browser with zero network calls or external assets.
+
+<figure class="docs-preview-figure">
+  <img src="assets/report-preview.png" alt="Reforge HTML Evidence Workbench">
+</figure>
+
+## Interactive workbench
+
+- **Filter & search:** combine analysis, kind (`policy` / `advisory`), maturity, baseline state, and free-text search (press `/` to focus search, `Esc` to clear, or click **Filter rule** on any evidence card).
+- **Evidence & measurements:** inspect locations, value-vs-threshold measurements, and ordered Dataflow witnesses; click any location pill, rule ID, or technical ID to copy it.
+- **Deep links & locale:** selecting an Issue updates `#issue=<id>` for shareable links; switch between `EN` and `中文` (persisted via `?lang=en|zh-CN` and local storage).
+- **Coverage receipts:** the top banner links straight to the **Coverage** panel, showing per-language capability receipts, active rules, disabled rules, and explicit limitations.
+
+## Local development & asset sync
 
 ```sh
 cd web/report-app

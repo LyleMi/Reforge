@@ -23,6 +23,10 @@ Reforge runs offline over a repository and emits evidence-backed `Issue` records
   <a href="https://lylemi.github.io/Reforge/sample/"><strong>Example report →</strong></a>
 </p>
 
+<p align="center">
+  <img src="assets/report-preview.png" alt="Reforge HTML Evidence Workbench" width="900">
+</p>
+
 ## Quick start
 
 ```sh
@@ -55,9 +59,13 @@ Implementation duplication: 3 related items
   Guidance:    Consolidate shared behavior or make separate variants explicit.
 ```
 
-## Comment cleanup, CI gates & Dataflow
+## Diff checks, maps, comment cleanup & Dataflow
 
 ```sh
+# Diff-scoped structural review & anti-gaming guards; architectural truth tables
+reforge check . --staged
+reforge map . --output markdown
+
 # AST-based comment inventory & cleanup (protected comments kept unless --all; see docs/comments.md)
 reforge comments pick . --candidates
 reforge comments clean . --text 'your code here' [--apply | --all --apply]
@@ -67,11 +75,11 @@ reforge analyze . --output sarif --output-file reforge.sarif --reproducible
 reforge analyze . --analysis codebase --analysis dataflow --output json --reproducible
 ```
 
-Core rules are `preview` advisories; `--gate` targets enforced `stable` rules, while repeatable `--gate-rule <id>` gates selected enabled preview rules ([gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/dataflow.md](docs/dataflow.md) for Dataflow policies and coverage limits.
+Core rules are `preview` advisories; `--gate` targets enforced `stable` rules, while repeatable `--gate-rule <id>` gates selected enabled preview rules ([gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/agent-workflows.md](docs/agent-workflows.md) for `reforge check` guards and [docs/dataflow.md](docs/dataflow.md) for Dataflow policies and coverage limits.
 
 ## Documentation & validation
 
-- [User guide](https://lylemi.github.io/Reforge/user-guide.html) · [Codebase analysis](docs/analyses.md) · [Rule reference](docs/rule-cards.md) · [Configuration](docs/configuration.md) · [Contributing](docs/contributing.md)
+- [User guide](https://lylemi.github.io/Reforge/user-guide.html) · [Codebase analysis](docs/analyses.md) · [Rule reference](docs/rule-cards.md) · [Configuration](docs/configuration.md) · [Diff checks](docs/agent-workflows.md) · [HTML reports](docs/report-app.md) · [Contributing](docs/contributing.md)
 
 ```sh
 scripts/check-ci.sh   # full CI gate, or core Rust checks directly:

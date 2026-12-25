@@ -58,7 +58,7 @@ Reforge replaces opaque quality scores with inspectable observations, typed meas
 Findings are advisory review prompts—no health score, severity, priority, or defect prediction. Reforge runs offline with zero telemetry, exports terminal/HTML/JSON/YAML/SARIF reports, supports baseline diffing in CI, and offers opt-in [Dataflow analysis](dataflow.md) for exact value-path checks.
 
 <div class="next-links">
-  <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI workflow, baselines, and gates</span></a>
-  <a href="configuration.html"><strong>Configure</strong><span>Scope, rules, thresholds, and policies</span></a>
-  <a href="rule-cards.html"><strong>Rule reference</strong><span>Claims, capabilities, and exceptions</span></a>
+  <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI workflow, check/map, baselines, and gates</span></a>
+  <a href="agent-workflows.html"><strong>Diff checks &amp; guards</strong><span>Pre-commit checks, anti-gaming guards, and workflow state</span></a>
+  <a href="rule-cards.html"><strong>Rule reference</strong><span>Claims, capabilities, and legitimate exceptions</span></a>
 </div>

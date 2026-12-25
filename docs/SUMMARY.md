@@ -7,6 +7,7 @@
 # Get started
 
 - [User Guide](user-guide.md)
+- [Diff Check & Agent Workflows](agent-workflows.md)
 - [Pick and clean comments](comments.md)
 - [Configuration](configuration.md)
 
@@ -14,6 +15,7 @@
 
 - [Codebase Analysis](analyses.md)
 - [Rule Reference](rule-cards.md)
+- [Detector Reference](detectors.md)
 - [Dataflow (Advanced)](dataflow.md)
 
 # Work with results
@@ -26,3 +28,5 @@
 
 - [Architecture](architecture.md)
 - [Contributing](contributing.md)
+- [Release & Calibration](release.md)
+- [Upgrading from 0.1 to 0.2](upgrading-to-0.2.md)
