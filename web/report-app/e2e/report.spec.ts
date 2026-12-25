@@ -79,10 +79,28 @@ test("switches locale, persists it, and lets query override storage", async ({ p
   await openReport(page);
   const originalTitle = await page.locator("#issue-detail-title").textContent();
   await page.getByLabel("Report language").selectOption("zh-CN");
+  await expect(page.getByRole("heading", { name: "Reforge 证据工作台" })).toBeVisible();
   await expect(page.getByRole("listbox", { name: "问题列表" })).toBeVisible();
   await expect(page.locator("#issue-detail-title")).toHaveText(originalTitle!);
   await page.reload();
   await expect(page.getByRole("listbox", { name: "问题列表" })).toBeVisible();
   await page.goto(`${reportUrl}?lang=en`);
   await expect(page.getByRole("listbox", { name: "Issue list" })).toBeVisible();
+});
+
+test("supports keyboard search shortcut, rule filtering, and coverage jump", async ({ page }) => {
+  await openReport(page);
+  await page.keyboard.press("/");
+  const search = page.getByLabel("Filter issues");
+  await expect(search).toBeFocused();
+  await page.locator(".rule-action-btn").first().click();
+  await expect(search).not.toHaveValue("");
+  await expect(page.locator(".reset-inline")).toBeVisible();
+  await page.locator(".reset-inline").click();
+  await expect(search).toHaveValue("");
+  const alertAction = page.locator(".coverage-alert .alert-action");
+  if (await alertAction.count()) {
+    await alertAction.click();
+    await expect(page.locator(".coverage-panel")).toHaveAttribute("open", "");
+  }
 });

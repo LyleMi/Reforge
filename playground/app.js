@@ -219,9 +219,17 @@ function renderSpecialEvidence(issue, evidence) {
   const ringNodes = members
     .map(member => `<span>${escapeHtml(member.path.split("/").at(-1))}</span>`)
     .join("");
+  const cycleSvg =
+    `<svg class="cycle-arrows" viewBox="0 0 340 132" aria-hidden="true">`
+    + `<defs><marker id="cycle-arrow" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="6" markerHeight="6" orient="auto">`
+    + `<path d="M0,1 L7,4 L0,7 Z" fill="currentColor"/></marker></defs>`
+    + `<path d="M214,34 Q270,52 276,88" marker-end="url(#cycle-arrow)"/>`
+    + `<path d="M236,105 L104,105" marker-end="url(#cycle-arrow)"/>`
+    + `<path d="M64,88 Q70,52 126,34" marker-end="url(#cycle-arrow)"/>`
+    + `</svg>`;
   container.innerHTML =
     `<div class="cycle-view"><p>${escapeHtml(copy[locale].dependencyLoop)}</p>`
-    + `<div class="cycle-ring" aria-hidden="true">${ringNodes}<i>↻</i></div>`
+    + `<div class="cycle-ring" aria-hidden="true">${cycleSvg}${ringNodes}</div>`
     + `<ol><li class="before-edge">${escapeHtml(copy[locale].beforeDirection)}: ${formatRelationships(scenario.relationships.slice(0, -1))}</li>`
     + `<li>${escapeHtml(copy[locale].afterDirection)}: ${formatRelationships(scenario.relationships)}</li></ol></div>`;
 }
@@ -399,13 +407,50 @@ bindTabList("file-tabs", "[data-file]", button => {
 byId("result-content").addEventListener("click", event => {
   const button = event.target.closest("[data-evidence-path]");
   if (!button) return;
+  document
+    .querySelectorAll("[data-evidence-path].is-active")
+    .forEach(node => node.classList.remove("is-active"));
+  button.classList.add("is-active");
   const path = button.dataset.evidencePath;
   activeTab = currentSources && currentSources.before[path] !== currentSources.after[path] ? "patch" : "source";
   activeFile = path;
   renderTabs();
   const line = Number(button.dataset.evidenceLine);
   const selector = `[data-source-path="${CSS.escape(path)}"]${line ? ` [data-new-line="${line}"]` : ""}`;
-  document.querySelector(selector)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  const target = document.querySelector(selector);
+  if (target) {
+    target.classList.add("evidence-target");
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTimeout(() => target.classList.remove("evidence-target"), 1400);
+  }
+});
+
+async function copySnippet(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Restricted contexts may disallow clipboard writes.
+  }
+  return false;
+}
+
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-copy-target]");
+  if (!button) return;
+  const text = byId(button.dataset.copyTarget)?.textContent ?? "";
+  if (!text) return;
+  void copySnippet(text).then(copied => {
+    if (!copied) return;
+    button.textContent = copy[locale].copied;
+    button.classList.add("is-copied");
+    setTimeout(() => {
+      button.textContent = copy[locale].copy;
+      button.classList.remove("is-copied");
+    }, 1500);
+  });
 });
 
 byId("scenario-cards").addEventListener("click", event => {

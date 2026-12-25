@@ -52,6 +52,14 @@ function nextIssueIndex(key: string, current: number, total: number): number | n
   return null;
 }
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return (
+    target.isContentEditable
+    || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)
+  );
+}
+
 function Brand({ subtitle }: { subtitle?: string }) {
   return (
     <div className="brand">
@@ -162,33 +170,73 @@ function ReportSummary({ report, locale }: { report: Report; locale: Locale }) {
 
 type IssueFilterBarProps = {
   resultCount: number;
+  totalCount: number;
   hasBaseline: boolean;
+  filtersActive: boolean;
   analyses: string[];
   filters: IssueFilters;
   locale: Locale;
+  searchRef: React.RefObject<HTMLInputElement | null>;
   onFilterChange: (name: keyof IssueFilters, value: string) => void;
+  onResetFilters: () => void;
 };
 
-function IssueFilterBar({
-  resultCount,
-  hasBaseline,
-  analyses,
-  filters,
-  locale,
-  onFilterChange,
-}: IssueFilterBarProps) {
-  const bind =
-    (name: keyof IssueFilters) =>
-    (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
-      onFilterChange(name, event.target.value);
+function useSearchShortcut(searchRef: React.RefObject<HTMLInputElement | null>) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (isEditableElement(event.target)) return;
+      event.preventDefault();
+      searchRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [searchRef]);
+}
 
-  const selects: ReadonlyArray<{
-    name: keyof IssueFilters;
-    label: MessageKey;
-    emptyLabel: MessageKey;
-    options: readonly string[];
-    disabled?: boolean;
-  }> = [
+function SearchBox({
+  query,
+  locale,
+  searchRef,
+  onChange,
+}: {
+  query: string;
+  locale: Locale;
+  searchRef: React.RefObject<HTMLInputElement | null>;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div className="search-wrap">
+      <input
+        ref={searchRef}
+        aria-label={t(locale, "filter")}
+        placeholder={t(locale, "search")}
+        type="search"
+        value={query}
+        onChange={event => onChange(event.target.value)}
+        onKeyDown={event => {
+          if (event.key !== "Escape") return;
+          if (query) onChange("");
+          else event.currentTarget.blur();
+        }}
+      />
+      {!query ? (
+        <kbd className="search-kbd" aria-hidden="true">
+          /
+        </kbd>
+      ) : null}
+    </div>
+  );
+}
+
+function buildFilterSelects(analyses: string[], hasBaseline: boolean): ReadonlyArray<{
+  name: keyof IssueFilters;
+  label: MessageKey;
+  emptyLabel: MessageKey;
+  options: readonly string[];
+  disabled?: boolean;
+}> {
+  return [
     { name: "analysis", label: "analysis", emptyLabel: "allAnalyses", options: analyses },
     { name: "kind", label: "kind", emptyLabel: "allKinds", options: KIND_OPTIONS },
     { name: "maturity", label: "maturity", emptyLabel: "allMaturities", options: MATURITY_OPTIONS },
@@ -200,21 +248,44 @@ function IssueFilterBar({
       disabled: !hasBaseline,
     },
   ];
+}
+
+function IssueFilterBar({
+  resultCount,
+  totalCount,
+  hasBaseline,
+  filtersActive,
+  analyses,
+  filters,
+  locale,
+  searchRef,
+  onFilterChange,
+  onResetFilters,
+}: IssueFilterBarProps) {
+  const selects = buildFilterSelects(analyses, hasBaseline);
+  const countText =
+    filtersActive && totalCount !== resultCount
+      ? `${resultCount} / ${totalCount} ${t(locale, "results")}`
+      : `${resultCount} ${t(locale, "results")}`;
 
   return (
     <div className="browser-heading">
-      <div>
+      <div className="browser-title-row">
         <h2>{t(locale, "list")}</h2>
-        <span aria-live="polite">
-          {resultCount} {t(locale, "results")}
-        </span>
+        <div className="browser-status">
+          <span aria-live="polite">{countText}</span>
+          {filtersActive && resultCount > 0 ? (
+            <button type="button" className="reset-inline" onClick={onResetFilters}>
+              {t(locale, "clearFilters")}
+            </button>
+          ) : null}
+        </div>
       </div>
-      <input
-        aria-label={t(locale, "filter")}
-        placeholder={t(locale, "search")}
-        type="search"
-        value={filters.query}
-        onChange={bind("query")}
+      <SearchBox
+        query={filters.query}
+        locale={locale}
+        searchRef={searchRef}
+        onChange={value => onFilterChange("query", value)}
       />
       <div className="filters">
         {selects.map(({ name, label, emptyLabel, options, disabled }) => (
@@ -222,7 +293,7 @@ function IssueFilterBar({
             key={name}
             aria-label={t(locale, label)}
             value={filters[name]}
-            onChange={bind(name)}
+            onChange={event => onFilterChange(name, event.target.value)}
             disabled={disabled}
           >
             <option value="">{t(locale, emptyLabel)}</option>
@@ -245,6 +316,7 @@ type IssueBrowserProps = {
   locale: Locale;
   analyses: string[];
   filters: IssueFilters;
+  searchRef: React.RefObject<HTMLInputElement | null>;
   onFilterChange: (name: keyof IssueFilters, value: string) => void;
   onResetFilters: () => void;
   choose: (id: string, moveToDetail?: boolean) => void;
@@ -258,6 +330,7 @@ function IssueBrowser({
   locale,
   analyses,
   filters,
+  searchRef,
   onFilterChange,
   onResetFilters,
   choose,
@@ -269,11 +342,15 @@ function IssueBrowser({
     <aside className="issue-browser" aria-label={t(locale, "issueList")}>
       <IssueFilterBar
         resultCount={issues.length}
+        totalCount={report.issues.length}
         hasBaseline={Boolean(report.baseline_comparison)}
+        filtersActive={filtersActive}
         analyses={analyses}
         filters={filters}
         locale={locale}
+        searchRef={searchRef}
         onFilterChange={onFilterChange}
+        onResetFilters={onResetFilters}
       />
 
       <div className="issue-list" role="listbox" aria-label={t(locale, "issueList")}>
@@ -298,7 +375,14 @@ function IssueBrowser({
               </span>
               <strong>{issue.title}</strong>
               <span>{subjectText}</span>
-              <code>{issue.evidence[0]?.rule ?? issue.family}</code>
+              <span className="option-foot">
+                <code>{issue.evidence[0]?.rule ?? issue.family}</code>
+                {issue.evidence.length > 1 ? (
+                  <em>
+                    {issue.evidence.length} {t(locale, "evidenceItems")}
+                  </em>
+                ) : null}
+              </span>
             </button>
           );
         })}
@@ -320,6 +404,27 @@ function IssueBrowser({
   );
 }
 
+function ReportTopbar({
+  workspaceId,
+  locale,
+  onLocaleChange,
+}: {
+  workspaceId: string;
+  locale: Locale;
+  onLocaleChange: (locale: Locale) => void;
+}) {
+  return (
+    <header className="topbar">
+      <Brand subtitle={t(locale, "reportEyebrow")} />
+      <div className="workspace">
+        <span>{t(locale, "workspace")}</span>
+        <strong>{workspaceId}</strong>
+      </div>
+      <LanguagePicker locale={locale} onChange={onLocaleChange} />
+    </header>
+  );
+}
+
 function ReportView({
   report,
   locale,
@@ -330,6 +435,8 @@ function ReportView({
   onLocaleChange: (locale: Locale) => void;
 }) {
   const [filters, setFilters] = useState<IssueFilters>(EMPTY_FILTERS);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const coverageRef = useRef<HTMLDetailsElement>(null);
   const analyses = useMemo(() => Object.keys(report.coverage).sort(), [report]);
   const indexedIssues = useMemo(() => indexIssues(report), [report]);
   const issues = useMemo(
@@ -337,21 +444,26 @@ function ReportView({
     [indexedIssues, filters, locale],
   );
   const { selected, detailHeading, choose, navigateList } = useIssueSelection(issues);
+  useSearchShortcut(searchRef);
+
+  const inspectCoverage = () => {
+    const panel = coverageRef.current;
+    if (!panel) return;
+    panel.open = true;
+    panel.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+  const filterByRule = (rule: string) =>
+    setFilters(current => ({ ...current, query: current.query === rule ? "" : rule }));
 
   return (
     <main className="report-shell">
-      <header className="topbar">
-        <Brand subtitle={t(locale, "reportEyebrow")} />
-        <div className="workspace">
-          <span>{t(locale, "workspace")}</span>
-          <strong>{report.target.workspace_identity}</strong>
-        </div>
-        <LanguagePicker locale={locale} onChange={onLocaleChange} />
-      </header>
-
+      <ReportTopbar
+        workspaceId={report.target.workspace_identity}
+        locale={locale}
+        onLocaleChange={onLocaleChange}
+      />
       <ReportSummary report={report} locale={locale} />
-      <CoverageAlert report={report} analyses={analyses} locale={locale} />
-
+      <CoverageAlert report={report} analyses={analyses} locale={locale} onInspectCoverage={inspectCoverage} />
       <section className="workbench">
         <IssueBrowser
           report={report}
@@ -360,6 +472,7 @@ function ReportView({
           locale={locale}
           analyses={analyses}
           filters={filters}
+          searchRef={searchRef}
           onFilterChange={(name, value) => setFilters(current => ({ ...current, [name]: value }))}
           onResetFilters={() => setFilters(EMPTY_FILTERS)}
           choose={choose}
@@ -374,6 +487,7 @@ function ReportView({
               baseline={selected.baseline}
               locale={locale}
               headingRef={detailHeading}
+              onFilterRule={filterByRule}
             />
           ) : (
             <div className="empty-detail">
@@ -382,8 +496,7 @@ function ReportView({
           )}
         </section>
       </section>
-
-      <CoveragePanel report={report} analyses={analyses} locale={locale} />
+      <CoveragePanel report={report} analyses={analyses} locale={locale} panelRef={coverageRef} />
       <footer>
         {report.target.workspace_identity} · {t(locale, "absence")}
       </footer>

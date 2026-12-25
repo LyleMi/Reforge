@@ -71,6 +71,8 @@ test("switches languages and persists scenario and locale in the URL", async ({ 
   await page.goto(`${playgroundUrl}?scenario=typescript-helper-cycle`);
   await page.getByLabel("Language").selectOption("zh-CN");
   await expect(page.getByRole("heading", { name: "选择一种坏习惯，看看问题在哪。" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "仓库上下文" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "复现命令" })).toBeVisible();
   await expect(page.locator("#report-link")).toHaveAttribute("href", "reports/typescript-helper-cycle/?lang=zh-CN");
   await page.reload();
   await expect(page.getByRole("heading", { name: "选择一种坏习惯，看看问题在哪。" })).toBeVisible();

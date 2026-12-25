@@ -81,6 +81,11 @@ pre { max-width: 100%; margin: 0; overflow: auto; padding: 14px 0; background: #
 .line-code { white-space: pre; }
 .evidence-line { border-left-color: var(--orange); background: linear-gradient(90deg, rgb(239 106 50 / 22%), rgb(239 106 50 / 4%)); }
 .evidence-line .line-number { color: #f49b76; font-weight: 700; }
+.evidence-target { background: linear-gradient(90deg, rgb(61 200 199 / 32%), rgb(239 106 50 / 16%)); transition: background .3s; }
+.panel-toolbar { display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; border-bottom: 1px solid #27424a; background: #0a2028; color: #7e9ca1; font: 11px var(--font-mono); }
+.copy-code-btn { padding: 4px 10px; border: 1px solid #395a64; border-radius: 999px; background: #13313a; color: #dceae9; font-size: 11px; font-weight: 700; cursor: pointer; transition: border-color .15s, background .15s; }
+.copy-code-btn:hover { border-color: var(--cyan); background: #1a414d; }
+.copy-code-btn.is-copied { border-color: var(--cyan); background: #1d6b6e; color: #fff; }
 .diff-header { display: flex; gap: 9px; padding: 8px 15px; border-bottom: 1px solid #28424b; color: #7f9da2; background: #0b222a; font: 11px var(--font-mono); }
 .diff-sign { width: 23px; flex: none; text-align: center; color: #667f85; user-select: none; }
 .diff-file .line-number { width: 35px; padding-right: 8px; }
@@ -118,12 +123,12 @@ pre { max-width: 100%; margin: 0; overflow: auto; padding: 14px 0; background: #
 .implementation-group button > span { color: var(--orange); font: 700 12px var(--font-mono); }
 .implementation-group strong, .implementation-group small { font: 10px/1.35 var(--font-mono); overflow-wrap: anywhere; }
 .implementation-group small { color: var(--muted); }
-.cycle-ring { position: relative; min-height: 130px; border: 1px solid #cfe0dd; background: #f2f8f6; }
-.cycle-ring span { position: absolute; max-width: 42%; padding: 7px 8px; border: 1px solid #bfd4d1; background: #fff; font: 10px var(--font-mono); }
-.cycle-ring span:nth-child(1) { top: 11px; left: 50%; transform: translateX(-50%); }
-.cycle-ring span:nth-child(2) { right: 10px; bottom: 12px; }
-.cycle-ring span:nth-child(3) { left: 10px; bottom: 12px; }
-.cycle-ring i { position: absolute; inset: 41px 0 auto; color: var(--orange); text-align: center; font-size: 37px; font-style: normal; }
+.cycle-ring { position: relative; min-height: 132px; border: 1px solid #cfe0dd; border-radius: 6px; background: #f2f8f6; overflow: hidden; }
+.cycle-arrows { position: absolute; inset: 0; width: 100%; height: 100%; color: var(--orange); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; pointer-events: none; }
+.cycle-ring span { position: absolute; z-index: 1; max-width: 42%; padding: 6px 8px; border: 1px solid #bfd4d1; border-radius: 5px; background: #fff; font: 10px var(--font-mono); box-shadow: 0 2px 6px rgb(19 43 51 / 6%); }
+.cycle-ring span:nth-of-type(1) { top: 10px; left: 50%; transform: translateX(-50%); }
+.cycle-ring span:nth-of-type(2) { right: 10px; bottom: 10px; }
+.cycle-ring span:nth-of-type(3) { left: 10px; bottom: 10px; }
 .cycle-view ol { margin: 9px 0 0; padding-left: 20px; color: #31565d; font-size: 11px; line-height: 1.5; }
 .cycle-view .before-edge { color: #718588; }
 .fact-row { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -135,7 +140,9 @@ pre { max-width: 100%; margin: 0; overflow: auto; padding: 14px 0; background: #
 .measurements dd strong { font-size: 15px; }
 .measurements small { display: block; color: #849194; }
 .evidence-locations { display: grid; gap: 4px; }
-.evidence-locations button { display: grid; justify-items: start; padding: 7px 9px; border: 1px solid #c8dcda; background: #f2f8f6; color: #285a61; font: 11px/1.4 var(--font-mono); text-align: left; overflow-wrap: anywhere; cursor: pointer; }
+.evidence-locations button { display: grid; justify-items: start; padding: 7px 9px; border: 1px solid #c8dcda; border-radius: 5px; background: #f2f8f6; color: #285a61; font: 11px/1.4 var(--font-mono); text-align: left; overflow-wrap: anywhere; cursor: pointer; transition: border-color .15s, background .15s; }
+.evidence-locations button:hover { border-color: #46a6a7; background: #e4f4f2; }
+.evidence-locations button.is-active, .implementation-group button.is-active { border-color: var(--orange); background: var(--orange-soft); }
 .evidence-locations button span { color: #718689; }
 .technical-details { border-top: 1px solid var(--line); padding: 14px 0; color: var(--muted); font-size: 12px; }
 .technical-details summary { color: #334f56; font-weight: 750; cursor: pointer; }
