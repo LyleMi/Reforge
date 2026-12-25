@@ -43,7 +43,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: CorpusCommand,
     },
-    VerifyReports(VerifyReportsArgs),
+    VerifyReports(Box<VerifyReportsArgs>),
     VerifyPromotion {
         #[arg(long)]
         corpus: PathBuf,
