@@ -3,18 +3,26 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+use crate::corpus::load_corpus;
 use crate::io::{read_json, validate_sha256, write_json};
 use crate::model::{
     CalibrationSummary, DimensionSummary, GroupSummary, LabelFile, PacketSite, Rate, ReviewPacket,
-    SiteLabel,
+    SiteLabel, StratumThresholds,
 };
 use crate::validation::{DIMENSIONS, validate_labels};
+
+pub(crate) const MIN_DETECTION_WILSON_LOWER: f64 = 0.90;
+pub(crate) const MIN_USEFULNESS_WILSON_LOWER: f64 = 0.80;
+pub(crate) const MIN_RAW_AGREEMENT: f64 = 0.80;
+pub(crate) const MIN_ADJUSTED_AGREEMENT: f64 = 0.60;
+pub(crate) const MIN_FIXTURE_RECALL: f64 = 0.90;
 
 pub(crate) struct SummaryRequest<'a> {
     pub(crate) packet: &'a Path,
     pub(crate) reviewer_a: &'a Path,
     pub(crate) reviewer_b: &'a Path,
     pub(crate) adjudication: Option<&'a Path>,
+    pub(crate) corpus: Option<&'a Path>,
     pub(crate) corpus_digest: String,
     pub(crate) report_digest: String,
     pub(crate) output: &'a Path,
@@ -23,6 +31,17 @@ pub(crate) struct SummaryRequest<'a> {
 pub(crate) fn summarize(request: SummaryRequest<'_>) -> Result<()> {
     validate_sha256("corpus", &request.corpus_digest)?;
     validate_sha256("report", &request.report_digest)?;
+    let strata_overrides = request
+        .corpus
+        .map(|path| -> Result<BTreeMap<String, StratumThresholds>> {
+            let manifest = load_corpus(path)?;
+            let actual_digest = crate::corpus::corpus_digest(path)?;
+            if actual_digest != request.corpus_digest {
+                bail!("--corpus manifest digest does not match --corpus-digest");
+            }
+            Ok(manifest.strata)
+        })
+        .transpose()?;
     let packet = read_json::<ReviewPacket>(request.packet)?;
     let reviewer_a = read_json::<LabelFile>(request.reviewer_a)?;
     let reviewer_b = read_json::<LabelFile>(request.reviewer_b)?;
@@ -42,14 +61,21 @@ pub(crate) fn summarize(request: SummaryRequest<'_>) -> Result<()> {
     let groups = grouped_sites(&packet)
         .into_iter()
         .map(|((rule, language), sites)| {
-            group_summary(GroupInputs {
-                rule,
-                language,
-                sites: &sites,
-                reviewer_a: &a,
-                reviewer_b: &b,
-                adjudicated: final_labels.as_ref(),
-            })
+            let thresholds = strata_overrides
+                .as_ref()
+                .and_then(|map| map.get(language).copied())
+                .unwrap_or_else(|| StratumThresholds::for_language(language));
+            group_summary(
+                GroupInputs {
+                    rule,
+                    language,
+                    sites: &sites,
+                    reviewer_a: &a,
+                    reviewer_b: &b,
+                    adjudicated: final_labels.as_ref(),
+                },
+                thresholds,
+            )
         })
         .collect();
     let mut reviewers = vec![reviewer_a.reviewer, reviewer_b.reviewer];
@@ -100,7 +126,7 @@ struct GroupInputs<'a> {
     adjudicated: Option<&'a BTreeMap<&'a str, &'a SiteLabel>>,
 }
 
-fn group_summary(input: GroupInputs<'_>) -> GroupSummary {
+fn group_summary(input: GroupInputs<'_>, thresholds: StratumThresholds) -> GroupSummary {
     let candidates = input
         .sites
         .iter()
@@ -113,12 +139,39 @@ fn group_summary(input: GroupInputs<'_>) -> GroupSummary {
         .copied()
         .filter(|site| site.quiet)
         .collect::<Vec<_>>();
+    let fixtures = input
+        .sites
+        .iter()
+        .copied()
+        .filter(|site| site.fixture_expected.is_some())
+        .collect::<Vec<_>>();
+    let unsupported_sites = input
+        .sites
+        .iter()
+        .copied()
+        .filter(|site| site.unsupported_expected)
+        .collect::<Vec<_>>();
+
     let candidate_repositories = repository_count(&candidates);
     let quiet_repositories = repository_count(&quiet);
     let max_repository_share = max_repository_share(&candidates);
-    let dimensions = dimension_summaries(&input);
-    let fixture = fixture_rate(&input);
-    let unsupported = unsupported_rate(&input);
+    let dimensions = summarize_dimensions_for_sites(&input, &candidates);
+    let mut strata_dimensions = BTreeMap::new();
+    for (name, subset) in [
+        ("candidate", &candidates),
+        ("quiet", &quiet),
+        ("fixture", &fixtures),
+        ("unsupported", &unsupported_sites),
+    ] {
+        if !subset.is_empty() {
+            strata_dimensions.insert(
+                name.to_owned(),
+                summarize_dimensions_for_sites(&input, subset),
+            );
+        }
+    }
+    let fixture = fixture_rate(&input, &fixtures);
+    let unsupported = unsupported_rate(&input, &unsupported_sites);
     let mut summary = GroupSummary {
         rule: input.rule.into(),
         language: input.language.into(),
@@ -129,20 +182,24 @@ fn group_summary(input: GroupInputs<'_>) -> GroupSummary {
         quiet_repositories,
         fixture_recall: fixture,
         unsupported_coverage: unsupported,
-        eligible_for_stable_advisory: false,
         dimensions,
+        strata_dimensions,
+        eligible_for_stable_advisory: false,
         failures: Vec::new(),
     };
-    summary.failures = threshold_failures(&summary);
+    summary.failures = threshold_failures(&summary, thresholds);
     summary.eligible_for_stable_advisory = summary.failures.is_empty();
     summary
 }
 
-fn dimension_summaries(input: &GroupInputs<'_>) -> BTreeMap<String, DimensionSummary> {
+fn summarize_dimensions_for_sites(
+    input: &GroupInputs<'_>,
+    sites: &[&PacketSite],
+) -> BTreeMap<String, DimensionSummary> {
     DIMENSIONS
         .into_iter()
         .map(|dimension| {
-            let pairs = judgment_pairs(input, dimension);
+            let pairs = judgment_pairs(input, sites, dimension);
             let positives = pairs.iter().filter(|(_, _, value)| *value).count();
             (
                 dimension.into(),
@@ -150,15 +207,20 @@ fn dimension_summaries(input: &GroupInputs<'_>) -> BTreeMap<String, DimensionSum
                     positive_rate: rate(positives, pairs.len()),
                     raw_agreement: agreement(&pairs),
                     cohens_kappa: kappa(&pairs),
+                    gwets_ac1: gwets_ac1(&pairs),
+                    pabak: pabak(&pairs),
                 },
             )
         })
         .collect()
 }
 
-fn judgment_pairs(input: &GroupInputs<'_>, dimension: &str) -> Vec<(bool, bool, bool)> {
-    input
-        .sites
+fn judgment_pairs(
+    input: &GroupInputs<'_>,
+    sites: &[&PacketSite],
+    dimension: &str,
+) -> Vec<(bool, bool, bool)> {
+    sites
         .iter()
         .map(|site| {
             let a = input.reviewer_a[site.id.as_str()].judgments[dimension];
@@ -168,26 +230,28 @@ fn judgment_pairs(input: &GroupInputs<'_>, dimension: &str) -> Vec<(bool, bool, 
         .collect()
 }
 
-pub(crate) fn core_thresholds_met(group: &GroupSummary) -> bool {
-    core_threshold_failures(group).is_empty()
-}
-
-fn core_threshold_failures(group: &GroupSummary) -> Vec<String> {
+pub(crate) fn core_threshold_failures(
+    group: &GroupSummary,
+    thresholds: StratumThresholds,
+) -> Vec<String> {
     [
         (
-            group.candidate_sites < 40
-                || group.candidate_repositories < 5
-                || group.max_repository_share > 0.25,
+            group.candidate_sites < thresholds.min_candidate_sites
+                || group.candidate_repositories < thresholds.min_candidate_repositories
+                || !group.max_repository_share.is_finite()
+                || group.max_repository_share > thresholds.max_repository_share,
             "candidate distribution threshold not met",
         ),
         (
-            group.quiet_sites < 20 || group.quiet_repositories < 3,
+            group.quiet_sites < thresholds.min_quiet_sites
+                || group.quiet_repositories < thresholds.min_quiet_repositories,
             "quiet/negative distribution threshold not met",
         ),
         (
             group.fixture_recall.total == 0
-                || group.fixture_recall.successes as f64 / (group.fixture_recall.total as f64)
-                    < 0.90,
+                || group.fixture_recall.successes > group.fixture_recall.total
+                || (group.fixture_recall.successes as f64 / (group.fixture_recall.total as f64))
+                    < MIN_FIXTURE_RECALL,
             "fixture recall below 0.90",
         ),
         (
@@ -202,36 +266,61 @@ fn core_threshold_failures(group: &GroupSummary) -> Vec<String> {
     .collect()
 }
 
-fn threshold_failures(group: &GroupSummary) -> Vec<String> {
-    let mut failures = core_threshold_failures(group);
-    failures.extend(
-        [
-            (
-                group.dimensions["detection_claim_correctness"]
-                    .positive_rate
-                    .wilson_95_lower
-                    < 0.90,
-                "detection correctness Wilson lower bound below 0.90",
-            ),
-            (
-                group.dimensions["useful_for_inspection"]
-                    .positive_rate
-                    .wilson_95_lower
-                    < 0.80,
-                "usefulness Wilson lower bound below 0.80",
-            ),
-            (
-                group
-                    .dimensions
+pub(crate) fn dimension_meets_agreement(summary: &DimensionSummary) -> bool {
+    summary.raw_agreement.is_finite()
+        && summary.gwets_ac1.is_finite()
+        && summary.pabak.is_finite()
+        && summary.raw_agreement >= MIN_RAW_AGREEMENT
+        && summary.gwets_ac1 >= MIN_ADJUSTED_AGREEMENT
+        && summary.pabak >= MIN_ADJUSTED_AGREEMENT
+}
+
+pub(crate) fn threshold_failures(
+    group: &GroupSummary,
+    thresholds: StratumThresholds,
+) -> Vec<String> {
+    let mut failures = core_threshold_failures(group, thresholds);
+    let detection_ok = group
+        .dimensions
+        .get("detection_claim_correctness")
+        .is_some_and(|dim| {
+            dim.positive_rate.successes <= dim.positive_rate.total
+                && wilson_lower(dim.positive_rate.successes, dim.positive_rate.total)
+                    >= MIN_DETECTION_WILSON_LOWER
+        });
+    if !detection_ok {
+        failures.push("detection correctness Wilson lower bound below 0.90".into());
+    }
+    let usefulness_ok = group
+        .dimensions
+        .get("useful_for_inspection")
+        .is_some_and(|dim| {
+            dim.positive_rate.successes <= dim.positive_rate.total
+                && wilson_lower(dim.positive_rate.successes, dim.positive_rate.total)
+                    >= MIN_USEFULNESS_WILSON_LOWER
+        });
+    if !usefulness_ok {
+        failures.push("usefulness Wilson lower bound below 0.80".into());
+    }
+    let all_dims_present = DIMENSIONS
+        .iter()
+        .all(|dimension| group.dimensions.contains_key(*dimension));
+    let agreement_failed = !all_dims_present
+        || group
+            .dimensions
+            .values()
+            .any(|value| !dimension_meets_agreement(value))
+        || group.strata_dimensions.values().any(|stratum| {
+            DIMENSIONS
+                .iter()
+                .any(|dimension| !stratum.contains_key(*dimension))
+                || stratum
                     .values()
-                    .any(|value| value.raw_agreement < 0.80 || value.cohens_kappa < 0.60),
-                "reviewer agreement threshold not met",
-            ),
-        ]
-        .into_iter()
-        .filter(|(failed, _)| *failed)
-        .map(|(_, message)| message.into()),
-    );
+                    .any(|value| !dimension_meets_agreement(value))
+        });
+    if agreement_failed {
+        failures.push("reviewer agreement threshold not met".into());
+    }
     failures
 }
 
@@ -245,29 +334,28 @@ fn final_judgment(input: &GroupInputs<'_>, site: &PacketSite, dimension: &str) -
         )
 }
 
-fn fixture_rate(input: &GroupInputs<'_>) -> Rate {
-    let fixtures = input
-        .sites
+fn fixture_rate(input: &GroupInputs<'_>, fixtures: &[&PacketSite]) -> Rate {
+    let successes = fixtures
         .iter()
-        .filter_map(|site| site.fixture_expected.map(|expected| (*site, expected)))
-        .collect::<Vec<_>>();
-    rate(
-        fixtures
-            .iter()
-            .filter(|(site, expected)| {
-                final_judgment(input, site, "detection_claim_correctness") == *expected
-            })
-            .count(),
-        fixtures.len(),
-    )
+        .filter(|site| {
+            let Some(expected) = site.fixture_expected else {
+                return false;
+            };
+            let actual_detected = site
+                .detected
+                .or_else(|| site.candidate.then_some(true))
+                .or_else(|| site.quiet.then_some(false));
+            match (expected, actual_detected) {
+                (true, Some(true)) => final_judgment(input, site, "detection_claim_correctness"),
+                (false, Some(false)) => true,
+                _ => false,
+            }
+        })
+        .count();
+    rate(successes, fixtures.len())
 }
 
-fn unsupported_rate(input: &GroupInputs<'_>) -> Rate {
-    let unsupported = input
-        .sites
-        .iter()
-        .filter(|site| site.unsupported_expected)
-        .collect::<Vec<_>>();
+fn unsupported_rate(input: &GroupInputs<'_>, unsupported: &[&PacketSite]) -> Rate {
     rate(
         unsupported
             .iter()
@@ -318,6 +406,31 @@ pub(crate) fn kappa(pairs: &[(bool, bool, bool)]) -> f64 {
         return if observed == 1.0 { 1.0 } else { 0.0 };
     }
     (observed - expected) / (1.0 - expected)
+}
+
+/// Gwet's AC1 for binary classifications: resilient to the high-prevalence kappa paradox.
+pub(crate) fn gwets_ac1(pairs: &[(bool, bool, bool)]) -> f64 {
+    if pairs.is_empty() {
+        return 0.0;
+    }
+    let count = pairs.len() as f64;
+    let observed = agreement(pairs);
+    let a_yes = pairs.iter().filter(|(a, _, _)| *a).count() as f64 / count;
+    let b_yes = pairs.iter().filter(|(_, b, _)| *b).count() as f64 / count;
+    let prevalence = (a_yes + b_yes) / 2.0;
+    let chance = 2.0 * prevalence * (1.0 - prevalence);
+    if (1.0 - chance).abs() < f64::EPSILON {
+        return if observed == 1.0 { 1.0 } else { 0.0 };
+    }
+    (observed - chance) / (1.0 - chance)
+}
+
+/// Prevalence-Adjusted Bias-Adjusted Kappa (PABAK) for binary classifications: `2 * p_o - 1`.
+pub(crate) fn pabak(pairs: &[(bool, bool, bool)]) -> f64 {
+    if pairs.is_empty() {
+        return 0.0;
+    }
+    2.0 * agreement(pairs) - 1.0
 }
 
 fn rate(successes: usize, total: usize) -> Rate {

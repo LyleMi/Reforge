@@ -33,6 +33,8 @@ pub(crate) enum Command {
         #[arg(long)]
         adjudication: Option<PathBuf>,
         #[arg(long)]
+        corpus: Option<PathBuf>,
+        #[arg(long)]
         corpus_digest: String,
         #[arg(long)]
         report_digest: String,

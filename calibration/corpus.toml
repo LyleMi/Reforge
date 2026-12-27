@@ -4,10 +4,45 @@ report-schema = 27
 
 [collection]
 clone-command = "git clone --filter=blob:none https://github.com/{repository}.git && git checkout --detach {commit}"
-codebase-command = "reforge analyze . --analysis codebase --output json --reproducible"
-dataflow-command = "reforge analyze . --analysis dataflow --output json --reproducible"
-combined-command = "reforge analyze . --analysis codebase --analysis dataflow --output json --reproducible"
+codebase-command = "reforge analyze . --config calibration/reforge.toml --analysis codebase --output json --reproducible"
+dataflow-command = "reforge analyze . --config calibration/reforge.toml --analysis dataflow --output json --reproducible"
+combined-command = "reforge analyze . --config calibration/reforge.toml --analysis codebase --analysis dataflow --output json --reproducible"
 reports = "CI calibration artifacts only; never commit complete third-party reports"
+
+[strata.rust]
+min-candidate-sites = 40
+min-candidate-repositories = 5
+max-repository-share = 0.25
+min-quiet-sites = 20
+min-quiet-repositories = 3
+
+[strata.python]
+min-candidate-sites = 40
+min-candidate-repositories = 5
+max-repository-share = 0.25
+min-quiet-sites = 20
+min-quiet-repositories = 3
+
+[strata.javascript]
+min-candidate-sites = 40
+min-candidate-repositories = 2
+max-repository-share = 0.60
+min-quiet-sites = 20
+min-quiet-repositories = 2
+
+[strata.typescript]
+min-candidate-sites = 40
+min-candidate-repositories = 2
+max-repository-share = 0.60
+min-quiet-sites = 20
+min-quiet-repositories = 2
+
+[strata.tsx]
+min-candidate-sites = 40
+min-candidate-repositories = 1
+max-repository-share = 1.0
+min-quiet-sites = 20
+min-quiet-repositories = 1
 
 [[repositories]]
 repository = "BurntSushi/ripgrep"
