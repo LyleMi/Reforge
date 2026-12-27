@@ -1,3 +1,54 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use reforge_schema::CoverageLimitation;
+
+use crate::{Config, Scan, assembly_scanning, asset_scanning, csharp_scanning};
+
+pub(crate) struct ProjectFiles<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) paths: &'a [PathBuf],
+    pub(crate) package_cache_paths: &'a [PathBuf],
+    pub(crate) package_cache: bool,
+}
+
+pub(crate) fn scan_project(root: &Path, config: &Config) -> Result<Scan> {
+    let mut paths = Vec::new();
+    collect_files(&root.join("Assets"), &mut paths)?;
+    collect_files(&root.join("Packages"), &mut paths)?;
+    paths.sort_by(|left, right| display(root, left).cmp(&display(root, right)));
+
+    let package_cache_dir = root.join("Library/PackageCache");
+    let package_cache = package_cache_dir.is_dir();
+    let mut package_cache_paths = Vec::new();
+    if package_cache {
+        collect_files(&package_cache_dir, &mut package_cache_paths)?;
+        package_cache_paths.sort_by(|left, right| display(root, left).cmp(&display(root, right)));
+    }
+
+    let files = ProjectFiles {
+        root,
+        paths: &paths,
+        package_cache_paths: &package_cache_paths,
+        package_cache,
+    };
+    let mut scan = Scan {
+        assets: paths
+            .iter()
+            .filter(|path| extension(path) != Some("meta"))
+            .count(),
+        ..Scan::default()
+    };
+    scan_project_settings(root, &mut scan);
+    asset_scanning::scan_meta_and_assets(&files, config, &mut scan)?;
+    assembly_scanning::scan_assemblies(&files, config, &mut scan)?;
+    csharp_scanning::scan_csharp(root, &paths, config, &mut scan)?;
+    scan_build_settings(root, &paths, &mut scan);
+    Ok(scan)
+}
+
 fn scan_project_settings(root: &Path, scan: &mut Scan) {
     let settings =
         fs::read_to_string(root.join("ProjectSettings/EditorSettings.asset")).unwrap_or_default();
@@ -10,18 +61,13 @@ fn scan_project_settings(root: &Path, scan: &mut Scan) {
             count: 1,
             message: "binary assets cannot be reference-checked".into(),
         });
-        push!(
-            scan,
+        scan.push_simple(
             "non_text_serialization",
             "ProjectSettings/EditorSettings.asset",
             "Unity project is not configured for Force Text serialization",
         );
     }
 }
-
-include!("asset_scanning.rs");
-include!("assembly_scanning.rs");
-include!("csharp_scanning.rs");
 
 fn scan_build_settings(root: &Path, paths: &[PathBuf], scan: &mut Scan) {
     let settings = fs::read_to_string(root.join("ProjectSettings/EditorBuildSettings.asset"))
@@ -33,8 +79,7 @@ fn scan_build_settings(root: &Path, paths: &[PathBuf], scan: &mut Scan) {
     for path in paths.iter().filter(|path| extension(path) == Some("unity")) {
         let scene = display(root, path);
         if scene.starts_with("Assets/") && !included.contains(scene.as_str()) {
-            push!(
-                scan,
+            scan.push_simple(
                 "scene_build_drift",
                 &scene,
                 "Unity scene is not listed in EditorBuildSettings",
@@ -43,17 +88,17 @@ fn scan_build_settings(root: &Path, paths: &[PathBuf], scan: &mut Scan) {
     }
 }
 
-fn is_editor_path(display_path: &str) -> bool {
+pub(crate) fn is_editor_path(display_path: &str) -> bool {
     display_path
         .split('/')
         .any(|part| part.eq_ignore_ascii_case("editor"))
 }
 
-fn meta_path(path: &Path) -> PathBuf {
+pub(crate) fn meta_path(path: &Path) -> PathBuf {
     PathBuf::from(format!("{}.meta", path.display()))
 }
 
-fn collect_files(root: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
+pub(crate) fn collect_files(root: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
     if !root.is_dir() {
         return Ok(());
     }
@@ -68,16 +113,18 @@ fn collect_files(root: &Path, output: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn extension(path: &Path) -> Option<&str> {
+pub(crate) fn extension(path: &Path) -> Option<&str> {
     path.extension().and_then(|value| value.to_str())
 }
-fn display(root: &Path, path: &Path) -> String {
+
+pub(crate) fn display(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
 }
-fn meta_guid(contents: &str) -> Option<String> {
+
+pub(crate) fn meta_guid(contents: &str) -> Option<String> {
     contents
         .lines()
         .find_map(|line| line.trim().strip_prefix("guid:").map(str::trim))
@@ -86,7 +133,8 @@ fn meta_guid(contents: &str) -> Option<String> {
         })
         .map(str::to_ascii_lowercase)
 }
-fn guids(line: &str) -> Vec<String> {
+
+pub(crate) fn guids(line: &str) -> Vec<String> {
     let mut values = Vec::new();
     let mut remaining = line;
     while let Some((_, rest)) = remaining.split_once("guid:") {
@@ -99,7 +147,8 @@ fn guids(line: &str) -> Vec<String> {
     }
     values
 }
-fn class_name(source: &str) -> Option<&str> {
+
+pub(crate) fn class_name(source: &str) -> Option<&str> {
     source.lines().find_map(|line| {
         let mut tokens =
             line.split(|character: char| character.is_whitespace() || matches!(character, ':' | '{'));
@@ -108,7 +157,8 @@ fn class_name(source: &str) -> Option<&str> {
             .and_then(|_| tokens.next())
     })
 }
-fn serialized_field_count(source: &str) -> usize {
+
+pub(crate) fn serialized_field_count(source: &str) -> usize {
     let mut attribute = false;
     let mut count = 0;
     for line in source.lines().map(str::trim) {
@@ -128,7 +178,7 @@ fn serialized_field_count(source: &str) -> usize {
     count
 }
 
-fn graph_cycles(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
+pub(crate) fn graph_cycles(adjacency: &BTreeMap<String, Vec<String>>) -> Vec<Vec<String>> {
     fn visit(
         start: &str,
         node: &str,

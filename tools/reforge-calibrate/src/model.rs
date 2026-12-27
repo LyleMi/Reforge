@@ -10,6 +10,8 @@ pub(crate) struct CandidateSite {
     pub(crate) repository: String,
     pub(crate) candidate: bool,
     pub(crate) quiet: bool,
+    #[serde(default)]
+    pub(crate) detected: Option<bool>,
     pub(crate) fixture_expected: Option<bool>,
     pub(crate) unsupported_expected: bool,
     pub(crate) summary: serde_json::Value,
@@ -32,12 +34,14 @@ pub(crate) struct PacketSite {
     pub(crate) repository_bucket: String,
     pub(crate) candidate: bool,
     pub(crate) quiet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detected: Option<bool>,
     pub(crate) fixture_expected: Option<bool>,
     pub(crate) unsupported_expected: bool,
     pub(crate) summary: serde_json::Value,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reviewer {
     pub(crate) reviewer_type: String,
@@ -75,7 +79,7 @@ pub(crate) struct CalibrationSummary {
     pub(crate) groups: Vec<GroupSummary>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GroupSummary {
     pub(crate) rule: String,
@@ -88,24 +92,66 @@ pub(crate) struct GroupSummary {
     pub(crate) fixture_recall: Rate,
     pub(crate) unsupported_coverage: Rate,
     pub(crate) dimensions: BTreeMap<String, DimensionSummary>,
+    #[serde(default)]
+    pub(crate) strata_dimensions: BTreeMap<String, BTreeMap<String, DimensionSummary>>,
     pub(crate) eligible_for_stable_advisory: bool,
     pub(crate) failures: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DimensionSummary {
     pub(crate) positive_rate: Rate,
     pub(crate) raw_agreement: f64,
     pub(crate) cohens_kappa: f64,
+    pub(crate) gwets_ac1: f64,
+    pub(crate) pabak: f64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rate {
     pub(crate) successes: usize,
     pub(crate) total: usize,
     pub(crate) wilson_95_lower: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) struct StratumThresholds {
+    pub(crate) min_candidate_sites: usize,
+    pub(crate) min_candidate_repositories: usize,
+    pub(crate) max_repository_share: f64,
+    pub(crate) min_quiet_sites: usize,
+    pub(crate) min_quiet_repositories: usize,
+}
+
+impl StratumThresholds {
+    pub(crate) fn for_language(language: &str) -> Self {
+        match language {
+            "javascript" | "typescript" => Self {
+                min_candidate_sites: 40,
+                min_candidate_repositories: 2,
+                max_repository_share: 0.60,
+                min_quiet_sites: 20,
+                min_quiet_repositories: 2,
+            },
+            "tsx" => Self {
+                min_candidate_sites: 40,
+                min_candidate_repositories: 1,
+                max_repository_share: 1.0,
+                min_quiet_sites: 20,
+                min_quiet_repositories: 1,
+            },
+            _ => Self {
+                min_candidate_sites: 40,
+                min_candidate_repositories: 5,
+                max_repository_share: 0.25,
+                min_quiet_sites: 20,
+                min_quiet_repositories: 3,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -115,6 +161,7 @@ pub(crate) struct CorpusManifest {
     pub(crate) frozen_at: String,
     pub(crate) report_schema: u16,
     pub(crate) collection: CollectionMetadata,
+    pub(crate) strata: BTreeMap<String, StratumThresholds>,
     pub(crate) repositories: Vec<CorpusRepository>,
 }
 

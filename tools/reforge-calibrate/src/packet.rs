@@ -45,6 +45,7 @@ fn packet_site(site: CandidateSite) -> Result<PacketSite> {
         repository_bucket,
         candidate: site.candidate,
         quiet: site.quiet,
+        detected: site.detected,
         fixture_expected: site.fixture_expected,
         unsupported_expected: site.unsupported_expected,
         summary: site.summary,

@@ -1,3 +1,5 @@
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -34,8 +36,10 @@ struct Rules {
 struct Analyze {
     #[arg(default_value = ".")]
     path: PathBuf,
-    #[arg(long, value_enum, default_value_t = Format::Human)]
-    output: Format,
+    #[arg(long, value_enum)]
+    output: Option<Format>,
+    #[arg(long)]
+    output_file: Option<PathBuf>,
     #[arg(long)]
     reproducible: bool,
 }
@@ -47,6 +51,18 @@ enum Format {
     Yaml,
     Html,
     Sarif,
+}
+
+impl From<Format> for OutputFormat {
+    fn from(value: Format) -> Self {
+        match value {
+            Format::Human => Self::Human,
+            Format::Json => Self::Json,
+            Format::Yaml => Self::Yaml,
+            Format::Html => Self::Html,
+            Format::Sarif => Self::Sarif,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -63,17 +79,29 @@ fn main() -> Result<()> {
                 config: Config::default(),
                 reproducible: command.reproducible,
             })?;
-            write_report(
-                std::io::stdout().lock(),
-                &report,
-                match command.output {
-                    Format::Human => OutputFormat::Human,
-                    Format::Json => OutputFormat::Json,
-                    Format::Yaml => OutputFormat::Yaml,
-                    Format::Html => OutputFormat::Html,
-                    Format::Sarif => OutputFormat::Sarif,
-                },
-            )
+            let format = OutputFormat::infer(
+                command.output.map(Into::into),
+                command.output_file.as_deref(),
+            );
+            let result = if let Some(path) = command.output_file.as_deref() {
+                if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                write_report(File::create(path)?, &report, format)
+            } else {
+                write_report(std::io::stdout().lock(), &report, format)
+            };
+            match result {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe) =>
+                {
+                    Ok(())
+                }
+                result => result,
+            }
         }
         Command::Rules(command) => {
             let rules = reforge_unity_engine::rules();

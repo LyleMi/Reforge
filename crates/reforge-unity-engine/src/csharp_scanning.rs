@@ -1,4 +1,17 @@
-fn scan_csharp(
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::scanning::{class_name, display, extension, is_editor_path, serialized_field_count};
+use crate::{Config, LIFECYCLE_METHODS, Scan};
+
+mod events;
+mod frame_calls;
+mod preprocessor;
+mod sanitize;
+
+pub(crate) fn scan_csharp(
     root: &Path,
     paths: &[PathBuf],
     config: &Config,
@@ -12,112 +25,116 @@ fn scan_csharp(
 
 fn scan_csharp_file(root: &Path, config: &Config, scan: &mut Scan, path: &Path) -> Result<()> {
     let source = fs::read_to_string(path)?;
+    let sanitized = sanitize::strip_comments_and_strings(&source);
     let display_path = display(root, path);
     if !is_editor_path(&display_path) {
-        record_editor_api_usage(scan, &display_path, &source);
+        preprocessor::record_editor_api_usage(scan, &display_path, &sanitized);
     }
-    if source.contains("MonoBehaviour") || source.contains("ScriptableObject") {
-        record_unity_type_signals(scan, config, &display_path, &source);
-        record_expensive_frame_calls(scan, &display_path, &source);
+    if sanitized.contains("MonoBehaviour") || sanitized.contains("ScriptableObject") {
+        record_unity_type_signals(scan, config, &display_path, &source, &sanitized);
+        frame_calls::record_expensive_frame_calls(scan, &display_path, &sanitized);
     }
     Ok(())
 }
 
-fn record_editor_api_usage(scan: &mut Scan, path: &str, source: &str) {
-    for (line, text) in source.lines().enumerate() {
-        if text.contains("UnityEditor.") || text.trim_start().starts_with("using UnityEditor") {
-            push!(
-                scan,
-                "editor_api_in_runtime",
-                path,
-                line + 1,
-                "UnityEditor API is reachable from runtime code",
-            );
-        }
-    }
-}
-
-fn record_unity_type_signals(scan: &mut Scan, config: &Config, path: &str, source: &str) {
+fn record_unity_type_signals(
+    scan: &mut Scan,
+    config: &Config,
+    path: &str,
+    source: &str,
+    sanitized: &str,
+) {
     let symbol = class_name(source).unwrap_or("Unity type");
     let fields = serialized_field_count(source);
     if fields > config.max_serialized_fields {
-        push!(
-            scan,
+        scan.push_metric(
             "serialized_field_bloat",
             path,
-            1,
-            &format!("Unity type {symbol} has {fields} serialized fields"),
-            fields,
-            config.max_serialized_fields,
+            format!("Unity type {symbol} has {fields} serialized fields"),
+            (fields, config.max_serialized_fields),
         );
     }
     let lifecycle = LIFECYCLE_METHODS
         .iter()
-        .filter(|pattern| source.contains(*pattern))
+        .filter(|pattern| sanitized.contains(*pattern))
         .count();
     if lifecycle > config.max_lifecycle_methods {
-        push!(
-            scan,
+        scan.push_metric(
             "lifecycle_overload",
             path,
-            1,
-            &format!("Unity type {symbol} implements {lifecycle} lifecycle methods"),
-            lifecycle,
-            config.max_lifecycle_methods,
+            format!("Unity type {symbol} implements {lifecycle} lifecycle methods"),
+            (lifecycle, config.max_lifecycle_methods),
         );
     }
-    record_subscription_balance(scan, path, source);
+    events::record_subscription_balance(scan, path, sanitized);
 }
 
-fn record_subscription_balance(scan: &mut Scan, path: &str, source: &str) {
-    let subscriptions = source.matches("+=").count();
-    let unsubscriptions = source.matches("-=").count();
-    if subscriptions > unsubscriptions {
-        push!(
-            scan,
-            "unbalanced_event_subscription",
-            path,
-            1,
-            &format!(
-                "Unity type has {subscriptions} subscriptions but {unsubscriptions} unsubscriptions"
-            ),
-            subscriptions,
-            unsubscriptions.max(1),
-        );
+pub(self) fn is_ident_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+pub(self) fn is_ident_continue(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+pub(self) fn is_control_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "if" | "else"
+            | "for"
+            | "foreach"
+            | "while"
+            | "do"
+            | "switch"
+            | "case"
+            | "return"
+            | "throw"
+            | "yield"
+            | "await"
+            | "new"
+            | "catch"
+            | "finally"
+            | "try"
+            | "lock"
+            | "using"
+            | "fixed"
+            | "typeof"
+            | "nameof"
+            | "sizeof"
+            | "default"
+            | "class"
+            | "struct"
+            | "interface"
+            | "enum"
+            | "namespace"
+    )
+}
+
+pub(self) fn is_return_type_token(ident: &str) -> bool {
+    !is_control_keyword(ident)
+}
+
+pub(self) fn skip_ws(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
     }
+    i
 }
 
-fn record_expensive_frame_calls(scan: &mut Scan, path: &str, source: &str) {
-    let mut prefix_bytes = 0;
-    for (line, text) in source.lines().enumerate() {
-        prefix_bytes += text.len() + 1;
-        if is_expensive_call(text) && is_after_frame_method(&source[..prefix_bytes.min(source.len())])
-        {
-            push!(
-                scan,
-                "expensive_frame_call",
-                path,
-                line + 1,
-                "Unity frame-loop path performs a repeated object or resource lookup",
-            );
+pub(self) fn skip_balanced(chars: &[char], start: usize, open: char, close: char) -> usize {
+    if chars.get(start) != Some(&open) {
+        return start;
+    }
+    let mut depth: usize = 0;
+    for (offset, &ch) in chars[start..].iter().enumerate() {
+        depth = match ch {
+            c if c == open => depth + 1,
+            c if c == close => depth.saturating_sub(1),
+            _ => depth,
+        };
+        if depth == 0 {
+            return start + offset + 1;
         }
     }
-}
-
-fn is_expensive_call(line: &str) -> bool {
-    [
-        "GameObject.Find",
-        "FindObjectOfType",
-        "FindFirstObjectByType",
-        "Resources.Load",
-        "GetComponent",
-    ]
-    .iter()
-    .any(|call| line.contains(call))
-}
-
-fn is_after_frame_method(prefix: &str) -> bool {
-    ["Update(", "FixedUpdate(", "LateUpdate("]
-        .iter()
-        .any(|method| prefix.contains(method))
+    chars.len()
 }

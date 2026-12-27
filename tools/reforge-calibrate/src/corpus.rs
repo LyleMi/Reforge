@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::io::sha256_file;
-use crate::model::{CorpusManifest, Matrix};
+use crate::model::{CorpusManifest, Matrix, StratumThresholds};
 
 const REQUIRED_LANGUAGES: [&str; 5] = ["javascript", "python", "rust", "tsx", "typescript"];
 
@@ -20,7 +20,8 @@ pub(crate) fn load_corpus(path: &Path) -> Result<CorpusManifest> {
 pub(crate) fn validate_corpus(manifest: &CorpusManifest) -> Result<()> {
     validate_manifest_header(manifest)?;
     validate_collection_metadata(manifest)?;
-    let languages = validate_repositories(manifest)?;
+    let repo_counts = validate_repositories(manifest)?;
+    let languages: BTreeSet<&str> = repo_counts.keys().copied().collect();
     let required = BTreeSet::from(REQUIRED_LANGUAGES);
     if languages != required {
         bail!(
@@ -29,6 +30,7 @@ pub(crate) fn validate_corpus(manifest: &CorpusManifest) -> Result<()> {
             languages.into_iter().collect::<Vec<_>>().join(", ")
         );
     }
+    validate_strata(manifest, &repo_counts)?;
     Ok(())
 }
 
@@ -49,26 +51,95 @@ fn validate_manifest_header(manifest: &CorpusManifest) -> Result<()> {
     if manifest.frozen_at.trim().is_empty() {
         bail!("calibration corpus frozen-at must not be empty");
     }
-    if manifest.repositories.len() != 15 {
-        bail!(
-            "calibration corpus must contain exactly 15 frozen repositories, found {}",
-            manifest.repositories.len()
-        );
+    if manifest.repositories.is_empty() {
+        bail!("calibration corpus must contain pinned repositories");
     }
     Ok(())
 }
 
-fn validate_repositories(manifest: &CorpusManifest) -> Result<BTreeSet<&str>> {
+fn validate_repositories(manifest: &CorpusManifest) -> Result<BTreeMap<&str, usize>> {
     let mut repositories = BTreeSet::new();
-    let mut languages = BTreeSet::new();
+    let mut language_counts = BTreeMap::new();
     for entry in &manifest.repositories {
         validate_repository(entry)?;
         if !repositories.insert(entry.repository.as_str()) {
             bail!("duplicate corpus repository `{}`", entry.repository);
         }
-        languages.insert(entry.language.as_str());
+        *language_counts.entry(entry.language.as_str()).or_insert(0) += 1;
     }
-    Ok(languages)
+    Ok(language_counts)
+}
+
+fn validate_strata(manifest: &CorpusManifest, repo_counts: &BTreeMap<&str, usize>) -> Result<()> {
+    let required = BTreeSet::from(REQUIRED_LANGUAGES);
+    let declared: BTreeSet<&str> = manifest.strata.keys().map(String::as_str).collect();
+    if declared != required {
+        bail!(
+            "calibration corpus strata must declare exactly {}; found {}",
+            REQUIRED_LANGUAGES.join(", "),
+            declared.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    for (language, thresholds) in &manifest.strata {
+        let count = repo_counts.get(language.as_str()).copied().unwrap_or(0);
+        validate_stratum(language, *thresholds, count)?;
+    }
+    Ok(())
+}
+
+fn validate_stratum(
+    language: &str,
+    thresholds: StratumThresholds,
+    repo_count: usize,
+) -> Result<()> {
+    validate_stratum_counts(language, thresholds, repo_count)?;
+    validate_stratum_share(language, thresholds)
+}
+
+fn validate_stratum_counts(
+    language: &str,
+    thresholds: StratumThresholds,
+    repo_count: usize,
+) -> Result<()> {
+    if thresholds.min_candidate_sites == 0 || thresholds.min_quiet_sites == 0 {
+        bail!("stratum `{language}` site thresholds must be positive");
+    }
+    if thresholds.min_candidate_repositories == 0
+        || thresholds.min_candidate_repositories > repo_count
+    {
+        bail!(
+            "stratum `{language}` requires {} candidate repositories but corpus only pins {repo_count}",
+            thresholds.min_candidate_repositories
+        );
+    }
+    if thresholds.min_quiet_repositories == 0 || thresholds.min_quiet_repositories > repo_count {
+        bail!(
+            "stratum `{language}` requires {} quiet repositories but corpus only pins {repo_count}",
+            thresholds.min_quiet_repositories
+        );
+    }
+    Ok(())
+}
+
+fn validate_stratum_share(language: &str, thresholds: StratumThresholds) -> Result<()> {
+    if !thresholds.max_repository_share.is_finite()
+        || thresholds.max_repository_share <= 0.0
+        || thresholds.max_repository_share > 1.0
+    {
+        bail!(
+            "stratum `{language}` max-repository-share must be in (0.0, 1.0], found {}",
+            thresholds.max_repository_share
+        );
+    }
+    let min_achievable_share = 1.0 / (thresholds.min_candidate_repositories as f64);
+    if thresholds.max_repository_share + 1e-9 < min_achievable_share {
+        bail!(
+            "stratum `{language}` max-repository-share {} is mathematically unsatisfiable with {} required repositories (minimum possible share is {min_achievable_share:.4})",
+            thresholds.max_repository_share,
+            thresholds.min_candidate_repositories
+        );
+    }
+    Ok(())
 }
 
 fn validate_repository(entry: &crate::model::CorpusRepository) -> Result<()> {
@@ -104,6 +175,15 @@ fn validate_collection_metadata(manifest: &CorpusManifest) -> Result<()> {
     ] {
         if value.trim().is_empty() {
             bail!("calibration corpus collection.{name} must not be empty");
+        }
+    }
+    for (name, value) in [
+        ("codebase-command", &metadata.codebase_command),
+        ("dataflow-command", &metadata.dataflow_command),
+        ("combined-command", &metadata.combined_command),
+    ] {
+        if !value.contains("--config calibration/reforge.toml") {
+            bail!("calibration corpus collection.{name} must pass `--config calibration/reforge.toml`");
         }
     }
     Ok(())

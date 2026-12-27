@@ -1,4 +1,24 @@
-fn project_issues(detections: Vec<Detection>) -> Vec<Issue> {
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use reforge_schema::{ANALYSIS_UNITY, EntityRef, Evidence, Issue, Location, Measurement, Subject};
+use sha2::{Digest, Sha256};
+
+use crate::{Detection, RULES, SubjectKind};
+
+pub(crate) fn project_issues(mut detections: Vec<Detection>) -> Vec<Issue> {
+    detections.sort_by(|left, right| {
+        left.rule
+            .cmp(right.rule)
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.line.cmp(&right.line))
+            .then_with(|| left.message.cmp(&right.message))
+            .then_with(|| left.value.cmp(&right.value))
+            .then_with(|| left.threshold.cmp(&right.threshold))
+            .then_with(|| left.related.cmp(&right.related))
+    });
+    let mut seen_anchors = BTreeMap::<String, usize>::new();
     let mut groups = BTreeMap::<(String, Subject), Vec<Evidence>>::new();
     for detection in detections {
         let definition = RULES
@@ -6,7 +26,7 @@ fn project_issues(detections: Vec<Detection>) -> Vec<Issue> {
             .find(|rule| rule.name == detection.rule)
             .expect("Unity rule is registered");
         let subject = detection_subject(definition.subject, &detection);
-        let evidence = project_evidence(detection);
+        let evidence = project_evidence(detection, &mut seen_anchors);
         groups
             .entry((unity_id(definition.family), subject.canonicalized()))
             .or_default()
@@ -56,8 +76,11 @@ fn related_members(related: &[(String, String)]) -> Vec<EntityRef> {
         .collect()
 }
 
-fn project_evidence(detection: Detection) -> Evidence {
-    let anchor = if detection.related.is_empty() {
+fn project_evidence(
+    detection: Detection,
+    seen_anchors: &mut BTreeMap<String, usize>,
+) -> Evidence {
+    let base_anchor = if detection.related.is_empty() {
         format!("{}:{}", detection.rule, detection.path)
     } else {
         format!(
@@ -69,6 +92,13 @@ fn project_evidence(detection: Detection) -> Evidence {
                 .collect::<Vec<_>>()
                 .join("|")
         )
+    };
+    let count = seen_anchors.entry(base_anchor.clone()).or_insert(0);
+    *count += 1;
+    let anchor = if *count == 1 {
+        base_anchor
+    } else {
+        format!("{base_anchor}:L{}:{}", detection.line, *count)
     };
     let mut evidence = Evidence::new(unity_id(detection.rule), &anchor, detection.message);
     evidence.measurements.push(Measurement {
@@ -112,44 +142,11 @@ fn project_issue(family: String, subject: Subject, evidence: Vec<Evidence>) -> I
     })
 }
 
-macro_rules! detection {
-    ($rule:expr, $path:expr, $line:expr, $message:expr, $value:expr, $threshold:expr $(,)?) => {
-        Detection {
-            rule: $rule,
-            path: $path.into(),
-            line: $line,
-            message: $message,
-            value: $value,
-            threshold: $threshold,
-            related: Vec::new(),
-        }
-    };
-}
-
-macro_rules! push {
-    ($scan:expr, $rule:expr, $path:expr, $message:expr $(,)?) => {
-        push!($scan, $rule, $path, 1, $message, 1, 1)
-    };
-    ($scan:expr, $rule:expr, $path:expr, $line:expr, $message:expr $(,)?) => {
-        push!($scan, $rule, $path, $line, $message, 1, 1)
-    };
-    ($scan:expr, $rule:expr, $path:expr, $line:expr, $message:expr, $value:expr, $threshold:expr $(,)?) => {
-        $scan.detections.push(detection!(
-            $rule,
-            $path,
-            $line,
-            $message.into(),
-            $value,
-            $threshold,
-        ))
-    };
-}
-
-fn unity_id(name: &str) -> String {
+pub(crate) fn unity_id(name: &str) -> String {
     format!("reforge.unity.{name}")
 }
 
-fn guidance(family: &str) -> &'static str {
+pub(crate) fn guidance(family: &str) -> &'static str {
     match family {
         "dependency_topology" => {
             "Reshape Unity assembly dependencies around stable, acyclic ownership boundaries."
@@ -171,8 +168,16 @@ fn guidance(family: &str) -> &'static str {
     }
 }
 
+pub(crate) fn normalize_path_text(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    normalized
+        .strip_prefix("//?/UNC/")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| normalized.strip_prefix("//?/").map(ToString::to_string))
+        .unwrap_or(normalized)
+}
 
-fn workspace_identity(root: &Path) -> String {
+pub(crate) fn workspace_identity(root: &Path) -> String {
     let identity = git(root, &["config", "--get", "remote.origin.url"])
         .or_else(|| {
             git(root, &["rev-parse", "--show-toplevel"]).and_then(|top| {
@@ -196,7 +201,7 @@ fn workspace_identity(root: &Path) -> String {
     format!("rw5-{}", &hex::encode(digest)[..20])
 }
 
-fn git(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(root)
