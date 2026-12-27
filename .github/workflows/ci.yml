@@ -177,6 +177,16 @@ jobs:
         shell: pwsh
         run: .\scripts\test-install.ps1
 
+      - name: Test GitHub Action (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/test-github-action.sh
+
+      - name: Test GitHub Action (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\test-github-action.ps1
+
       - name: Smoke test analyses
         shell: pwsh
         run: |

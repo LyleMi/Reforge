@@ -94,6 +94,40 @@ jobs:
           if (-not (Test-Path "dist/README.md") -or -not (Test-Path "dist/LICENSE")) {
             throw "release documentation is missing"
           }
+          foreach ($manifest in @(".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")) {
+            if (Test-Path $manifest) {
+              $plugin = Get-Content $manifest -Raw | ConvertFrom-Json
+              if ($plugin.version -ne $packageVersion) {
+                throw "$manifest version '$($plugin.version)' does not match CLI version $packageVersion"
+              }
+            }
+          }
+          if (Test-Path ".claude-plugin/marketplace.json") {
+            $marketplace = Get-Content ".claude-plugin/marketplace.json" -Raw | ConvertFrom-Json
+            if ($null -ne $marketplace.metadata -and $marketplace.metadata.version -ne $packageVersion) {
+              throw ".claude-plugin/marketplace.json metadata.version '$($marketplace.metadata.version)' does not match CLI version $packageVersion"
+            }
+            foreach ($entry in @($marketplace.plugins)) {
+              if ($entry.version -ne $packageVersion) {
+                throw ".claude-plugin/marketplace.json plugin '$($entry.name)' version '$($entry.version)' does not match CLI version $packageVersion"
+              }
+            }
+          }
+          if (Test-Path "action.yml") {
+            $inVersion = $false
+            $actionVersion = $null
+            foreach ($line in Get-Content "action.yml") {
+              if ($line -match '^  version:\s*$') { $inVersion = $true; continue }
+              if ($inVersion -and $line -match '^  \S') { break }
+              if ($inVersion -and $line -match "^    default:\s*['""]?([^'""\s]+)['""]?\s*$") {
+                $actionVersion = $Matches[1]
+                break
+              }
+            }
+            if ($actionVersion -ne "v$packageVersion") {
+              throw "action.yml default version '$actionVersion' does not match v$packageVersion"
+            }
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

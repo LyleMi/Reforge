@@ -1,0 +1,162 @@
+name: 'Reforge'
+description: 'Run Reforge diff-scoped structural checks (with anti-gaming guards) or full Codebase and Dataflow analysis with JSON, SARIF, and HTML reports.'
+author: 'Reforge contributors'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  mode:
+    description: "Execution mode: 'check' (diff-scoped structural review and anti-gaming guards) or 'analyze' (full workspace scan)."
+    required: false
+    default: 'check'
+  version:
+    description: "Reforge release tag to download (for example 'v0.4.0' or 'latest'). Ignored when binary-path is provided."
+    required: false
+    default: 'v0.4.0'
+  path:
+    description: 'Target directory or file to scan.'
+    required: false
+    default: '.'
+  config:
+    description: 'Optional path to a reforge.toml configuration file.'
+    required: false
+    default: ''
+  diff:
+    description: "Optional git ref or range for check mode (for example 'origin/main...HEAD'). When omitted on pull_request events, the action attempts '<base_sha>...HEAD' if git history allows and otherwise falls back gracefully to staged or working-tree changes."
+    required: false
+    default: ''
+  analysis:
+    description: "Analysis selection: 'codebase' (default), 'dataflow', or 'both'."
+    required: false
+    default: 'codebase'
+  baseline:
+    description: 'Optional baseline schema 27 JSON report path.'
+    required: false
+    default: ''
+  gate:
+    description: "Optional CI gate mode for analyze mode: 'new' (requires baseline) or 'all'."
+    required: false
+    default: ''
+  gate-rules:
+    description: 'Optional whitespace-, comma-, or newline-separated list of --gate-rule IDs for analyze mode (requires gate).'
+    required: false
+    default: ''
+  advisory:
+    description: "When 'true', report findings and emit outputs without failing the step on check or gate failures."
+    required: false
+    default: 'false'
+  allow-config-changes:
+    description: "When 'true', pass --allow-config-changes in check mode to allow reviewed weakening edits to reforge.toml."
+    required: false
+    default: 'false'
+  sarif-file:
+    description: 'Optional file path to write a SARIF 2.1.0 report (analyze mode).'
+    required: false
+    default: ''
+  html-file:
+    description: 'Optional file path to write a standalone HTML report (analyze mode).'
+    required: false
+    default: ''
+  json-file:
+    description: 'Optional file path to write the JSON report (defaults to a runner temp path when omitted).'
+    required: false
+    default: ''
+  extra-args:
+    description: 'Optional extra CLI arguments passed to reforge (whitespace-separated; supports single and double quotes without shell evaluation).'
+    required: false
+    default: ''
+  binary-path:
+    description: 'Optional path to an already-built reforge binary (skips release download and checksum verification).'
+    required: false
+    default: ''
+  repository:
+    description: "GitHub repository ('owner/repo') serving Reforge release archives."
+    required: false
+    default: 'LyleMi/Reforge'
+  release-base-url:
+    description: 'Optional base URL override for release downloads (useful for mirrors or offline testing).'
+    required: false
+    default: ''
+  step-summary:
+    description: "When 'true', append a concise Markdown summary to GITHUB_STEP_SUMMARY."
+    required: false
+    default: 'true'
+
+outputs:
+  exit-code:
+    description: "Exit code returned by reforge before advisory handling ('0' on pass/clean, non-zero on findings or gate failure)."
+    value: ${{ steps.run-unix.outputs.exit-code }}${{ steps.run-windows.outputs.exit-code }}
+  findings-count:
+    description: 'Number of findings (check mode) or Issues (analyze mode) reported in the JSON output.'
+    value: ${{ steps.run-unix.outputs.findings-count }}${{ steps.run-windows.outputs.findings-count }}
+  json-file:
+    description: 'Path to the generated JSON report.'
+    value: ${{ steps.run-unix.outputs.json-file }}${{ steps.run-windows.outputs.json-file }}
+  sarif-file:
+    description: 'Path to the generated SARIF report (empty if not requested).'
+    value: ${{ steps.run-unix.outputs.sarif-file }}${{ steps.run-windows.outputs.sarif-file }}
+  html-file:
+    description: 'Path to the generated standalone HTML report (empty if not requested).'
+    value: ${{ steps.run-unix.outputs.html-file }}${{ steps.run-windows.outputs.html-file }}
+  binary-path:
+    description: 'Resolved path to the reforge binary used for execution.'
+    value: ${{ steps.run-unix.outputs.binary-path }}${{ steps.run-windows.outputs.binary-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - id: run-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_ANALYSIS: ${{ inputs.analysis }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_GATE: ${{ inputs.gate }}
+        INPUT_GATE_RULES: ${{ inputs.gate-rules }}
+        INPUT_ADVISORY: ${{ inputs.advisory }}
+        INPUT_ALLOW_CONFIG_CHANGES: ${{ inputs.allow-config-changes }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_HTML_FILE: ${{ inputs.html-file }}
+        INPUT_JSON_FILE: ${{ inputs.json-file }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_RELEASE_BASE_URL: ${{ inputs.release-base-url }}
+        INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
+        REFORGE_ACTION_PATH: ${{ github.action_path }}
+        REFORGE_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: bash "${REFORGE_ACTION_PATH}/scripts/action-run.sh"
+
+    - id: run-windows
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_DIFF: ${{ inputs.diff }}
+        INPUT_ANALYSIS: ${{ inputs.analysis }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_GATE: ${{ inputs.gate }}
+        INPUT_GATE_RULES: ${{ inputs.gate-rules }}
+        INPUT_ADVISORY: ${{ inputs.advisory }}
+        INPUT_ALLOW_CONFIG_CHANGES: ${{ inputs.allow-config-changes }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_HTML_FILE: ${{ inputs.html-file }}
+        INPUT_JSON_FILE: ${{ inputs.json-file }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        INPUT_RELEASE_BASE_URL: ${{ inputs.release-base-url }}
+        INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
+        REFORGE_ACTION_PATH: ${{ github.action_path }}
+        REFORGE_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: '& (Join-Path $env:REFORGE_ACTION_PATH "scripts/action-run.ps1")'
