@@ -6,6 +6,8 @@ import json
 import os
 import sys
 
+from summary_check import render_check_summary
+
 MAX_CELL_LEN = 180
 MAX_LOG_ITEMS = 10
 MAX_TABLE_ITEMS = 20
@@ -26,19 +28,23 @@ def fmt_location(loc):
     return f"{path}:{line}" if line is not None else path
 
 
+def first_member_path(members):
+    if not isinstance(members, list) or not members:
+        return None
+    first = members[0]
+    if not isinstance(first, dict) or not first.get("path"):
+        return None
+    extra = f" (+{len(members) - 1})" if len(members) > 1 else ""
+    return f"{first['path']}{extra}"
+
+
 def subject_location(subj):
     if not isinstance(subj, dict):
         return "-"
     entity = subj.get("entity")
     if isinstance(entity, dict) and entity.get("path"):
         return entity["path"]
-    members = subj.get("members")
-    if isinstance(members, list) and members:
-        first = members[0]
-        if isinstance(first, dict) and first.get("path"):
-            extra = f" (+{len(members) - 1})" if len(members) > 1 else ""
-            return f"{first['path']}{extra}"
-    return subj.get("kind") or "-"
+    return first_member_path(subj.get("members")) or subj.get("kind") or "-"
 
 
 def issue_location(issue):
@@ -94,80 +100,6 @@ def append_coverage_table(lines, coverage):
             f"| {a_cov.get('scanned_files', 0)} | {', '.join(lang_parts) or 'none'} | {lim_str} |"
         )
     lines.append("")
-
-
-def first_changed_loc(finding):
-    locs = finding.get("changed_locations") or []
-    return fmt_location(locs[0]) if locs else "-"
-
-
-def log_check_findings(findings):
-    for idx, finding in enumerate(findings[:MAX_LOG_ITEMS], start=1):
-        msg = finding.get("message") or finding.get("title", "")
-        print(f"  {idx}. [{finding.get('rule', '-')}] {first_changed_loc(finding)} - {msg}")
-
-
-def append_check_findings_table(lines, findings):
-    if not findings:
-        return
-    lines.extend(["### Top findings", "", "| Rule | Location | Message |", "| --- | --- | --- |"])
-    for finding in findings[:MAX_TABLE_ITEMS]:
-        msg = finding.get("message") or finding.get("title") or ""
-        lines.append(f"| `{md_cell(finding.get('rule', '-'))}` | `{md_cell(first_changed_loc(finding))}` | {md_cell(msg)} |")
-    if len(findings) > MAX_TABLE_ITEMS:
-        lines.extend(["", f"_Showing top {MAX_TABLE_ITEMS} of {len(findings)} findings._"])
-    lines.append("")
-
-
-def append_unknown_baseline(lines, unknown_baseline):
-    if not unknown_baseline:
-        return
-    lines.extend(["### Unknown baseline states", ""])
-    for entry in unknown_baseline[:MAX_LOG_ITEMS]:
-        lines.append(f"- `{md_cell(entry.get('issue_id', '-'))}`: {md_cell(entry.get('reason', ''))}")
-    lines.append("")
-
-
-def render_check_summary(data, ctx):
-    if not isinstance(data, dict) or "finding_count" not in data or "findings" not in data:
-        sys.exit(2)
-    findings = data.get("findings") or []
-    findings_count = int(data.get("finding_count", len(findings)))
-    scope = data.get("scope", "unknown")
-    changed_files = data.get("changed_files") or []
-    skipped = int(data.get("skipped_preexisting", 0))
-    unknown_baseline = data.get("unknown_baseline") or []
-
-    print(
-        f"Reforge check summary: status={data.get('status', 'unknown')} "
-        f"scope={scope} changed_files={len(changed_files)} "
-        f"findings={findings_count} skipped_preexisting={skipped}"
-    )
-    log_check_findings(findings)
-
-    lines = [
-        "## Reforge (`check`)",
-        "",
-        f"- **Status:** `{ctx['status_label']}` (report status: `{data.get('status', 'unknown')}`)",
-        f"- **Exit code:** `{ctx['exit_code']}`",
-        f"- **Scope:** `{md_cell(scope)}` ({len(changed_files)} changed file(s), {skipped} preexisting skipped)",
-        f"- **Findings:** `{findings_count}`",
-    ]
-    if unknown_baseline:
-        lines.append(f"- **Unknown baseline states:** `{len(unknown_baseline)}` (fail-closed)")
-    lines.append("")
-
-    append_check_findings_table(lines, findings)
-    append_unknown_baseline(lines, unknown_baseline)
-    lines.extend([
-        "### Coverage receipt",
-        "",
-        "Diff-scoped `reforge check` evaluates repository rules over changed files plus "
-        "anti-gaming guards (`config_tampering`, `test_weakening`, `coverage_regression`). "
-        "Run with `mode: analyze` for full workspace language and rule coverage receipts.",
-        "",
-    ])
-    return findings_count, lines
 
 
 def append_baseline_line(lines, baseline_cmp):
@@ -269,7 +201,7 @@ def main():
         data = json.load(fh)
 
     if os.environ["REFORGE_SUMMARY_MODE"] == "check":
-        findings_count, lines = render_check_summary(data, ctx)
+        findings_count, lines = render_check_summary(data, ctx, md_cell, fmt_location)
     else:
         findings_count, lines = render_analyze_summary(data, ctx)
 
