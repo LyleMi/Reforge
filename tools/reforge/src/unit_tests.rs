@@ -105,10 +105,32 @@ fn distributed_agent_contracts_use_current_schema_versions() {
         serde_json::from_str(include_str!("../../../.codex-plugin/bundle.json")).unwrap();
     let plugin: serde_json::Value =
         serde_json::from_str(include_str!("../../../.codex-plugin/plugin.json")).unwrap();
+    let claude_plugin: serde_json::Value =
+        serde_json::from_str(include_str!("../../../.claude-plugin/plugin.json")).unwrap();
+    let claude_marketplace: serde_json::Value =
+        serde_json::from_str(include_str!("../../../.claude-plugin/marketplace.json")).unwrap();
+    let agy_plugin: serde_json::Value =
+        serde_json::from_str(include_str!("../../../.antigravity-plugin/plugin.json")).unwrap();
+    let agy_hooks: serde_json::Value =
+        serde_json::from_str(include_str!("../../../hooks.json")).unwrap();
+    let claude_hooks: serde_json::Value =
+        serde_json::from_str(include_str!("../../../hooks/hooks.json")).unwrap();
+
     assert_eq!(bundle["cli_version"], version);
     assert_eq!(bundle["binaries"]["reforge"]["version"], version);
     assert_eq!(plugin["version"], version);
     assert_eq!(bundle["report_schema"], 27);
+    assert_eq!(claude_plugin["name"], "reforge");
+    assert_eq!(claude_plugin["version"], version);
+    assert_eq!(claude_marketplace["metadata"]["version"], version);
+    assert_eq!(claude_marketplace["plugins"][0]["version"], version);
+    assert_eq!(claude_marketplace["plugins"][0]["source"], "./");
+    assert_eq!(agy_plugin["name"], "reforge");
+    assert_eq!(agy_plugin["version"], version);
+    let agy_stop = agy_hooks["reforge-check"]["Stop"].as_array().unwrap();
+    assert!(!agy_stop.is_empty());
+    let claude_stop = claude_hooks["hooks"]["Stop"].as_array().unwrap();
+    assert!(!claude_stop.is_empty());
 
     let template = include_str!("../../../skills/SKILL.template.md");
     assert!(template.contains(&format!("CLI_VERSION={version} ")));

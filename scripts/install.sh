@@ -5,10 +5,11 @@ repository=${REFORGE_REPOSITORY:-LyleMi/Reforge}
 release_base=${REFORGE_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
 version=""
 bin_dir=${REFORGE_INSTALL_DIR:-"$HOME/.local/bin"}
+agent=codex
 skip_skill=0
 
 usage() {
-    printf '%s\n' "Usage: install.sh [--version TAG] [--bin-dir PATH] [--skip-skill]"
+    printf '%s\n' "Usage: install.sh [--version TAG] [--bin-dir PATH] [--agent codex|claude|agy|dsh|all] [--skip-skill]"
 }
 
 while [ "$#" -gt 0 ]; do
@@ -21,6 +22,11 @@ while [ "$#" -gt 0 ]; do
         --bin-dir)
             [ "$#" -ge 2 ] || { printf '%s\n' "error: --bin-dir requires a path" >&2; exit 2; }
             bin_dir=$2
+            shift 2
+            ;;
+        --agent)
+            [ "$#" -ge 2 ] || { printf '%s\n' "error: --agent requires a name" >&2; exit 2; }
+            agent=$2
             shift 2
             ;;
         --skip-skill)
@@ -38,6 +44,14 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+case "$agent" in
+    codex|claude|agy|dsh|all) ;;
+    *)
+        printf '%s\n' "error: unsupported agent: $agent (expected codex, claude, agy, dsh, or all)" >&2
+        exit 2
+        ;;
+esac
 
 command -v curl >/dev/null 2>&1 || { printf '%s\n' "error: curl is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { printf '%s\n' "error: tar is required" >&2; exit 1; }
@@ -108,19 +122,44 @@ install_atomic_file() {
     mv -f "$stage" "$dst"
 }
 
+install_skill_for_agent() {
+    target_agent=$1
+    skill_source=$2
+    case "$target_agent" in
+        codex)
+            agent_root=${CODEX_HOME:-"$HOME/.codex"}
+            ;;
+        claude)
+            agent_root=${CLAUDE_HOME:-"$HOME/.claude"}
+            ;;
+        agy)
+            agent_root=${AGY_CONFIG_HOME:-"$HOME/.gemini/config"}
+            ;;
+        dsh)
+            agent_root=${DSH_HOME:-"$HOME/.dsh"}
+            ;;
+    esac
+    skill_root="$agent_root/skills/reforge-analyze"
+    install_atomic_file "$skill_source/SKILL.md" "$skill_root/SKILL.md"
+    if [ "$target_agent" = codex ] && [ -d "$skill_source/agents" ]; then
+        for source in "$skill_source"/agents/*; do
+            [ -f "$source" ] || continue
+            install_atomic_file "$source" "$skill_root/agents/${source##*/}"
+        done
+    fi
+}
+
 install_atomic_file "$tmp_dir/unpacked/reforge" "$bin_dir/reforge" +x
 
 if [ "$skip_skill" -eq 0 ]; then
     skill_source="$tmp_dir/unpacked/skills/reforge-analyze"
     [ -f "$skill_source/SKILL.md" ] || { printf '%s\n' "error: release archive does not contain reforge-analyze" >&2; exit 1; }
-    codex_root=${CODEX_HOME:-"$HOME/.codex"}
-    skill_root="$codex_root/skills/reforge-analyze"
-    install_atomic_file "$skill_source/SKILL.md" "$skill_root/SKILL.md"
-    if [ -d "$skill_source/agents" ]; then
-        for source in "$skill_source"/agents/*; do
-            [ -f "$source" ] || continue
-            install_atomic_file "$source" "$skill_root/agents/${source##*/}"
+    if [ "$agent" = all ]; then
+        for target_agent in codex claude agy dsh; do
+            install_skill_for_agent "$target_agent" "$skill_source"
         done
+    else
+        install_skill_for_agent "$agent" "$skill_source"
     fi
 fi
 
@@ -132,4 +171,3 @@ case ":$PATH:" in
         printf '%s\n' "export PATH=\"$bin_dir:\$PATH\""
         ;;
 esac
-

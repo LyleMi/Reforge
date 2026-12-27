@@ -1,0 +1,22 @@
+# DeepSeek Harness (dsh) Cordis patch snippet for Reforge.
+#
+# Merge this block into ~/.dsh/cordis.patch.yml (global) or
+# ~/.dsh/profiles/<profile>/cordis.patch.yml (profile-scoped).
+# Do not edit cordis.yml directly; dsh regenerates cordis.yml on boot.
+#
+# Requires @deepseek-ai/dsh-hooks-claude-code in your dsh environment and
+# the `reforge` CLI on PATH. The bridged Claude Code Stop hook runs
+# `reforge check` on dirty git worktrees, guards against loops via
+# `stop_hook_active`, and fails open if `reforge` is missing or no files
+# have changed.
+#
+# Replace /absolute/path/to/reforge-repo with the absolute path to your
+# Reforge checkout (or staged plugin directory containing hooks/hooks.json
+# and hooks/reforge-claude-stop.sh).
+- insert:
+    - id: reforge-hooks
+      name: '@deepseek-ai/dsh-hooks-claude-code'
+      config:
+        configPath: /absolute/path/to/reforge-repo/hooks/hooks.json
+        pluginRoot: /absolute/path/to/reforge-repo
+        defaultTimeoutMs: 30000

@@ -1,0 +1,11 @@
+{
+  "reforge-check": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/reforge-agy-stop.sh",
+        "timeout": 30
+      }
+    ]
+  }
+}

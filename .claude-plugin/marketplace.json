@@ -1,0 +1,34 @@
+{
+  "name": "reforge",
+  "owner": {
+    "name": "Reforge contributors"
+  },
+  "metadata": {
+    "description": "Official Reforge plugin marketplace for structural drift, dataflow, and anti-gaming checks",
+    "version": "0.4.0"
+  },
+  "plugins": [
+    {
+      "name": "reforge",
+      "source": "./",
+      "description": "Deterministic structural drift, dataflow, and anti-gaming analysis for Claude Code",
+      "version": "0.4.0",
+      "author": {
+        "name": "Reforge contributors",
+        "url": "https://github.com/LyleMi/Reforge"
+      },
+      "homepage": "https://lylemi.github.io/Reforge/",
+      "repository": "https://github.com/LyleMi/Reforge",
+      "license": "Apache-2.0",
+      "keywords": [
+        "refactoring",
+        "codebase",
+        "dataflow",
+        "architecture",
+        "anti-gaming",
+        "evidence",
+        "rust"
+      ]
+    }
+  ]
+}

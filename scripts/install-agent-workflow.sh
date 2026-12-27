@@ -20,7 +20,7 @@ Usage: scripts/install-agent-workflow.sh [options]
 
   --plugin                    Install the standard plugin (default).
   --skills-only               Install skills without the plugin manifest.
-  --plugin-dir DIR            Exact plugin destination.
+  --plugin-dir DIR            Exact plugin destination (codex, agy, or claude).
   --skills-dir DIR            Exact skills parent directory.
   --agent-dir DIR             Exact custom-agent parent directory.
   --skip-agent                Do not install the investigator agent.
@@ -29,8 +29,8 @@ Usage: scripts/install-agent-workflow.sh [options]
   --force                     Atomically replace an existing installation.
   --with-unity                Also install the optional Unity analyzer CLI.
   --with-guard                Also install the workflow CLI and plan/apply/verify skills.
-  --agent NAME                Target agent: codex, claude, gemini, opencode,
-                              codebuddy, cursor, generic, or all.
+  --agent NAME                Target agent: codex, claude, agy, dsh, gemini,
+                              opencode, codebuddy, cursor, generic, or all.
   --project-dir DIR           Install project-local files into DIR.
   --root-dir DIR              Override the selected agent's global root/config dir.
   -h, --help                  Print this help and exit.
@@ -58,16 +58,29 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-case "$agent" in codex|claude|gemini|opencode|codebuddy|cursor|generic|all) ;; *) echo "Unsupported agent: $agent" >&2; exit 2;; esac
+case "$agent" in codex|claude|agy|dsh|gemini|opencode|codebuddy|cursor|generic|all) ;; *) echo "Unsupported agent: $agent" >&2; exit 2;; esac
 script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 repo_root=$(CDPATH= cd "$script_dir/.." && pwd -P)
+explicit_plugin_dir="$plugin_dir"
+explicit_skills_dir="$skills_dir"
 codex_root=${CODEX_HOME:-${HOME:?HOME is required}/.codex}
 [ -n "$root_dir" ] && codex_root="$root_dir"
 [ -n "$skills_dir" ] || skills_dir="$codex_root/skills"
 [ -n "$agent_dir" ] || agent_dir="$codex_root/agents"
 [ -n "$plugin_dir" ] || plugin_dir="$codex_root/plugins/reforge"
 
-for required in "$repo_root/.codex-plugin/plugin.json" "$repo_root/.codex-plugin/bundle.json" "$repo_root/skills/reforge-analyze/SKILL.md"; do
+for required in \
+    "$repo_root/.codex-plugin/plugin.json" \
+    "$repo_root/.codex-plugin/bundle.json" \
+    "$repo_root/.claude-plugin/plugin.json" \
+    "$repo_root/.antigravity-plugin/plugin.json" \
+    "$repo_root/hooks.json" \
+    "$repo_root/hooks/hooks.json" \
+    "$repo_root/hooks/reforge-agy-stop.sh" \
+    "$repo_root/hooks/reforge-claude-stop.sh" \
+    "$repo_root/integrations/dsh/cordis.patch.yml" \
+    "$repo_root/skills/reforge-analyze/SKILL.md"
+do
     [ -f "$required" ] || { echo "Missing workflow source: $required" >&2; exit 1; }
 done
 
@@ -126,14 +139,14 @@ write_agent_instructions() {
     cat > "$target_file" <<EOF
 # Reforge Analysis
 
-Reforge analyzes refactoring evidence through Codebase and Dataflow analyses. Unity is an optional analyzer and the approval workflow is an optional guard.
+Reforge analyzes refactoring evidence through Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables. Unity is an optional analyzer and the approval workflow is an optional guard.
 
 Use the installed Reforge skills when the user asks to scan, inspect, plan, apply, or verify maintainability/refactoring work:
 
-- \`reforge-analyze\`: run \`reforge analyze <target> --output json\` before broad cleanup or architecture recommendations.
+- \`reforge-analyze\`: run \`reforge check <target>\` for diff-scoped structural/anti-gaming checks, \`reforge map <target>\` for architectural truth tables, or \`reforge analyze <target> --output json\` before broad cleanup or architecture recommendations.
 - If the optional guard was explicitly installed, \`reforge-plan\`, \`reforge-apply\`, and \`reforge-verify\` manage its approval artifacts. They are not prerequisites for analysis.
 
-Keep Reforge workflow artifacts durable and schema-valid. Do not add suppressions, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+Keep Reforge workflow artifacts durable and schema-valid. Do not add suppressions, weaken \`reforge.toml\`, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
 
 Installed for: $label.
 EOF
@@ -149,13 +162,13 @@ alwaysApply: true
 ---
 # Reforge Analysis
 
-Use Reforge for maintainability/refactoring scans and approval-gated refactor workflows.
+Use Reforge for maintainability/refactoring scans, diff-scoped checks, and approval-gated refactor workflows.
 
-- Run `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
+- Run `reforge check <target>` on changed files and `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
 - Only when the optional guard was explicitly installed, use `reforge-workflow` artifact v6 commands for approval-gated changes.
 - Do not edit source during planning. Edit only after an explicit approved Reforge workflow exists.
 - Keep workflow artifacts durable and schema-valid.
-- Do not add suppressions, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+- Do not add suppressions, weaken `reforge.toml`, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
 EOF
 }
 
@@ -171,6 +184,76 @@ install_skill_set() {
     done
 }
 
+install_instruction_file() {
+    instructions=$1
+    target_agent=$2
+    if [ -e "$instructions" ] && [ "$force" -ne 1 ]; then
+        if grep -Eq "Reforge (Agent Workflow|Analysis)" "$instructions" 2>/dev/null; then
+            printf 'Instructions already installed at %s\n' "$instructions"
+            return
+        fi
+        echo "Instructions already exist at $instructions. Pass --force to update it." >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$instructions")"
+    instruction_tmp="$(dirname "$instructions")/.$(basename "$instructions").stage.$$"
+    if [ "$target_agent" = cursor ]; then
+        write_cursor_rule "$instruction_tmp"
+    else
+        write_agent_instructions "$instruction_tmp" "$target_agent"
+    fi
+    mv "$instruction_tmp" "$instructions"
+    printf 'Installed %s\n' "$instructions"
+}
+
+install_dsh_hook_example() {
+    target_file=$1
+    if [ -e "$target_file" ] && [ "$force" -ne 1 ]; then
+        if grep -q "dsh-hooks-claude-code" "$target_file" 2>/dev/null; then
+            printf 'DSH hook example already installed at %s\n' "$target_file"
+            return
+        fi
+        echo "DSH hook example already exists at $target_file. Pass --force to update it." >&2
+        exit 1
+    fi
+    mkdir -p "$(dirname "$target_file")"
+    tmp_file="$(dirname "$target_file")/.$(basename "$target_file").stage.$$"
+    cp "$repo_root/integrations/dsh/cordis.patch.yml" "$tmp_file"
+    mv "$tmp_file" "$target_file"
+    printf 'Installed %s\n' "$target_file"
+}
+
+install_agy_plugin() {
+    target_plugin_dir=$1
+    stage_source=$(mktemp -d)
+    mkdir -p "$stage_source/hooks" "$stage_source/rules" "$stage_source/skills"
+    cp "$repo_root/.antigravity-plugin/plugin.json" "$stage_source/plugin.json"
+    cp "$repo_root/hooks.json" "$stage_source/hooks.json"
+    cp "$repo_root/hooks/reforge-agy-stop.sh" "$stage_source/hooks/reforge-agy-stop.sh"
+    chmod +x "$stage_source/hooks/reforge-agy-stop.sh"
+    write_agent_instructions "$stage_source/rules/AGENTS.md" agy
+    for skill in $(selected_skills); do
+        cp -R "$(skill_source_for "$skill")" "$stage_source/skills/$skill"
+    done
+    atomic_install_dir "$stage_source" "$target_plugin_dir"
+    rm -rf "$stage_source"
+}
+
+install_claude_plugin() {
+    target_plugin_dir=$1
+    stage_source=$(mktemp -d)
+    mkdir -p "$stage_source/.claude-plugin" "$stage_source/hooks" "$stage_source/skills"
+    cp "$repo_root/.claude-plugin/plugin.json" "$stage_source/.claude-plugin/plugin.json"
+    cp "$repo_root/hooks/hooks.json" "$stage_source/hooks/hooks.json"
+    cp "$repo_root/hooks/reforge-claude-stop.sh" "$stage_source/hooks/reforge-claude-stop.sh"
+    chmod +x "$stage_source/hooks/reforge-claude-stop.sh"
+    for skill in $(selected_skills); do
+        cp -R "$(skill_source_for "$skill")" "$stage_source/skills/$skill"
+    done
+    atomic_install_dir "$stage_source" "$target_plugin_dir"
+    rm -rf "$stage_source"
+}
+
 portable_agent_base() {
     target_agent=$1
     if [ -n "$project_dir" ]; then
@@ -183,7 +266,9 @@ portable_agent_base() {
     fi
 
     case "$target_agent" in
-        claude) printf '%s\n' "${HOME:?HOME is required}/.claude" ;;
+        claude) printf '%s\n' "${CLAUDE_HOME:-${HOME:?HOME is required}/.claude}" ;;
+        agy) printf '%s\n' "${AGY_CONFIG_HOME:-${HOME:?HOME is required}/.gemini/config}" ;;
+        dsh) printf '%s\n' "${DSH_HOME:-${HOME:?HOME is required}/.dsh}" ;;
         gemini) printf '%s\n' "${HOME:?HOME is required}/.gemini" ;;
         opencode) printf '%s\n' "${XDG_CONFIG_HOME:-${HOME:?HOME is required}/.config}/opencode" ;;
         codebuddy) printf '%s\n' "${HOME:?HOME is required}/.codebuddy" ;;
@@ -199,7 +284,7 @@ portable_agent_instruction_path() {
     case "$target_agent" in
         claude) printf '%s\n' "$base/CLAUDE.md" ;;
         gemini) printf '%s\n' "$base/GEMINI.md" ;;
-        opencode|generic|codex) printf '%s\n' "$base/AGENTS.md" ;;
+        dsh|opencode|generic|codex) printf '%s\n' "$base/AGENTS.md" ;;
         codebuddy) printf '%s\n' "$base/CODEBUDDY.md" ;;
         cursor)
             if [ -n "$project_dir" ]; then
@@ -214,7 +299,7 @@ portable_agent_instruction_path() {
 portable_agent_skills_path() {
     case "$1" in
         gemini|cursor) printf '\n' ;;
-        claude|opencode|codebuddy|generic|codex)
+        claude|dsh|opencode|codebuddy|generic|codex)
             if [ -z "$project_dir" ]; then
                 printf '%s\n' "$2/skills"
             elif [ "$1" = "generic" ] || [ "$1" = "codex" ]; then
@@ -226,38 +311,70 @@ portable_agent_skills_path() {
     esac
 }
 
+install_agy_agent() {
+    allow_explicit=$1
+    base=$(portable_agent_base agy)
+    if [ -n "$project_dir" ]; then
+        if [ "$mode" = plugin ]; then
+            install_agy_plugin "$project_dir/.agents/plugins/reforge"
+        else
+            install_instruction_file "$project_dir/AGENTS.md" agy
+            install_skill_set "$project_dir/.agents/skills"
+        fi
+        return
+    fi
+
+    if [ "$mode" = plugin ]; then
+        target_plugin="$base/plugins/reforge"
+        if [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_plugin_dir" ]; then
+            target_plugin="$explicit_plugin_dir"
+        fi
+        install_agy_plugin "$target_plugin"
+    else
+        target_skills="$base/skills"
+        if [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_skills_dir" ]; then
+            target_skills="$explicit_skills_dir"
+        fi
+        install_skill_set "$target_skills"
+    fi
+}
+
 install_portable_agent() {
     target_agent=$1
+    allow_explicit=${2:-0}
+
+    if [ "$target_agent" = agy ]; then
+        install_agy_agent "$allow_explicit"
+        return
+    fi
+
+    if [ "$target_agent" = claude ] && [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_plugin_dir" ] && [ -z "$project_dir" ] && [ "$mode" = plugin ]; then
+        install_claude_plugin "$explicit_plugin_dir"
+        return
+    fi
+
     base=$(portable_agent_base "$target_agent")
     instructions=$(portable_agent_instruction_path "$target_agent" "$base")
     skills=$(portable_agent_skills_path "$target_agent" "$base")
 
-    if [ -e "$instructions" ] && [ "$force" -ne 1 ]; then
-        if grep -Eq "Reforge (Agent Workflow|Analysis)" "$instructions" 2>/dev/null; then
-            printf 'Instructions already installed at %s\n' "$instructions"
-            [ -z "$skills" ] || install_skill_set "$skills"
-            return
-        fi
-        echo "Instructions already exist at $instructions. Pass --force to update it." >&2
-        exit 1
-    fi
-    instruction_tmp="$(dirname "$instructions")/.$(basename "$instructions").stage.$$"
-    if [ "$target_agent" = cursor ]; then
-        write_cursor_rule "$instruction_tmp"
-    else
-        write_agent_instructions "$instruction_tmp" "$target_agent"
-    fi
-    mv "$instruction_tmp" "$instructions"
-    printf 'Installed %s\n' "$instructions"
+    install_instruction_file "$instructions" "$target_agent"
     [ -z "$skills" ] || install_skill_set "$skills"
+
+    if [ "$target_agent" = dsh ]; then
+        if [ -n "$project_dir" ]; then
+            install_dsh_hook_example "$project_dir/.dsh/cordis.patch.reforge.yml"
+        else
+            install_dsh_hook_example "$base/cordis.patch.reforge.yml"
+        fi
+    fi
 }
 
 if [ "$agent" = all ]; then
-    for portable_agent in claude codex gemini opencode codebuddy cursor generic; do
-        root_dir="" install_portable_agent "$portable_agent"
+    for portable_agent in claude codex agy dsh gemini opencode codebuddy cursor generic; do
+        root_dir="" install_portable_agent "$portable_agent" 0
     done
 elif [ "$agent" != codex ] || [ -n "$project_dir" ]; then
-    install_portable_agent "$agent"
+    install_portable_agent "$agent" 1
 else
 if [ "$mode" = plugin ]; then
     stage_source=$(mktemp -d)

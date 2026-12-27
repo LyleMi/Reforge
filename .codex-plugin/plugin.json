@@ -1,7 +1,7 @@
 {
   "name": "reforge",
-  "version": "0.3.1",
-  "description": "Codebase and Dataflow refactoring analysis for Codex",
+  "version": "0.4.0",
+  "description": "Codebase, Dataflow, diff-scoped check, and anti-gaming analysis for Codex",
   "author": {
     "name": "Reforge contributors",
     "url": "https://github.com/LyleMi/Reforge"
@@ -9,17 +9,17 @@
   "homepage": "https://lylemi.github.io/Reforge/",
   "repository": "https://github.com/LyleMi/Reforge",
   "license": "Apache-2.0",
-  "keywords": ["refactoring", "codebase", "dataflow", "evidence", "rust"],
+  "keywords": ["refactoring", "codebase", "dataflow", "architecture", "anti-gaming", "evidence", "rust"],
   "skills": "./skills/",
   "interface": {
     "displayName": "Reforge",
-    "shortDescription": "Codebase and Dataflow analysis",
-    "longDescription": "Run Reforge analyses and inspect schema 27 Issues, Evidence, typed Dataflow witnesses, and coverage limitations.",
+    "shortDescription": "Structural drift, dataflow, and diff checks",
+    "longDescription": "Run Reforge check, map, comments, and Codebase/Dataflow analyses to inspect schema 27 Issues, Evidence, typed Dataflow witnesses, anti-gaming guards, and coverage limitations.",
     "developerName": "Reforge contributors",
     "category": "Developer Tools",
     "capabilities": ["Read"],
     "defaultPrompt": [
-      "Analyze this repository with Reforge's Codebase and Dataflow analyses.",
+      "Check changed files with Reforge (`reforge check`) and run Codebase/Dataflow analyses as needed.",
       "Explain selected Reforge Issues, witnesses, and coverage limitations."
     ]
   }

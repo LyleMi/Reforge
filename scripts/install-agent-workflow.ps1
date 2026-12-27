@@ -9,7 +9,7 @@ param(
     [switch]$Force,
     [switch]$WithUnity,
     [switch]$WithGuard,
-    [ValidateSet("codex", "claude", "gemini", "opencode", "codebuddy", "cursor", "generic", "all")][string]$Agent = "codex",
+    [ValidateSet("codex", "claude", "agy", "dsh", "gemini", "opencode", "codebuddy", "cursor", "generic", "all")][string]$Agent = "codex",
     [string]$ProjectDir,
     [string]$RootDir,
     [switch]$InstallCli,
@@ -21,7 +21,7 @@ function Show-Usage {
 Usage: scripts\install-agent-workflow.ps1 [options]
 
   -Mode plugin|skills-only      Installation mode (default: plugin).
-  -PluginDir DIR                Exact plugin destination.
+  -PluginDir DIR                Exact plugin destination (codex, agy, or claude).
   -SkillsDir DIR                Exact skills parent directory.
   -AgentDir DIR                 Exact custom-agent parent directory.
   -SkipAgent                    Do not install the investigator agent.
@@ -30,8 +30,8 @@ Usage: scripts\install-agent-workflow.ps1 [options]
   -Force                        Atomically replace an existing installation.
   -WithUnity                    Also install the optional Unity analyzer CLI.
   -WithGuard                    Also install the workflow CLI and plan/apply/verify skills.
-  -Agent NAME                   Target agent: codex, claude, gemini, opencode,
-                                codebuddy, cursor, generic, or all.
+  -Agent NAME                   Target agent: codex, claude, agy, dsh, gemini,
+                                opencode, codebuddy, cursor, generic, or all.
   -ProjectDir DIR               Install project-local files into DIR.
   -RootDir DIR                  Override the selected agent's global root/config dir.
   -Help, -h, --help             Print this help and exit.
@@ -46,13 +46,30 @@ if ($Help) {
 $ErrorActionPreference = "Stop"
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
+$explicitPluginDir = $PluginDir
+$explicitSkillsDir = $SkillsDir
 $codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } elseif ($HOME) { Join-Path $HOME ".codex" } else { throw "Cannot infer Codex home" }
 if ($RootDir) { $codexRoot = $RootDir }
 if (-not $PluginDir) { $PluginDir = Join-Path $codexRoot "plugins\reforge" }
 if (-not $SkillsDir) { $SkillsDir = Join-Path $codexRoot "skills" }
 if (-not $AgentDir) { $AgentDir = Join-Path $codexRoot "agents" }
-if (-not (Test-Path (Join-Path $repoRoot ".codex-plugin\plugin.json"))) { throw "Missing plugin manifest" }
-if (-not (Test-Path (Join-Path $repoRoot "skills\reforge-analyze\SKILL.md"))) { throw "Missing analyze skill source" }
+
+foreach ($required in @(
+    ".codex-plugin\plugin.json",
+    ".codex-plugin\bundle.json",
+    ".claude-plugin\plugin.json",
+    ".antigravity-plugin\plugin.json",
+    "hooks.json",
+    "hooks\hooks.json",
+    "hooks\reforge-agy-stop.sh",
+    "hooks\reforge-claude-stop.sh",
+    "integrations\dsh\cordis.patch.yml",
+    "skills\reforge-analyze\SKILL.md"
+)) {
+    if (-not (Test-Path (Join-Path $repoRoot $required))) {
+        throw "Missing workflow source: $required"
+    }
+}
 
 function Install-DirectoryAtomic([string]$SourcePath, [string]$TargetPath) {
     $sourceResolved = (Resolve-Path $SourcePath).Path.TrimEnd('\','/')
@@ -110,14 +127,14 @@ function Write-AgentInstructions([string]$TargetFile, [string]$Label) {
     @"
 # Reforge Analysis
 
-Reforge analyzes refactoring evidence through Codebase and Dataflow analyses. Unity is an optional analyzer and the approval workflow is an optional guard.
+Reforge analyzes refactoring evidence through Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables. Unity is an optional analyzer and the approval workflow is an optional guard.
 
 Use the installed Reforge skills when the user asks to scan, inspect, plan, apply, or verify maintainability/refactoring work:
 
-- ``reforge-analyze``: run ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
+- ``reforge-analyze``: run ``reforge check <target>`` for diff-scoped structural/anti-gaming checks, ``reforge map <target>`` for architectural truth tables, or ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
 - If the optional guard was explicitly installed, ``reforge-plan``, ``reforge-apply``, and ``reforge-verify`` manage its approval artifacts. They are not prerequisites for analysis.
 
-Keep Reforge workflow artifacts durable and schema-valid. Do not add suppressions, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+Keep Reforge workflow artifacts durable and schema-valid. Do not add suppressions, weaken ``reforge.toml``, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
 
 Installed for: $Label.
 "@ | Set-Content -Path $TargetFile -Encoding UTF8
@@ -132,13 +149,13 @@ alwaysApply: true
 ---
 # Reforge Analysis
 
-Use Reforge for maintainability/refactoring scans and approval-gated refactor workflows.
+Use Reforge for maintainability/refactoring scans, diff-scoped checks, and approval-gated refactor workflows.
 
-- Run ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
+- Run ``reforge check <target>`` on changed files and ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
 - Only when the optional guard was explicitly installed, use ``reforge-workflow`` artifact v6 commands for approval-gated changes.
 - Do not edit source during planning. Edit only after an explicit approved Reforge workflow exists.
 - Keep workflow artifacts durable and schema-valid.
-- Do not add suppressions, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+- Do not add suppressions, weaken ``reforge.toml``, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
 "@ | Set-Content -Path $TargetFile -Encoding UTF8
 }
 
@@ -150,28 +167,79 @@ function Install-InstructionFile([string]$TargetFile, [string]$TargetAgent) {
         }
         throw "Instructions already exist at $TargetFile. Pass -Force to update it."
     }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TargetFile) | Out-Null
     $tmp = "$TargetFile.stage.$PID"
     if ($TargetAgent -eq "cursor") { Write-CursorRule $tmp } else { Write-AgentInstructions $tmp $TargetAgent }
     Move-Item $tmp $TargetFile -Force
     Write-Host "Installed $TargetFile"
 }
 
-function Get-PortableAgentBase([string]$TargetAgent) {
+function Install-DshHookExample([string]$TargetFile) {
+    if ((Test-Path $TargetFile) -and -not $Force) {
+        if ((Get-Content $TargetFile -Raw) -match "dsh-hooks-claude-code") {
+            Write-Host "DSH hook example already installed at $TargetFile"
+            return
+        }
+        throw "DSH hook example already exists at $TargetFile. Pass -Force to update it."
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TargetFile) | Out-Null
+    $tmp = "$TargetFile.stage.$PID"
+    Copy-Item (Join-Path $repoRoot "integrations\dsh\cordis.patch.yml") $tmp -Force
+    Move-Item $tmp $TargetFile -Force
+    Write-Host "Installed $TargetFile"
+}
+
+function Install-AgyPlugin([string]$TargetPluginDir) {
+    $stageSource = Join-Path ([IO.Path]::GetTempPath()) ("reforge-agy-plugin-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource "hooks"), (Join-Path $stageSource "rules"), (Join-Path $stageSource "skills") | Out-Null
+    Copy-Item (Join-Path $repoRoot ".antigravity-plugin\plugin.json") (Join-Path $stageSource "plugin.json")
+    Copy-Item (Join-Path $repoRoot "hooks.json") (Join-Path $stageSource "hooks.json")
+    Copy-Item (Join-Path $repoRoot "hooks\reforge-agy-stop.sh") (Join-Path $stageSource "hooks\reforge-agy-stop.sh")
+    Write-AgentInstructions (Join-Path $stageSource "rules\AGENTS.md") "agy"
+    foreach ($name in (Get-SelectedSkills)) {
+        Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "skills\$name") -Recurse
+    }
+    try {
+        Install-DirectoryAtomic $stageSource $TargetPluginDir
+    } finally {
+        if (Test-Path $stageSource) { Remove-Item $stageSource -Recurse -Force }
+    }
+}
+
+function Install-ClaudePlugin([string]$TargetPluginDir) {
+    $stageSource = Join-Path ([IO.Path]::GetTempPath()) ("reforge-claude-plugin-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".claude-plugin"), (Join-Path $stageSource "hooks"), (Join-Path $stageSource "skills") | Out-Null
+    Copy-Item (Join-Path $repoRoot ".claude-plugin\plugin.json") (Join-Path $stageSource ".claude-plugin\plugin.json")
+    Copy-Item (Join-Path $repoRoot "hooks\hooks.json") (Join-Path $stageSource "hooks\hooks.json")
+    Copy-Item (Join-Path $repoRoot "hooks\reforge-claude-stop.sh") (Join-Path $stageSource "hooks\reforge-claude-stop.sh")
+    foreach ($name in (Get-SelectedSkills)) {
+        Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "skills\$name") -Recurse
+    }
+    try {
+        Install-DirectoryAtomic $stageSource $TargetPluginDir
+    } finally {
+        if (Test-Path $stageSource) { Remove-Item $stageSource -Recurse -Force }
+    }
+}
+
+function Get-PortableAgentBase([string]$TargetAgent, [bool]$UseRootOverride = $true) {
     if ($ProjectDir) {
         return $ProjectDir
     }
-    if ($RootDir) {
+    if ($UseRootOverride -and $RootDir) {
         return $RootDir
     }
 
     switch ($TargetAgent) {
-        "claude" { Join-Path $HOME ".claude" }
+        "claude" { if ($env:CLAUDE_HOME) { $env:CLAUDE_HOME } else { Join-Path $HOME ".claude" } }
+        "agy" { if ($env:AGY_CONFIG_HOME) { $env:AGY_CONFIG_HOME } else { Join-Path $HOME ".gemini\config" } }
+        "dsh" { if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME ".dsh" } }
         "gemini" { Join-Path $HOME ".gemini" }
         "opencode" { if ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME "opencode" } else { Join-Path $HOME ".config\opencode" } }
         "codebuddy" { Join-Path $HOME ".codebuddy" }
         "cursor" { Join-Path $HOME ".cursor" }
         "generic" { Join-Path $HOME ".agents" }
-        "codex" { $codexRoot }
+        "codex" { if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" } }
     }
 }
 
@@ -179,6 +247,7 @@ function Get-PortableAgentLayout([string]$TargetAgent, [string]$Base) {
     $scope = if ($ProjectDir) { "project" } else { "global" }
     $instructionPaths = @{
         "claude" = "CLAUDE.md"
+        "dsh" = "AGENTS.md"
         "gemini" = "GEMINI.md"
         "opencode" = "AGENTS.md"
         "codebuddy" = "CODEBUDDY.md"
@@ -190,6 +259,8 @@ function Get-PortableAgentLayout([string]$TargetAgent, [string]$Base) {
     $skillPaths = @{
         "claude|global" = "skills"
         "claude|project" = ".claude\skills"
+        "dsh|global" = "skills"
+        "dsh|project" = ".dsh\skills"
         "opencode|global" = "skills"
         "opencode|project" = ".opencode\skills"
         "codebuddy|global" = "skills"
@@ -207,18 +278,58 @@ function Get-PortableAgentLayout([string]$TargetAgent, [string]$Base) {
     }
 }
 
-function Install-PortableAgent([string]$TargetAgent) {
-    $base = Get-PortableAgentBase $TargetAgent
+function Install-AgyAgent([bool]$AllowExplicit) {
+    $base = Get-PortableAgentBase "agy" $AllowExplicit
+    if ($ProjectDir) {
+        if ($Mode -eq "plugin") {
+            Install-AgyPlugin (Join-Path $ProjectDir ".agents\plugins\reforge")
+        } else {
+            Install-InstructionFile (Join-Path $ProjectDir "AGENTS.md") "agy"
+            Install-SkillSet (Join-Path $ProjectDir ".agents\skills")
+        }
+        return
+    }
+
+    if ($Mode -eq "plugin") {
+        $targetPlugin = if ($AllowExplicit -and $explicitPluginDir) { $explicitPluginDir } else { Join-Path $base "plugins\reforge" }
+        Install-AgyPlugin $targetPlugin
+    } else {
+        $targetSkills = if ($AllowExplicit -and $explicitSkillsDir) { $explicitSkillsDir } else { Join-Path $base "skills" }
+        Install-SkillSet $targetSkills
+    }
+}
+
+function Install-PortableAgent([string]$TargetAgent, [bool]$AllowExplicit = $false) {
+    if ($TargetAgent -eq "agy") {
+        Install-AgyAgent $AllowExplicit
+        return
+    }
+    if ($TargetAgent -eq "claude" -and $AllowExplicit -and $explicitPluginDir -and -not $ProjectDir -and $Mode -eq "plugin") {
+        Install-ClaudePlugin $explicitPluginDir
+        return
+    }
+
+    $base = Get-PortableAgentBase $TargetAgent $AllowExplicit
     $layout = Get-PortableAgentLayout $TargetAgent $base
 
     Install-InstructionFile $layout.Instructions $TargetAgent
     if ($layout.Skills) { Install-SkillSet $layout.Skills }
+
+    if ($TargetAgent -eq "dsh") {
+        if ($ProjectDir) {
+            Install-DshHookExample (Join-Path $ProjectDir ".dsh\cordis.patch.reforge.yml")
+        } else {
+            Install-DshHookExample (Join-Path $base "cordis.patch.reforge.yml")
+        }
+    }
 }
 
 if ($Agent -eq "all") {
-    foreach ($targetAgent in @("claude","codex","gemini","opencode","codebuddy","cursor","generic")) { Install-PortableAgent $targetAgent }
+    foreach ($targetAgent in @("claude","codex","agy","dsh","gemini","opencode","codebuddy","cursor","generic")) {
+        Install-PortableAgent $targetAgent $false
+    }
 } elseif ($Agent -ne "codex" -or $ProjectDir) {
-    Install-PortableAgent $Agent
+    Install-PortableAgent $Agent $true
 } else {
 if ($Mode -eq "plugin") {
     $stageSource = Join-Path ([IO.Path]::GetTempPath()) "reforge-plugin-source-$PID"

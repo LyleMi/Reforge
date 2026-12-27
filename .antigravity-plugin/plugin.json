@@ -1,0 +1,21 @@
+{
+  "name": "reforge",
+  "version": "0.4.0",
+  "description": "Deterministic structural drift, dataflow, and anti-gaming analysis for Antigravity",
+  "author": {
+    "name": "Reforge contributors",
+    "url": "https://github.com/LyleMi/Reforge"
+  },
+  "homepage": "https://lylemi.github.io/Reforge/",
+  "repository": "https://github.com/LyleMi/Reforge",
+  "license": "Apache-2.0",
+  "keywords": [
+    "refactoring",
+    "codebase",
+    "dataflow",
+    "architecture",
+    "anti-gaming",
+    "evidence",
+    "rust"
+  ]
+}

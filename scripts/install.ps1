@@ -2,6 +2,7 @@
 param(
     [string]$Version,
     [string]$BinDir,
+    [ValidateSet("codex", "claude", "agy", "dsh", "all")][string]$Agent = "codex",
     [switch]$SkipSkill
 )
 
@@ -54,19 +55,33 @@ try {
         Move-Item -Force $stage $Destination
     }
 
+    function Install-SkillForAgent([string]$TargetAgent, [string]$SkillSource) {
+        $agentRoot = switch ($TargetAgent) {
+            "codex" { if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" } }
+            "claude" { if ($env:CLAUDE_HOME) { $env:CLAUDE_HOME } else { Join-Path $HOME ".claude" } }
+            "agy" { if ($env:AGY_CONFIG_HOME) { $env:AGY_CONFIG_HOME } else { Join-Path $HOME ".gemini\config" } }
+            "dsh" { if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME ".dsh" } }
+        }
+        $skillRoot = Join-Path $agentRoot "skills\reforge-analyze"
+        Install-FileAtomic (Join-Path $SkillSource "SKILL.md") (Join-Path $skillRoot "SKILL.md")
+        if ($TargetAgent -eq "codex") {
+            $agents = Join-Path $SkillSource "agents"
+            if (Test-Path $agents -PathType Container) {
+                Get-ChildItem $agents -File | ForEach-Object {
+                    Install-FileAtomic $_.FullName (Join-Path $skillRoot "agents\$($_.Name)")
+                }
+            }
+        }
+    }
+
     Install-FileAtomic $binary (Join-Path $BinDir "reforge.exe")
 
     if (-not $SkipSkill) {
         $skillSource = Join-Path $unpacked "skills\reforge-analyze"
         if (-not (Test-Path (Join-Path $skillSource "SKILL.md") -PathType Leaf)) { throw "Release archive does not contain reforge-analyze" }
-        $codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" }
-        $skillRoot = Join-Path $codexRoot "skills\reforge-analyze"
-        Install-FileAtomic (Join-Path $skillSource "SKILL.md") (Join-Path $skillRoot "SKILL.md")
-        $agents = Join-Path $skillSource "agents"
-        if (Test-Path $agents -PathType Container) {
-            Get-ChildItem $agents -File | ForEach-Object {
-                Install-FileAtomic $_.FullName (Join-Path $skillRoot "agents\$($_.Name)")
-            }
+        $targets = if ($Agent -eq "all") { @("codex", "claude", "agy", "dsh") } else { @($Agent) }
+        foreach ($targetAgent in $targets) {
+            Install-SkillForAgent $targetAgent $skillSource
         }
     }
 
@@ -79,4 +94,3 @@ try {
 } finally {
     if (Test-Path $tempRoot) { Remove-Item -Recurse -Force $tempRoot }
 }
-
