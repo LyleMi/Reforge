@@ -32,9 +32,6 @@ pub struct EffectiveConfig {
 
     /// Zero volatile runtime measurements for reproducible serialized reports.
     pub reproducible: bool,
-
-    /// Progress reporting mode. Auto writes to stderr only when stderr is a TTY.
-    pub progress: ProgressMode,
 }
 
 #[derive(Debug, Clone)]

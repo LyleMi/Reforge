@@ -5,21 +5,20 @@ use crate::model::{
     SubjectKind, ValidationBasis, serialized_rule,
 };
 
-use reforge_schema::{ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW};
-
 #[derive(Clone, Copy)]
-struct RuleSpecSeed {
-    kind: Rule,
-    analysis: &'static str,
-    family: IssueFamily,
-    subject: SubjectKind,
-    observation_source: ObservationSource,
-    languages: &'static [&'static str],
-    measurements: &'static [MetricId],
-    description: &'static str,
+pub(super) struct RuleSpecSeed {
+    pub(super) kind: Rule,
+    pub(super) analysis: &'static str,
+    pub(super) family: IssueFamily,
+    pub(super) subject: SubjectKind,
+    pub(super) observation_source: ObservationSource,
+    pub(super) languages: &'static [&'static str],
+    pub(super) measurements: &'static [MetricId],
+    pub(super) description: &'static str,
 }
 
-include!("manifest/specs.rs");
+mod specs;
+use specs::RULE_SPEC_SEEDS;
 
 static RULE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(|| {
     assert_eq!(
@@ -208,4 +207,5 @@ impl IssueFamily {
     }
 }
 
-include!("manifest/policy.rs");
+#[cfg(test)]
+mod policy;

@@ -235,11 +235,45 @@ fn flush_pending_commit(
 }
 
 fn normalize_git_numstat_path(path: &str) -> String {
-    let path = path
-        .rsplit_once(" => ")
-        .map(|(_, new_path)| new_path)
-        .unwrap_or(path);
-    path.trim_matches(['{', '}']).replace('\\', "/")
+    let resolved = if let Some(open) = path.find('{')
+        && let Some(rel_close) = path[open + 1..].find('}')
+    {
+        let close = open + 1 + rel_close;
+        let inside = &path[open + 1..close];
+        if let Some((_, new_part)) = inside.split_once(" => ") {
+            let prefix = &path[..open];
+            let suffix = &path[close + 1..];
+            collapse_slashes(&format!("{prefix}{new_part}{suffix}"))
+        } else {
+            path.to_string()
+        }
+    } else if let Some((_, new_path)) = path.rsplit_once(" => ") {
+        new_path.to_string()
+    } else {
+        path.to_string()
+    };
+    resolved
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn collapse_slashes(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len());
+    let mut prev_slash = false;
+    for ch in normalized.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+            }
+            prev_slash = true;
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
 }
 
 fn path_in_scan_root(path: &str, scan_relative: &str) -> bool {
@@ -322,5 +356,38 @@ mod tests {
         assert!(!churn.contains_key(&other_b));
 
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn normalizes_git_brace_rename_paths() {
+        assert_eq!(
+            normalize_git_numstat_path("src/{old => new}/lib.rs"),
+            "src/new/lib.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("src/{ => sub}/lib.rs"),
+            "src/sub/lib.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("src/{sub => }/lib.rs"),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("{old => new}/lib.rs"),
+            "new/lib.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("{old => }/lib.rs"),
+            "lib.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("src/{old.rs => new.rs}"),
+            "src/new.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("old/a.rs => new/b.rs"),
+            "new/b.rs"
+        );
+        assert_eq!(normalize_git_numstat_path("src/{id}.ts"), "src/{id}.ts");
     }
 }

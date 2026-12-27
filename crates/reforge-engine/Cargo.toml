@@ -12,6 +12,24 @@ categories.workspace = true
 description = "Execution engine for Reforge Codebase and Dataflow analyses"
 build = "build.rs"
 
+[features]
+default = ["extended-comments"]
+extended-comments = [
+    "dep:tree-sitter-c",
+    "dep:tree-sitter-cpp",
+    "dep:tree-sitter-swift",
+    "dep:tree-sitter-lua",
+    "dep:tree-sitter-scala",
+    "dep:tree-sitter-r",
+    "dep:tree-sitter-html",
+    "dep:tree-sitter-dart",
+    "dep:tree-sitter-css",
+    "dep:tree-sitter-json",
+    "dep:tree-sitter-yaml",
+    "dep:tree-sitter-toml-ng",
+    "dep:tree-sitter-sequel",
+]
+
 [dependencies]
 anyhow.workspace = true
 globset.workspace = true
@@ -23,19 +41,19 @@ serde_json.workspace = true
 sha2.workspace = true
 toml.workspace = true
 tree-sitter.workspace = true
-tree-sitter-c.workspace = true
-tree-sitter-cpp.workspace = true
-tree-sitter-swift.workspace = true
-tree-sitter-lua.workspace = true
-tree-sitter-scala.workspace = true
-tree-sitter-r.workspace = true
-tree-sitter-html.workspace = true
-tree-sitter-dart.workspace = true
-tree-sitter-css.workspace = true
-tree-sitter-json.workspace = true
-tree-sitter-yaml.workspace = true
-tree-sitter-toml-ng.workspace = true
-tree-sitter-sequel.workspace = true
+tree-sitter-c = { workspace = true, optional = true }
+tree-sitter-cpp = { workspace = true, optional = true }
+tree-sitter-swift = { workspace = true, optional = true }
+tree-sitter-lua = { workspace = true, optional = true }
+tree-sitter-scala = { workspace = true, optional = true }
+tree-sitter-r = { workspace = true, optional = true }
+tree-sitter-html = { workspace = true, optional = true }
+tree-sitter-dart = { workspace = true, optional = true }
+tree-sitter-css = { workspace = true, optional = true }
+tree-sitter-json = { workspace = true, optional = true }
+tree-sitter-yaml = { workspace = true, optional = true }
+tree-sitter-toml-ng = { workspace = true, optional = true }
+tree-sitter-sequel = { workspace = true, optional = true }
 tree-sitter-bash.workspace = true
 tree-sitter-c-sharp.workspace = true
 tree-sitter-go.workspace = true

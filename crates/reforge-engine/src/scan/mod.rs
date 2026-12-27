@@ -1,54 +1,61 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
-use ignore::{DirEntry, WalkBuilder};
+use anyhow::Result;
 
 use crate::detectors::dependency_graph::scan_dependency_graph_report;
 use crate::detectors::drift::{ConceptDriftOptions, scan_concept_drift_selected};
 use crate::detectors::manifest::rule_registry;
 use crate::detectors::similarity::{
-    ParsedSourceFile, SimilarFunctionOptions, SimilarFunctionProgress, SimilarityComparisonStats,
-    SourceFile, parse_source_file, scan_parsed_similar_functions_report_with_progress,
+    ParsedSourceFile, SimilarFunctionOptions, SimilarityComparisonStats, SourceFile,
+    scan_parsed_similar_functions_report_with_progress,
 };
-use crate::detectors::structure::{
-    StructureOptions, collect_raw_structure_metrics, is_supported_structure_source,
-};
+use crate::detectors::structure::{StructureOptions, collect_raw_structure_metrics};
 use crate::detectors::unused_functions::{UnusedFunctionOptions, scan_parsed_unused_functions};
-use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::execution::EffectiveConfig;
 use crate::model::{
-    ChurnFileMetric, DependencyGraphSnapshot, DetectedEvidence, DetectedMeasurement,
-    DirectoryRawMetric, FileRawMetric, FlowAnalysisSummary, FunctionRawMetric, MetricId,
-    ParseFailure, ParseFailureReason, RawMetrics, Rule, RunResult, RunStats, RunSummary,
-    SourceFailure, SuppressionSummary, TypeRawMetric,
+    DependencyGraphSnapshot, DetectedEvidence, FlowAnalysisSummary, FunctionRawMetric,
+    ParseFailure, RawMetrics, Rule, RunResult, RunStats, RunSummary, SourceFailure,
+    SuppressionSummary, TypeRawMetric,
 };
 use crate::pathing::display_path;
 
 mod anchors;
+mod asmdef;
 mod churn;
 pub(crate) mod config;
+mod coverage;
 mod detection_control;
 mod ignore_paths;
 mod ignore_policy;
+mod outline;
 mod parse_cache;
 pub(crate) mod paths;
-#[allow(dead_code)]
+mod plan;
 mod progress;
 mod signals;
 mod source;
 mod thresholds;
+mod walk;
 
+pub(crate) use asmdef::is_test_source;
 use churn::collect_churn_metrics;
 use config::{ConfigFile, ConfigSuppression, effective_scan_config_with};
+use coverage::{CoverageProjectionInput, coverage};
 use detection_control::apply_detection_controls;
 pub(crate) use ignore_paths::IgnorePaths;
-use progress::ProgressEvent;
+use plan::{
+    collect_source_scan_plan, collect_source_scan_plan_with, is_supported_source,
+    should_scan_source_file_in_root,
+};
 pub(crate) use progress::{NoopProgress, ProgressSink};
 use signals::ScanSignalContext;
+use walk::{
+    ScanSimilarityProgress, WorkspaceScanOptions, report_scan_start, resolve_scan_root,
+    scan_sources,
+};
 
 const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
@@ -67,6 +74,7 @@ const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     "UserSettings",
     "obj",
 ];
+
 #[derive(Debug, Default)]
 struct WorkspaceIndex {
     ignore_policy_digest: String,
@@ -97,8 +105,9 @@ pub(crate) fn comment_source_paths(root: &Path, args: &EffectiveConfig) -> Resul
     if root.is_file() {
         let base = root.parent().unwrap_or(root);
         let ignores = IgnorePaths::new(&args.filters.ignore_paths)?;
+        let mut asmdef_cache = asmdef::AsmdefCache::new(base);
         return Ok(
-            if should_scan_source_file(root, args)
+            if should_scan_source_file_in_root(root, args, &mut asmdef_cache)
                 && !ignores.matches(root, base)
                 && (args.filters.include_hidden
                     || !root
@@ -111,18 +120,15 @@ pub(crate) fn comment_source_paths(root: &Path, args: &EffectiveConfig) -> Resul
             },
         );
     }
-    let mut paths = collect_source_scan_plan_with(root, args, |path| {
-        is_supported_source(path) || crate::api::comments::supports_comments(path)
-    })?
+    let mut paths = collect_source_scan_plan_with(
+        root,
+        args,
+        |path| is_supported_source(path) || crate::api::comments::supports_comments(path),
+        false,
+    )?
     .source_files;
     paths.sort();
     Ok(paths)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct FileScanOptions {
-    max_file_lines: usize,
-    codebase: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +136,7 @@ pub(crate) struct ExecutionPlan {
     pub codebase: bool,
     pub dataflow: bool,
     pub materialize_flow_ir: bool,
+    pub collect_raw_metrics: bool,
     pub selected_rules: [bool; Rule::ALL.len()],
 }
 
@@ -155,17 +162,19 @@ pub(crate) fn collect_map_snapshot(args: &EffectiveConfig) -> Result<MapSnapshot
     let root = resolve_scan_root(args)?;
     let mut scan = WorkspaceIndex::default();
     let mut progress = NoopProgress;
-    let source_plan = collect_source_scan_plan(&root, args)?;
+    let source_plan = collect_source_scan_plan_with(&root, args, is_supported_source, false)?;
     let plan = ExecutionPlan {
         codebase: true,
         dataflow: false,
         materialize_flow_ir: false,
+        collect_raw_metrics: false,
         selected_rules: [false; Rule::ALL.len()],
     };
     scan_sources(
         source_plan,
         args,
         WorkspaceScanOptions {
+            root: &root,
             execution: plan,
             total_source_files: None,
         },
@@ -294,9 +303,10 @@ fn project_scan_coverage(
         manifest,
         stats: &scan.stats,
         source_files: &scan.codebase_sources,
-        function_count: scan.raw_metrics.functions.len(),
-        type_count: scan.raw_metrics.types.len(),
-        dependency_nodes: scan.dependency_graph.nodes.len(),
+        parsed_sources: &scan.parsed_sources,
+        functions: &scan.raw_metrics.functions,
+        types: &scan.raw_metrics.types,
+        dependency_nodes: &scan.dependency_graph.nodes,
         parse_failures: &scan.parse_failures,
         source_failures: &scan.source_failures,
         unresolved_dependency_edges: scan.unresolved_dependency_edges,
@@ -325,6 +335,7 @@ fn collect_scan_observations(
         source_plan,
         args,
         WorkspaceScanOptions {
+            root,
             execution: plan,
             total_source_files,
         },
@@ -341,15 +352,21 @@ fn collect_scan_observations(
         scan: &mut scan,
     }
     .run()?;
-    merge_structure_raw_metrics(&mut scan.raw_metrics, &scan.parsed_sources);
-    let churn = if plan.codebase {
+    if plan.collect_raw_metrics {
+        merge_structure_raw_metrics(&mut scan.raw_metrics, &scan.parsed_sources);
+    }
+    let churn = if plan.codebase && plan.collect_raw_metrics {
         collect_churn_metrics(root, args, &mut scan.raw_metrics)?
     } else {
         crate::model::ChurnSummary {
             mode: crate::execution::ChurnMode::Off,
             enabled: false,
             status: "disabled".into(),
-            reason: Some("Codebase analysis was not selected".into()),
+            reason: Some(if !plan.codebase {
+                "Codebase analysis was not selected".into()
+            } else {
+                "churn collection skipped when metrics output is not requested".into()
+            }),
             window_days: 0,
             max_commit_lines: 0,
         }
@@ -383,8 +400,6 @@ fn finish_progress(progress: &mut dyn ProgressSink, summary: &RunSummary) {
     progress.finish();
 }
 
-include!("coverage.rs");
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PostScoreControls {
     similar_function_group_count: usize,
@@ -396,7 +411,12 @@ fn apply_post_score_detection_controls(
     root: &Path,
     suppressions: &[ConfigSuppression],
 ) -> Result<PostScoreControls> {
-    let telemetry = apply_detection_controls(&mut scan.detections, root, suppressions)?;
+    let telemetry = apply_detection_controls(
+        &mut scan.detections,
+        &scan.codebase_sources,
+        root,
+        suppressions,
+    )?;
     let similar_function_group_count = scan
         .detections
         .iter()
@@ -431,6 +451,8 @@ fn merge_structure_raw_metrics(raw_metrics: &mut RawMetrics, parsed_sources: &[P
         }
     }
 
+    raw_metrics.functions.clear();
+    raw_metrics.types.clear();
     for metric in by_path.into_values() {
         raw_metrics
             .functions
@@ -461,5 +483,3 @@ fn merge_structure_raw_metrics(raw_metrics: &mut RawMetrics, parsed_sources: &[P
             }));
     }
 }
-
-include!("walk.rs");

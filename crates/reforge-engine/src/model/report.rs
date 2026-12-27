@@ -1,8 +1,6 @@
 use super::*;
 use crate::execution::ChurnMode;
 
-include!("data_flow.rs");
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunSummary {

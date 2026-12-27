@@ -5,10 +5,12 @@ use anyhow::Result;
 use reforge_schema::Report;
 
 mod html;
+mod human;
 mod loading;
 mod sarif;
 
 use html::write_html;
+use human::write_human;
 pub use loading::{ensure_schema_27, load_report};
 use sarif::sarif;
 
@@ -57,8 +59,6 @@ pub fn write_report(mut writer: impl Write, report: &Report, format: OutputForma
     }
     Ok(())
 }
-
-include!("human.rs");
 
 #[cfg(test)]
 mod tests;

@@ -70,8 +70,6 @@ enforce = []
 [codebase]
 preset = "balanced"
 churn = "auto"
-churn-window-days = 90
-max-file-lines = 600
 min-duplicate-file-lines = 20
 
 [dataflow.search]
@@ -151,8 +149,10 @@ min-modules = 3
         self.scope.include_generated |= include_generated;
         self.scope.no_gitignore |= no_gitignore;
         self.scope.exclude_tests |= exclude_tests;
-        if !ignore_paths.is_empty() {
-            self.scope.ignore_paths = ignore_paths.to_vec();
+        for path in ignore_paths {
+            if !self.scope.ignore_paths.contains(path) {
+                self.scope.ignore_paths.push(path.clone());
+            }
         }
     }
 
@@ -323,7 +323,7 @@ mod config;
 pub mod map;
 use config::{parse_enabled, parse_scope, validate_public_keys, validate_suppressions};
 
-use crate::execution::{EffectiveConfig, ProgressMode};
+use crate::execution::EffectiveConfig;
 use crate::model::{DetectedEvidence, IssueFamily, Rule, RunResult};
 use crate::scan::NoopProgress;
 
@@ -352,7 +352,6 @@ impl Config {
     pub(crate) fn effective_config(&self, root: PathBuf, reproducible: bool) -> EffectiveConfig {
         let mut args = EffectiveConfig::defaults_for_path(root);
         args.reproducible = reproducible;
-        args.progress = ProgressMode::Never;
         args.filters.include_hidden = self.scope.include_hidden;
         args.filters.include_generated = self.scope.include_generated;
         args.filters.no_gitignore = self.scope.no_gitignore;
@@ -363,10 +362,12 @@ impl Config {
 }
 
 pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
-    let root = options
-        .root
-        .canonicalize()
-        .with_context(|| format!("failed to resolve analysis root {}", options.root.display()))?;
+    let root = crate::pathing::strip_verbatim_prefix(
+        &options
+            .root
+            .canonicalize()
+            .with_context(|| format!("failed to resolve analysis root {}", options.root.display()))?,
+    );
     let args = options
         .config
         .effective_config(root.clone(), options.reproducible);
@@ -375,6 +376,7 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
         codebase: options.config.enabled.contains(&Analysis::Codebase),
         dataflow: options.config.enabled.contains(&Analysis::Dataflow),
         materialize_flow_ir: options.flow_ir_output.is_some(),
+        collect_raw_metrics: options.metrics_output.is_some(),
         selected_rules: std::array::from_fn(|index| {
             let spec = crate::detectors::manifest::rule_registry()
                 .iter()

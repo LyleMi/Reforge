@@ -1,4 +1,18 @@
-fn coverage_is_downgraded(current: &AnalysisCoverage, previous: &AnalysisCoverage) -> bool {
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, bail};
+
+use crate::{
+    ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW, ANALYSIS_UNITY, AnalysisCoverage, BaselineComparison,
+    BaselineEntry, BaselineState, CoverageLimitation, CoverageStatus, EntityRef, Evidence,
+    IDENTITY_SCHEME, Issue, IssueKind, Report, ReportProvenance, RuleExecution, Subject,
+    SuppressionSummary, canonical_path, content_fingerprint, issue_id,
+};
+
+pub(crate) fn coverage_is_downgraded(
+    current: &AnalysisCoverage,
+    previous: &AnalysisCoverage,
+) -> bool {
     current.status.rank() < previous.status.rank()
         || previous.languages.iter().any(|(language, before)| {
             current
@@ -14,7 +28,7 @@ fn coverage_is_downgraded(current: &AnalysisCoverage, previous: &AnalysisCoverag
         })
 }
 
-fn validate_provenance(
+pub(crate) fn validate_provenance(
     provenance: &ReportProvenance,
     coverage: &BTreeMap<String, AnalysisCoverage>,
 ) -> Result<()> {
@@ -42,7 +56,7 @@ fn validate_provenance(
     Ok(())
 }
 
-fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str) -> Result<()> {
+pub(crate) fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str) -> Result<()> {
     let entry = provenance
         .rules
         .get(rule)
@@ -53,7 +67,7 @@ fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str) -> Result
     Ok(())
 }
 
-fn comparison_entry(
+pub(crate) fn comparison_entry(
     current: &Report,
     baseline: &Report,
     issue: &Issue,
@@ -121,23 +135,32 @@ fn coverage_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
                     _ => false,
                 }
             }) => None,
-        (Some(current), Some(baseline)) if fully_observed(current) && fully_observed(baseline)
-            && current.rules.keys().eq(baseline.rules.keys())
-            && current.rules.iter().all(|(rule, now)| {
-                let before = &baseline.rules[rule];
-                now.enabled_source == before.enabled_source
-                    && now.maturity == before.maturity
-            }) => None,
+        (Some(current), Some(baseline))
+            if fully_observed(current)
+                && fully_observed(baseline)
+                && current.rules.keys().eq(baseline.rules.keys())
+                && current
+                    .rules
+                    .iter()
+                    .all(|(rule, now)| comparable_rule_coverage(now, &baseline.rules[rule])) =>
+        {
+            None
+        }
         (Some(_), Some(_)) => Some("coverage_changed".into()),
         _ => Some("analysis_not_evaluated".into()),
     }
 }
 
 fn comparable_rule_coverage(current: &RuleExecution, baseline: &RuleExecution) -> bool {
-    matches!(current.status, CoverageStatus::Observed | CoverageStatus::NotApplicable)
-        && matches!(baseline.status, CoverageStatus::Observed | CoverageStatus::NotApplicable)
-        && current.limitations.is_empty() && baseline.limitations.is_empty()
-        && current.enabled_source == baseline.enabled_source && current.maturity == baseline.maturity
+    current.status == baseline.status
+        && matches!(
+            current.status,
+            CoverageStatus::Observed | CoverageStatus::NotApplicable
+        )
+        && current.limitations.is_empty()
+        && baseline.limitations.is_empty()
+        && current.enabled_source == baseline.enabled_source
+        && current.maturity == baseline.maturity
 }
 
 // Inventory and observation counts naturally change when code is added or
@@ -178,12 +201,89 @@ fn rule_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
     None
 }
 
-fn validate_coverage(coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>) -> Result<()> {
+pub(crate) fn validate_coverage(
+    coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>,
+) -> Result<()> {
     for (analysis, coverage) in coverage_by_analysis {
         validate_analysis_name(analysis)?;
+        if coverage.status == CoverageStatus::Observed && !coverage.limitations.is_empty() {
+            bail!(
+                "coverage for analysis `{analysis}` cannot be observed with non-empty limitations"
+            );
+        }
         validate_language_coverage(coverage)?;
         validate_rule_coverage(coverage)?;
         validate_limitations(&coverage.limitations)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_suppression(suppression: &SuppressionSummary) -> Result<()> {
+    let mut total: usize = 0;
+    for (rule, count) in &suppression.by_rule {
+        validate_namespace("suppression rule", rule)?;
+        total = total.saturating_add(*count);
+    }
+    if suppression.evidence_count != total {
+        bail!(
+            "suppression summary evidence_count ({}) does not match sum of by_rule ({total})",
+            suppression.evidence_count
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_baseline_comparison(
+    comparison: &Option<BaselineComparison>,
+    issues: &[Issue],
+) -> Result<()> {
+    let Some(comparison) = comparison else {
+        return Ok(());
+    };
+    let present = issues
+        .iter()
+        .map(|issue| issue.id.as_str())
+        .collect::<BTreeSet<_>>();
+    for issue_id in &present {
+        if !comparison.issues.contains_key(*issue_id) {
+            bail!("baseline comparison is missing entry for present issue {issue_id}");
+        }
+    }
+    for (id, entry) in &comparison.issues {
+        validate_baseline_entry(id, entry, present.contains(id.as_str()))?;
+    }
+    Ok(())
+}
+
+fn validate_baseline_entry(id: &str, entry: &BaselineEntry, is_present: bool) -> Result<()> {
+    if !id.starts_with("ri7-") {
+        bail!("baseline comparison entry `{id}` is not a schema 27 issue ID");
+    }
+    if is_present && entry.state == BaselineState::Absent {
+        bail!("present issue {id} cannot have baseline state `absent`");
+    }
+    if !is_present && !matches!(entry.state, BaselineState::Absent | BaselineState::Unknown) {
+        bail!(
+            "absent issue {id} cannot have baseline state `{:?}`",
+            entry.state
+        );
+    }
+    validate_baseline_reason(id, entry)
+}
+
+fn validate_baseline_reason(id: &str, entry: &BaselineEntry) -> Result<()> {
+    let has_reason = entry
+        .reason
+        .as_deref()
+        .is_some_and(|reason| !reason.trim().is_empty());
+    if entry.state == BaselineState::Unknown && !has_reason {
+        bail!("unknown baseline state for issue {id} must include a non-empty reason");
+    }
+    if entry.state != BaselineState::Unknown && entry.reason.is_some() {
+        bail!(
+            "non-unknown baseline state `{:?}` for issue {id} must not include a reason",
+            entry.state
+        );
     }
     Ok(())
 }
@@ -200,9 +300,19 @@ fn validate_analysis_name(analysis: &str) -> Result<()> {
 }
 
 fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
-    for language in coverage.languages.values() {
+    for (language_name, language) in &coverage.languages {
+        if language.status == CoverageStatus::Observed && !language.limitations.is_empty() {
+            bail!(
+                "language coverage for `{language_name}` cannot be observed with non-empty limitations"
+            );
+        }
         for (capability, receipt) in &language.capabilities {
             validate_code("coverage capability", capability)?;
+            if receipt.status == CoverageStatus::Observed && !receipt.limitations.is_empty() {
+                bail!(
+                    "capability coverage for `{language_name}.{capability}` cannot be observed with non-empty limitations"
+                );
+            }
             validate_limitations(&receipt.limitations)?;
         }
         validate_limitations(&language.limitations)?;
@@ -213,6 +323,9 @@ fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
 fn validate_rule_coverage(coverage: &AnalysisCoverage) -> Result<()> {
     for (rule, execution) in &coverage.rules {
         validate_namespace("coverage rule", rule)?;
+        if execution.status == CoverageStatus::Observed && !execution.limitations.is_empty() {
+            bail!("rule coverage for `{rule}` cannot be observed with non-empty limitations");
+        }
         if !matches!(
             execution.maturity.as_str(),
             "experimental" | "preview" | "stable"
@@ -246,7 +359,7 @@ fn validate_limitations(limitations: &[CoverageLimitation]) -> Result<()> {
     Ok(())
 }
 
-fn validate_issues(
+pub(crate) fn validate_issues(
     issues: &[Issue],
     coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>,
 ) -> Result<()> {
@@ -348,119 +461,28 @@ fn validate_issue_evidence(
     if !evidence_ids.insert(evidence.id.clone()) {
         bail!("duplicate evidence ID {}", evidence.id);
     }
+    for measurement in &evidence.measurements {
+        if !measurement.value.is_finite() {
+            bail!(
+                "evidence {} measurement `{}` has non-finite value",
+                evidence.id,
+                measurement.name
+            );
+        }
+        if let Some(threshold) = measurement.threshold
+            && !threshold.is_finite()
+        {
+            bail!(
+                "evidence {} measurement `{}` has non-finite threshold",
+                evidence.id,
+                measurement.name
+            );
+        }
+    }
     Ok(())
 }
 
-pub fn issue_id(family: &str, subject: &Subject) -> String {
-    stable_id("ri7", [family, &subject.identity()])
-}
-
-pub fn evidence_id(rule: &str, semantic_anchor: &str) -> String {
-    stable_id("re7", [rule, semantic_anchor])
-}
-
-pub fn content_fingerprint(issue: &Issue) -> String {
-    let mut digest = Sha256::new();
-    let kind = match issue.kind {
-        IssueKind::Advisory => "advisory",
-        IssueKind::Policy => "policy",
-    };
-    for part in [kind, &issue.analysis, &issue.family, &issue.subject.identity()] {
-        hash_part(&mut digest, part);
-    }
-    for evidence in &issue.evidence {
-        hash_part(&mut digest, &evidence.id);
-        let mut measurements = evidence.measurements.iter().collect::<Vec<_>>();
-        measurements.sort_by(|left, right| {
-            left.name
-                .cmp(&right.name)
-                .then(left.unit.cmp(&right.unit))
-                .then(left.value.total_cmp(&right.value))
-                .then_with(|| {
-                    left.threshold
-                        .unwrap_or(f64::NAN)
-                        .total_cmp(&right.threshold.unwrap_or(f64::NAN))
-                })
-        });
-        for measurement in measurements {
-            hash_part(
-                &mut digest,
-                &format!(
-                    "measurement:{}:{}:{}:{}",
-                    measurement.name,
-                    measurement.value,
-                    measurement
-                        .threshold
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                    measurement.unit
-                ),
-            );
-        }
-        if let Some(witness) = &evidence.witness {
-            hash_part(
-                &mut digest,
-                &format!(
-                    "flow:{}:{}:{}:{}:{}:{}",
-                    canonical_path(&witness.source.path),
-                    witness.source.symbol,
-                    canonical_path(&witness.sink.path),
-                    witness.sink.symbol,
-                    witness.function_hops,
-                    witness.module_hops
-                ),
-            );
-            for step in &witness.ordered_steps {
-                hash_part(
-                    &mut digest,
-                    &format!(
-                        "step:{}:{}:{}:{:?}",
-                        canonical_path(&step.path),
-                        step.symbol,
-                        step.operation,
-                        step.resolution
-                    ),
-                );
-            }
-        }
-    }
-    finish_id("rc7", digest)
-}
-
-fn stable_id(prefix: &str, parts: impl IntoIterator<Item = impl AsRef<str>>) -> String {
-    let mut digest = Sha256::new();
-    for part in parts {
-        hash_part(&mut digest, part.as_ref());
-    }
-    finish_id(prefix, digest)
-}
-
-fn hash_part(digest: &mut Sha256, part: &str) {
-    digest.update(part.as_bytes());
-    digest.update([0]);
-}
-
-fn finish_id(prefix: &str, digest: Sha256) -> String {
-    let hash = hex::encode(digest.finalize());
-    format!("{prefix}-{}", &hash[..20])
-}
-
-fn canonical_path(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let mut parts = Vec::new();
-    for part in normalized.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    parts.join("/")
-}
-
-fn validate_namespace(label: &str, value: &str) -> Result<()> {
+pub(crate) fn validate_namespace(label: &str, value: &str) -> Result<()> {
     if value.split_once('.').is_none_or(|(namespace, name)| {
         namespace.is_empty() || name.is_empty() || value.chars().any(char::is_whitespace)
     }) {

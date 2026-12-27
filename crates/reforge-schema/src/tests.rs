@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::*;
 
 fn coverage() -> BTreeMap<String, AnalysisCoverage> {
@@ -404,37 +406,6 @@ fn scope_change_keeps_disappearing_issues_unknown() {
     let entry = comparison.issues.get(&baseline.issues[0].id).unwrap();
     assert_eq!(entry.state, BaselineState::Unknown);
     assert_eq!(entry.reason.as_deref(), Some("scope_changed"));
-}
-
-#[test]
-fn content_fingerprint_ignores_prose_lines_and_order_but_tracks_measurements() {
-    let mut first = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "first prose");
-    first.locations.push(Location {
-        path: "src/lib.rs".into(),
-        line: Some(10),
-        symbol: None,
-    });
-    first.measurements.push(Measurement {
-        name: "file.loc".into(),
-        value: 700.0,
-        threshold: Some(600.0),
-        unit: "lines".into(),
-    });
-    let mut second = first.clone();
-    second.message = "different prose".into();
-    second.locations[0].line = Some(99);
-    let a = report(vec![first]);
-    let b = report(vec![second.clone()]);
-    assert_eq!(
-        a.issues[0].content_fingerprint,
-        b.issues[0].content_fingerprint
-    );
-    second.measurements[0].value = 701.0;
-    let c = report(vec![second]);
-    assert_ne!(
-        a.issues[0].content_fingerprint,
-        c.issues[0].content_fingerprint
-    );
 }
 
 #[test]

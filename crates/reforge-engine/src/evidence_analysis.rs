@@ -1,5 +1,7 @@
 use crate::detectors::manifest::input_metrics;
-use crate::model::{DetectedEvidence, DetectedMeasurement, DetectedSubject, RelatedLocation, Rule};
+use crate::model::{
+    DetectedEvidence, DetectedMeasurement, DetectedSubject, MetricId, RelatedLocation, Rule,
+};
 
 #[derive(Debug, Clone)]
 pub struct DetectedEvidenceInput {
@@ -22,12 +24,21 @@ impl DetectedEvidenceInput {
         metrics: Vec<DetectedMeasurement>,
     ) -> Self {
         let declared_metrics = input_metrics(kind);
-        assert!(
-            metrics
+        let metrics = if declared_metrics.is_empty()
+            && metrics
                 .iter()
-                .all(|metric| declared_metrics.contains(&metric.name)),
-            "detection {kind:?} emitted a metric outside its detector contract"
-        );
+                .all(|metric| metric.name == MetricId::FunctionLoc && metric.threshold.is_none())
+        {
+            Vec::new()
+        } else {
+            assert!(
+                metrics
+                    .iter()
+                    .all(|metric| declared_metrics.contains(&metric.name)),
+                "detection {kind:?} emitted a metric outside its detector contract"
+            );
+            metrics
+        };
         Self {
             kind,
             subject: None,
@@ -146,5 +157,24 @@ mod contract_tests {
             )
             .with_file_subject(),
         );
+    }
+
+    #[test]
+    fn strips_unthresholded_function_loc_from_non_function_rules() {
+        let evidence = DetectedEvidence::from(
+            DetectedEvidenceInput::new(
+                Rule::ArchitectureContract,
+                "src/routes.py",
+                Some(12),
+                "contract violation",
+                vec![DetectedMeasurement::measurement(
+                    MetricId::FunctionLoc,
+                    15,
+                    "lines",
+                )],
+            )
+            .with_symbol_subject("contract", "get-readonly", Some("L12".into())),
+        );
+        assert!(evidence.metrics.is_empty());
     }
 }

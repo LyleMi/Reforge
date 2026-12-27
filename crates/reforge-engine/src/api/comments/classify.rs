@@ -48,7 +48,28 @@ const PROTECTION_MARKERS: &[(&str, &[&str])] = &[
             "eslint",
             "prettier",
             "tslint",
-            "@",
+            "@ts-",
+            "@eslint",
+            "@generated",
+            "@license",
+            "@nolint",
+            "@noinspection",
+            "@suppresswarnings",
+            "@flow",
+            "@noflow",
+            "@jsx",
+            "@preserve",
+            "@jsdoc",
+            "@jest-environment",
+            "@vitest-environment",
+            "@webpack",
+            "@vite",
+            "@istanbul",
+            "@c8",
+            "@v8",
+            "@deprecated",
+            "@override",
+            "@coverage",
             "istanbul",
             "c8 ",
             "v8 ignore",
@@ -163,4 +184,35 @@ fn possible_code(line: &str) -> bool {
     .iter()
     .any(|prefix| line.starts_with(prefix))
         && (line.ends_with(';') || line.ends_with('{') || line.ends_with('}'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_addresses_are_not_treated_as_tool_directives() {
+        assert!(protections(CommentKind::Line, "// contact alice@example.com for details").is_empty());
+        assert!(protections(CommentKind::Line, "// owned by team@company.org").is_empty());
+    }
+
+    #[test]
+    fn specific_at_tool_directives_remain_protected() {
+        for comment in [
+            "// @ts-ignore",
+            "// @ts-expect-error legacy type",
+            "// @eslint-disable-next-line",
+            "// @generated",
+            "// @license Apache-2.0",
+            "// @nolint",
+            "// @noinspection ALL",
+            "// @SuppressWarnings(\"unchecked\")",
+        ] {
+            let reasons = protections(CommentKind::Line, comment);
+            assert!(
+                reasons.iter().any(|reason| reason == "tool_directive"),
+                "expected tool_directive protection for `{comment}`, got {reasons:?}"
+            );
+        }
+    }
 }

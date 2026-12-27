@@ -4,8 +4,9 @@ use super::*;
 pub(super) fn selected_detections<'a>(
     run: &'a RunResult,
     config: &Config,
-) -> BTreeMap<String, &'a DetectedEvidence> {
-    run.detected_evidence
+) -> Vec<&'a DetectedEvidence> {
+    let mut selected = run
+        .detected_evidence
         .iter()
         .filter(|detection| {
             if !owner_selected(&config.enabled, detection.kind) {
@@ -17,54 +18,63 @@ pub(super) fn selected_detections<'a>(
                 .expect("detected rule is registered");
             config.rule_enabled(&rule.rule, rule.default_enabled)
         })
-        .map(|detection| {
-            (
-                format!(
-                    "{}\0{}",
-                    unified_rule(detection.kind),
-                    detection.semantic_anchor
-                ),
-                detection,
-            )
-        })
-        .collect()
+        .collect::<Vec<_>>();
+    selected.sort_by(|left, right| {
+        unified_rule(left.kind)
+            .cmp(&unified_rule(right.kind))
+            .then(left.semantic_anchor.cmp(&right.semantic_anchor))
+            .then(left.path.cmp(&right.path))
+            .then(left.line.cmp(&right.line))
+            .then(left.message.cmp(&right.message))
+    });
+    selected
 }
 
-pub(super) fn aggregate_issues(
-    detections: &BTreeMap<String, &DetectedEvidence>,
-    config: &Config,
-) -> Vec<Issue> {
+pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config) -> Vec<Issue> {
+    let ordered = sort_detections(detections);
+    let lines_by_anchor = collect_colliding_lines(&ordered);
+    let mut seen_rule_anchors = BTreeMap::<(String, String), usize>::new();
     let mut grouped = BTreeMap::<
-        (reforge_schema::IssueKind, String, Subject),
-        (String, IssueFamily, Vec<Evidence>),
+        (String, Subject),
+        (reforge_schema::IssueKind, String, IssueFamily, Vec<Evidence>),
     >::new();
 
-    for detection in detections.values().copied() {
+    for detection in ordered {
         let definition = rule_definition(detection.kind);
-        let family = definition.family;
-        let subject = candidate_subject(detection).canonicalized();
+        let subject_anchor = disambiguate_anchor_by_line(
+            &detection.semantic_anchor,
+            detection.line,
+            &lines_by_anchor,
+        );
+        let evidence_anchor = next_unique_anchor(
+            &definition.rule,
+            &subject_anchor,
+            &mut seen_rule_anchors,
+        );
+        let subject = candidate_subject(detection, &subject_anchor).canonicalized();
         let kind = if config.rule_enforced(&definition.rule) {
             reforge_schema::IssueKind::Policy
         } else {
             reforge_schema::IssueKind::Advisory
         };
-        grouped
-            .entry((kind, family, subject))
-            .or_insert_with(|| {
-                (
-                    crate::detectors::manifest::analysis_name(detection.kind).into(),
-                    definition.issue_family,
-                    Vec::new(),
-                )
-            })
-            .2
-            .push(convert_evidence(detection));
+        let entry = grouped.entry((definition.family, subject)).or_insert_with(|| {
+            (
+                kind,
+                crate::detectors::manifest::analysis_name(detection.kind).into(),
+                definition.issue_family,
+                Vec::new(),
+            )
+        });
+        if kind == reforge_schema::IssueKind::Policy {
+            entry.0 = reforge_schema::IssueKind::Policy;
+        }
+        entry.3.push(convert_evidence(detection, &evidence_anchor));
     }
 
     grouped
         .into_iter()
         .map(
-            |((kind, family, subject), (analysis, issue_family, evidence))| {
+            |((family, subject), (kind, analysis, issue_family, evidence))| {
                 let title = format!("{}: {}", issue_family.title(), subject.display_name());
                 Issue::new(reforge_schema::IssueInput {
                     kind,
@@ -80,29 +90,94 @@ pub(super) fn aggregate_issues(
         .collect()
 }
 
-fn candidate_subject(detection: &DetectedEvidence) -> Subject {
+fn sort_detections<'a>(detections: &[&'a DetectedEvidence]) -> Vec<&'a DetectedEvidence> {
+    let mut ordered = detections.to_vec();
+    ordered.sort_by(|left, right| {
+        unified_rule(left.kind)
+            .cmp(&unified_rule(right.kind))
+            .then(left.semantic_anchor.cmp(&right.semantic_anchor))
+            .then(left.path.cmp(&right.path))
+            .then(left.line.cmp(&right.line))
+            .then(left.message.cmp(&right.message))
+    });
+    ordered
+}
+
+fn collect_colliding_lines<'a>(
+    ordered: &[&'a DetectedEvidence],
+) -> BTreeMap<&'a str, BTreeSet<Option<usize>>> {
+    let mut rule_anchor_counts = BTreeMap::<(Rule, &str), usize>::new();
+    for detection in ordered {
+        *rule_anchor_counts
+            .entry((detection.kind, detection.semantic_anchor.as_str()))
+            .or_insert(0) += 1;
+    }
+    let colliding = rule_anchor_counts
+        .into_iter()
+        .filter_map(|((_, anchor), count)| (count > 1).then_some(anchor))
+        .collect::<BTreeSet<_>>();
+    let mut lines_by_anchor = BTreeMap::<&str, BTreeSet<Option<usize>>>::new();
+    for detection in ordered {
+        if colliding.contains(detection.semantic_anchor.as_str()) {
+            lines_by_anchor
+                .entry(detection.semantic_anchor.as_str())
+                .or_default()
+                .insert(detection.line);
+        }
+    }
+    lines_by_anchor
+}
+
+fn next_unique_anchor(
+    rule: &str,
+    base_anchor: &str,
+    seen: &mut BTreeMap<(String, String), usize>,
+) -> String {
+    let count = seen
+        .entry((rule.to_string(), base_anchor.to_string()))
+        .or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        base_anchor.to_string()
+    } else {
+        format!("{base_anchor}~{count}")
+    }
+}
+
+fn disambiguate_anchor_by_line(
+    base_anchor: &str,
+    line: Option<usize>,
+    lines_by_anchor: &BTreeMap<&str, BTreeSet<Option<usize>>>,
+) -> String {
+    let Some(lines) = lines_by_anchor.get(base_anchor) else {
+        return base_anchor.to_string();
+    };
+    if lines.len() <= 1 {
+        return base_anchor.to_string();
+    }
+    let ordinal = lines
+        .iter()
+        .position(|candidate| *candidate == line)
+        .map(|idx| idx + 1)
+        .unwrap_or(1);
+    format!("{base_anchor}#{ordinal}")
+}
+
+fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
     match &detection.subject {
         crate::model::DetectedSubject::Repository => Subject::Repository,
         crate::model::DetectedSubject::Directory if is_repository_root(&detection.path) => {
             Subject::Repository
         }
         crate::model::DetectedSubject::Directory => Subject::Directory {
-            entity: reforge_schema::EntityRef::new(
-                detection.semantic_anchor.clone(),
-                detection.path.clone(),
-                None,
-            ),
+            entity: reforge_schema::EntityRef::new(anchor, detection.path.clone(), None),
         },
         crate::model::DetectedSubject::File => Subject::File {
-            entity: reforge_schema::EntityRef::new(
-                detection.semantic_anchor.clone(),
-                detection.path.clone(),
-                None,
-            ),
+            entity: reforge_schema::EntityRef::new(anchor, detection.path.clone(), None),
         },
         crate::model::DetectedSubject::Symbol { name, .. } => Subject::Symbol {
             entity: reforge_schema::EntityRef::new(
-                detection.semantic_anchor.clone(),
+                anchor,
                 detection.path.clone(),
                 Some(name.clone()),
             ),
@@ -128,7 +203,7 @@ fn candidate_subject(detection: &DetectedEvidence) -> Subject {
                 .collect::<Vec<_>>();
             if members.is_empty() {
                 members.push(reforge_schema::EntityRef::new(
-                    detection.semantic_anchor.clone(),
+                    anchor,
                     detection.path.clone(),
                     None,
                 ));
@@ -144,9 +219,9 @@ fn is_repository_root(path: &str) -> bool {
         .all(|component| matches!(component, std::path::Component::CurDir))
 }
 
-fn convert_evidence(detection: &DetectedEvidence) -> Evidence {
+fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
     let rule = unified_rule(detection.kind);
-    let mut evidence = Evidence::new(rule, &detection.semantic_anchor, &detection.message);
+    let mut evidence = Evidence::new(rule, anchor, &detection.message);
     evidence.measurements = detection
         .metrics
         .iter()

@@ -6,9 +6,10 @@ use std::process::Command;
 /// Configuration, policy, and dirty-state provenance are intentionally not
 /// part of the analyzer model.
 pub(crate) fn git_revision(root: &Path) -> Option<String> {
+    let root = crate::pathing::strip_verbatim_prefix(root);
     Command::new("git")
         .args(["rev-parse", "HEAD"])
-        .current_dir(root)
+        .current_dir(&root)
         .output()
         .ok()
         .filter(|output| output.status.success())

@@ -102,12 +102,13 @@ pub struct FileHotspotEntry {
 }
 
 pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
-    let root = options
-        .root
-        .canonicalize()
-        .with_context(|| format!("failed to resolve map root {}", options.root.display()))?;
-    let args = options.config.effective_config(root, false);
-
+    let root = crate::pathing::strip_verbatim_prefix(
+        &options
+            .root
+            .canonicalize()
+            .with_context(|| format!("failed to resolve map root {}", options.root.display()))?,
+    );
+    let args = options.config.effective_config(root, true);
     let snapshot = collect_map_snapshot(&args)?;
     let facts = extract_workspace_facts(
         &args.path,
@@ -120,32 +121,9 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
     let unused_cli_flags = summarize_unused_flags(&facts);
     let vocabularies = summarize_vocabularies(&facts);
     let constant_conflicts = summarize_constant_conflicts(&facts);
-
-    let mut dependency_hubs = snapshot
-        .dependency_graph
-        .nodes
-        .iter()
-        .filter(|node| node.fan_in + node.fan_out >= 3)
-        .map(|node| DependencyHubEntry {
-            path: node.path.clone(),
-            fan_in: node.fan_in,
-            fan_out: node.fan_out,
-        })
-        .collect::<Vec<_>>();
-    dependency_hubs.sort_by(|left, right| {
-        (right.fan_in + right.fan_out)
-            .cmp(&(left.fan_in + left.fan_out))
-            .then(left.path.cmp(&right.path))
-    });
-    dependency_hubs.truncate(15);
-
-    let largest_files = snapshot
-        .file_locs
-        .into_iter()
-        .take(15)
-        .map(|(path, loc)| FileHotspotEntry { path, loc })
-        .collect::<Vec<_>>();
-
+    let dependency_hubs = summarize_dependency_hubs(&snapshot.dependency_graph.nodes);
+    let dependency_cycles = normalize_dependency_cycles(snapshot.dependency_cycles);
+    let largest_files = summarize_largest_files(snapshot.file_locs);
     let summary = MapSummary {
         scanned_files: snapshot.codebase_sources.len(),
         resource_count: resources.len(),
@@ -156,7 +134,7 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
         unused_cli_flag_count: unused_cli_flags.len(),
         overlapping_vocabulary_count: vocabularies.len(),
         constant_conflict_count: constant_conflicts.len(),
-        dependency_cycle_count: snapshot.dependency_cycles.len(),
+        dependency_cycle_count: dependency_cycles.len(),
     };
 
     Ok(WorkspaceMap {
@@ -166,10 +144,67 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
         unused_cli_flags,
         vocabularies,
         constant_conflicts,
-        dependency_cycles: snapshot.dependency_cycles,
+        dependency_cycles,
         dependency_hubs,
         largest_files,
     })
+}
+
+fn summarize_dependency_hubs(nodes: &[crate::model::DependencyGraphNode]) -> Vec<DependencyHubEntry> {
+    let mut hubs = nodes
+        .iter()
+        .filter(|node| node.fan_in + node.fan_out >= 3)
+        .map(|node| DependencyHubEntry {
+            path: normalize_map_path(&node.path),
+            fan_in: node.fan_in,
+            fan_out: node.fan_out,
+        })
+        .collect::<Vec<_>>();
+    hubs.sort_by(|left, right| {
+        (right.fan_in + right.fan_out)
+            .cmp(&(left.fan_in + left.fan_out))
+            .then(left.path.cmp(&right.path))
+    });
+    hubs.truncate(15);
+    hubs
+}
+
+fn normalize_dependency_cycles(cycles: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    let mut normalized = cycles
+        .into_iter()
+        .map(|cycle| {
+            cycle
+                .into_iter()
+                .map(|path| normalize_map_path(&path))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn summarize_largest_files(file_locs: Vec<(String, usize)>) -> Vec<FileHotspotEntry> {
+    let mut files = file_locs
+        .into_iter()
+        .map(|(path, loc)| FileHotspotEntry {
+            path: normalize_map_path(&path),
+            loc,
+        })
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| right.loc.cmp(&left.loc).then(left.path.cmp(&right.path)));
+    files.truncate(15);
+    files
+}
+
+fn normalize_map_path(path: &str) -> String {
+    let normalized = crate::pathing::normalize_path_text(path);
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .to_string()
 }
 
 fn summarize_resources(accesses: &[ResourceAccess]) -> Vec<ResourceMapEntry> {
@@ -180,10 +215,10 @@ fn summarize_resources(accesses: &[ResourceAccess]) -> Vec<ResourceMapEntry> {
             .or_insert_with(|| (access.kind, BTreeSet::new(), BTreeSet::new()));
         match access.access {
             AccessMode::Write => {
-                entry.1.insert(access.path.clone());
+                entry.1.insert(normalize_map_path(&access.path));
             }
             AccessMode::Read => {
-                entry.2.insert(access.path.clone());
+                entry.2.insert(normalize_map_path(&access.path));
             }
         }
     }
@@ -247,6 +282,9 @@ fn summarize_boundaries(entries: &[BoundaryEntry]) -> Vec<BoundaryMapEntry> {
             .is_empty()
             .cmp(&right.flags.is_empty())
             .then(left.location.cmp(&right.location))
+            .then(left.method.cmp(&right.method))
+            .then(left.route.cmp(&right.route))
+            .then(left.handler.cmp(&right.handler))
     });
     rows
 }
@@ -278,7 +316,7 @@ fn boundary_map_row(entry: &BoundaryEntry, dominant_guards: &[String]) -> Bounda
         method: entry.method.as_str().to_string(),
         route: entry.route_path.clone(),
         handler: entry.handler_name.clone(),
-        location: format!("{}:{}", entry.path, entry.line),
+        location: format!("{}:{}", normalize_map_path(&entry.path), entry.line),
         guards: entry.guards.iter().cloned().collect(),
         writes,
         flags,
@@ -286,15 +324,21 @@ fn boundary_map_row(entry: &BoundaryEntry, dominant_guards: &[String]) -> Bounda
 }
 
 fn summarize_unused_flags(facts: &WorkspaceFacts) -> Vec<UnusedFlagEntry> {
-    facts
+    let mut flags = facts
         .cli_flags
         .iter()
         .filter(|flag| is_cli_flag_unused(flag, &facts.identifier_counts))
         .map(|flag| UnusedFlagEntry {
             flag: flag.raw_flag.clone(),
-            location: format!("{}:{}", flag.path, flag.line),
+            location: format!("{}:{}", normalize_map_path(&flag.path), flag.line),
         })
-        .collect()
+        .collect::<Vec<_>>();
+    flags.sort_by(|left, right| {
+        left.location
+            .cmp(&right.location)
+            .then(left.flag.cmp(&right.flag))
+    });
+    flags
 }
 
 fn summarize_vocabularies(facts: &WorkspaceFacts) -> Vec<VocabularyClusterEntry> {
@@ -307,32 +351,35 @@ fn summarize_vocabularies(facts: &WorkspaceFacts) -> Vec<VocabularyClusterEntry>
             } else {
                 common.into_iter().take(8).collect()
             };
+            let mut locations = members
+                .iter()
+                .map(|m| format!("{}:{} ({})", normalize_map_path(&m.path), m.line, m.name))
+                .collect::<Vec<_>>();
+            locations.sort();
             VocabularyClusterEntry {
                 shared_tokens,
-                locations: members
-                    .iter()
-                    .map(|m| format!("{}:{} ({})", m.path, m.line, m.name))
-                    .collect(),
+                locations,
             }
         })
         .collect()
 }
 
 fn summarize_constant_conflicts(facts: &WorkspaceFacts) -> Vec<ConstantConflictEntry> {
-    let mut by_name = BTreeMap::<&str, Vec<(&str, usize, &str)>>::new();
+    let mut by_name = BTreeMap::<&str, Vec<(String, usize, &str)>>::new();
     for constant in &facts.constants {
         by_name.entry(constant.name.as_str()).or_default().push((
-            constant.path.as_str(),
+            normalize_map_path(&constant.path),
             constant.line,
             constant.value.as_str(),
         ));
     }
     by_name
         .into_iter()
-        .filter_map(|(name, occurrences)| {
+        .filter_map(|(name, mut occurrences)| {
+            occurrences.sort();
             let distinct_files = occurrences
                 .iter()
-                .map(|(path, _, _)| *path)
+                .map(|(path, _, _)| path.as_str())
                 .collect::<BTreeSet<_>>();
             let distinct_vals = occurrences
                 .iter()
@@ -350,4 +397,61 @@ fn summarize_constant_conflicts(facts: &WorkspaceFacts) -> Vec<ConstantConflictE
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn build_map_emits_reproducible_normalized_paths_across_checkouts() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mk_checkout = || {
+            let dir = std::env::temp_dir().join(format!(
+                "reforge-map-repro-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("domain")).unwrap();
+            std::fs::create_dir_all(dir.join("routes")).unwrap();
+            std::fs::write(
+                dir.join("domain/tasks.py"),
+                "DEFAULT_TIMEOUT = 30\ndef save(cur):\n    cur.execute('UPDATE tasks SET status = 1')\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("routes/tasks.py"),
+                "DEFAULT_TIMEOUT = 60\n@router.get('/tasks')\ndef run(cur):\n    cur.execute('UPDATE tasks SET status = 2')\n",
+            )
+            .unwrap();
+            dir
+        };
+
+        let first_dir = mk_checkout();
+        let second_dir = mk_checkout();
+
+        let first = build_map(&MapOptions {
+            root: first_dir.clone(),
+            config: Config::defaults(),
+        })
+        .unwrap();
+        let second = build_map(&MapOptions {
+            root: second_dir.clone(),
+            config: Config::defaults(),
+        })
+        .unwrap();
+
+        let first_json = serde_json::to_string_pretty(&first).unwrap();
+        let second_json = serde_json::to_string_pretty(&second).unwrap();
+        assert_eq!(first_json, second_json);
+        assert!(!first_json.contains(r"\\?\"));
+        assert!(!first_json.contains('\\'));
+        assert!(first_json.contains("domain/tasks.py"));
+        assert!(first_json.contains("routes/tasks.py"));
+
+        let _ = std::fs::remove_dir_all(first_dir);
+        let _ = std::fs::remove_dir_all(second_dir);
+    }
 }
