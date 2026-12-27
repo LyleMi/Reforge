@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-use crate::io::{read_json, short_digest, write_json};
+use crate::io::{packet_digest, read_json, short_digest, site_id, write_json};
 use crate::model::{CandidateSite, PacketSite, ReviewPacket};
 use crate::validation::validate_packet;
 
@@ -50,18 +50,4 @@ fn packet_site(site: CandidateSite) -> Result<PacketSite> {
         unsupported_expected: site.unsupported_expected,
         summary: site.summary,
     })
-}
-
-pub(crate) fn packet_digest(sites: &[PacketSite]) -> Result<String> {
-    Ok(short_digest("packet", &serde_json::to_string(sites)?))
-}
-
-pub(crate) fn site_id(
-    rule: &str,
-    language: &str,
-    repository_bucket: &str,
-    summary: &serde_json::Value,
-) -> Result<String> {
-    let semantic = serde_json::to_vec(&(rule, language, repository_bucket, summary))?;
-    Ok(short_digest("site", &String::from_utf8_lossy(&semantic)))
 }

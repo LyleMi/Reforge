@@ -1,8 +1,11 @@
 mod analysis;
 mod calls;
 mod control;
+mod expressions;
 mod imports;
 mod resolution;
+mod state;
+mod type_inference;
 mod types;
 
 use std::collections::BTreeMap;
@@ -11,12 +14,11 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use crate::detectors::similarity::ParsedSourceFile;
-use crate::lang::LanguageFamily;
+use crate::lang::{LanguageFamily, has_rust_cfg_test_attribute};
 use crate::model::{FlowLocation, FlowNodeKind};
 
 use super::NODE_IDENTIFIER;
 use super::model::{FlowGraph, FunctionRecord, NodeId};
-use analysis::{AnalyzerInit, FunctionAnalyzer};
 use imports::index_use;
 use resolution::{file_module, resolution_key, stable_path};
 use types::{
@@ -26,6 +28,26 @@ use types::{
 
 pub(super) type ScopeMap = BTreeMap<String, Vec<NodeId>>;
 pub(super) type TypeScopeMap = BTreeMap<String, String>;
+
+struct AnalyzerInit<'a> {
+    file: &'a ParsedSourceFile,
+    rust_index: &'a RustIndex,
+    function_index: usize,
+    enclosing_impl: Option<ImplContext>,
+    stable_path: String,
+}
+
+struct FunctionAnalyzer<'a> {
+    file: &'a ParsedSourceFile,
+    graph: &'a mut FlowGraph,
+    rust_index: &'a RustIndex,
+    function_index: usize,
+    enclosing_impl: Option<ImplContext>,
+    scopes: Vec<ScopeMap>,
+    binding_types: Vec<TypeScopeMap>,
+    ordinal: usize,
+    stable_path: String,
+}
 
 pub(super) struct RustFileContext<'a> {
     pub stable_path: &'a str,
@@ -107,6 +129,9 @@ fn index_items(
 ) {
     let mut cursor = container.walk();
     for node in container.named_children(&mut cursor) {
+        if has_rust_cfg_test_attribute(node, &context.file.file.source) {
+            continue;
+        }
         match node.kind() {
             "function_item" => index_function(context, node, module, None, state),
             "impl_item" => index_impl(context, node, module, state),
@@ -149,7 +174,9 @@ fn index_impl(
     };
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        if child.kind() == "function_item" {
+        if child.kind() == "function_item"
+            && !has_rust_cfg_test_attribute(child, &context.file.file.source)
+        {
             index_function(context, child, module, Some(&impl_ctx), state);
         }
     }
@@ -371,6 +398,9 @@ fn analyze_items(
 ) {
     let mut cursor = container.walk();
     for node in container.named_children(&mut cursor) {
+        if has_rust_cfg_test_attribute(node, &context.file.file.source) {
+            continue;
+        }
         match node.kind() {
             "function_item" => analyze_function(context, node, (module, None), graph, rust_index),
             "impl_item" => analyze_impl(context, node, module, graph, rust_index),
@@ -395,7 +425,9 @@ fn analyze_impl(
     };
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
-        if child.kind() == "function_item" {
+        if child.kind() == "function_item"
+            && !has_rust_cfg_test_attribute(child, &context.file.file.source)
+        {
             analyze_function(context, child, (module, Some(&impl_ctx)), graph, rust_index);
         }
     }

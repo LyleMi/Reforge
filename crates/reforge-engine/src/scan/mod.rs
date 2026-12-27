@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -23,24 +22,20 @@ use crate::model::{
 use crate::pathing::display_path;
 
 mod anchors;
-mod asmdef;
+pub(crate) mod asmdef;
 mod churn;
 pub(crate) mod config;
 mod coverage;
 mod detection_control;
 mod ignore_paths;
 mod ignore_policy;
-mod outline;
-mod parse_cache;
 pub(crate) mod paths;
 mod plan;
 mod progress;
 mod signals;
-mod source;
 mod thresholds;
 mod walk;
 
-pub(crate) use asmdef::is_test_source;
 use churn::collect_churn_metrics;
 use config::{ConfigFile, ConfigSuppression, effective_scan_config_with};
 use coverage::{CoverageProjectionInput, coverage};

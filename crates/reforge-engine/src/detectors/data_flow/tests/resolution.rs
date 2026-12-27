@@ -467,3 +467,58 @@ export function shadowed(safe, secret, cond) {
     py_sources.sort_unstable();
     assert_eq!(py_sources, ["first", "second"]);
 }
+
+#[test]
+fn rust_self_shadowing_module_import_terminates_without_infinite_expansion() {
+    let files = vec![
+        parsed(
+            "/project/src/scan/mod.rs",
+            "mod coverage;\nuse coverage::coverage;\npub fn run(x: String) -> String { coverage(x) }\n",
+        ),
+        parsed(
+            "/project/src/scan/coverage.rs",
+            "pub fn coverage(x: String) -> String { x }\n",
+        ),
+    ];
+    let scan =
+        scan_data_flow(Path::new(PROJECT_ROOT), &files, &[], &observe_config()).unwrap();
+    assert_eq!(scan.summary.unresolved_edges, 0);
+
+    // Also ensure an unresolved call with a self-shadowing `use foo::foo` terminates.
+    let unresolved_files = vec![parsed(
+        "/project/src/scan/mod.rs",
+        "use coverage::coverage;\npub fn run(x: String) -> String { coverage(x) }\n",
+    )];
+    let unresolved_scan = scan_data_flow(
+        Path::new(PROJECT_ROOT),
+        &unresolved_files,
+        &[],
+        &observe_config(),
+    )
+    .unwrap();
+    assert!(unresolved_scan.summary.unresolved_edges > 0);
+}
+
+#[test]
+fn rust_cfg_test_functions_and_modules_are_excluded_from_dataflow() {
+    let files = vec![parsed(
+        "/project/src/lib.rs",
+        "#[cfg(test)]\npub fn test_helper(x: String) -> String { x }\n#[cfg(test)]\nmod tests {\n    pub fn inside_test_mod(y: String) -> String { y }\n}\npub fn prod_fn(z: String) -> String { z }\n",
+    )];
+    let scan =
+        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &files, &[], &observe_config(), true)
+            .unwrap();
+    let program = scan.summary.program.as_ref().unwrap();
+    assert!(
+        program.nodes.iter().any(|n| n.function == "crate::prod_fn"),
+        "production function must remain in graph"
+    );
+    assert!(
+        program
+            .nodes
+            .iter()
+            .all(|n| !n.function.contains("test_helper") && !n.function.contains("inside_test_mod")),
+        "cfg(test) functions and modules must be excluded: {:#?}",
+        program.nodes
+    );
+}

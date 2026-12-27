@@ -338,19 +338,44 @@ fn resolves_rust_use_crate_super_grouped_imports_for_cycles_and_hub_fan_in() {
     let sources = vec![
         source(
             "project/src/lib.rs",
-            "mod a;\nmod b;\nmod shared;\nmod u1;\nmod u2;\nmod u3;\nmod u4;\nmod u5;\n",
+            "mod a;\nmod b;\nmod shared;\nmod leaf_types;\nmod dep1;\nmod dep2;\nmod dep3;\nmod u1;\nmod u2;\nmod u3;\nmod u4;\nmod u5;\n",
         ),
         source(
             "project/src/a.rs",
-            "use crate::{\n    b::from_b,\n    shared::Common,\n};\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+            "use crate::{\n    b::from_b,\n    shared::Common,\n    leaf_types::PureType,\n};\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
         ),
-        source("project/src/b.rs", "use super::a::from_a;\nuse crate::shared::Common;\n"),
-        source("project/src/shared.rs", "pub struct Common;\n"),
-        source("project/src/u1.rs", "use crate::shared::Common;\n"),
-        source("project/src/u2.rs", "use super::shared::Common;\n"),
-        source("project/src/u3.rs", "use crate::shared::Common;\n"),
-        source("project/src/u4.rs", "use crate::shared::Common;\n"),
-        source("project/src/u5.rs", "use crate::shared::Common;\n"),
+        source(
+            "project/src/b.rs",
+            "use super::a::from_a;\nuse crate::shared::Common;\nuse crate::leaf_types::PureType;\n",
+        ),
+        source(
+            "project/src/shared.rs",
+            "use crate::{dep1::D1, dep2::D2, dep3::D3};\npub struct Common;\n",
+        ),
+        source("project/src/leaf_types.rs", "pub struct PureType;\n"),
+        source("project/src/dep1.rs", "pub struct D1;\n"),
+        source("project/src/dep2.rs", "pub struct D2;\n"),
+        source("project/src/dep3.rs", "pub struct D3;\n"),
+        source(
+            "project/src/u1.rs",
+            "use crate::shared::Common;\nuse crate::leaf_types::PureType;\n",
+        ),
+        source(
+            "project/src/u2.rs",
+            "use super::shared::Common;\nuse super::leaf_types::PureType;\n",
+        ),
+        source(
+            "project/src/u3.rs",
+            "use crate::shared::Common;\nuse crate::leaf_types::PureType;\n",
+        ),
+        source(
+            "project/src/u4.rs",
+            "use crate::shared::Common;\nuse crate::leaf_types::PureType;\n",
+        ),
+        source(
+            "project/src/u5.rs",
+            "use crate::shared::Common;\nuse crate::leaf_types::PureType;\n",
+        ),
     ];
 
     let scan = scan_dependency_graph_report(&sources, Path::new("project"));
@@ -382,10 +407,36 @@ fn resolves_rust_use_crate_super_grouped_imports_for_cycles_and_hub_fan_in() {
         .detections
         .iter()
         .find(|d| d.kind == Rule::DependencyHub && d.path == "project/src/shared.rs")
-        .expect("shared.rs should be detected as a high fan-in DependencyHub");
+        .expect("butterfly hub shared.rs (high fan-in + fan-out >= 3) should be detected");
     assert!(
         metric_value(hub, "dependency.fan_in").unwrap_or(0) >= 7,
         "{hub:#?}"
+    );
+    assert!(
+        scan.detections
+            .iter()
+            .all(|d| !(d.kind == Rule::DependencyHub && d.path == "project/src/leaf_types.rs")),
+        "stable pure leaf types module (fan-out <= 2) must not be flagged as a DependencyHub"
+    );
+}
+
+#[test]
+fn skips_cfg_test_inline_module_uses_when_building_rust_dependency_graph() {
+    let sources = vec![
+        source("project/src/lang/mod.rs", "mod vue;\npub fn helper() {}\n"),
+        source(
+            "project/src/lang/vue.rs",
+            "pub fn parse() {}\n#[cfg(test)]\nmod tests {\n    use crate::lang::helper;\n}\n",
+        ),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+    assert!(
+        scan.detections
+            .iter()
+            .all(|d| d.kind != Rule::DependencyCycle),
+        "cfg(test) inline module imports must not create production dependency cycles: {:#?}",
+        scan.detections
     );
 }
 

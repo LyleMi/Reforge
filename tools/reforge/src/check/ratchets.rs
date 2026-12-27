@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use super::SURFACE_RATCHET_RULE;
+use super::rules::SURFACE_RATCHET_RULE;
 use super::git_diff::{ChangedFile, DiffScope};
 use super::hints::{CheckFinding, LocalFinding};
 

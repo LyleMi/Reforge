@@ -1,6 +1,6 @@
 use crate::lang::{LanguageFamily, adapter_for_path};
 
-use super::FileContext;
+use super::context::{FileContext, leading_spaces};
 
 mod js_catch;
 mod multi_lang;
@@ -197,14 +197,14 @@ fn is_broad_python_except(trimmed: &str) -> bool {
 }
 
 fn collect_indented_body<'a>(lines: &[&'a str], header_index: usize) -> Option<Vec<&'a str>> {
-    let base_indent = super::leading_spaces(lines[header_index]);
+    let base_indent = leading_spaces(lines[header_index]);
     let mut statements = Vec::new();
     for line in &lines[header_index + 1..] {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if super::leading_spaces(line) <= base_indent {
+        if leading_spaces(line) <= base_indent {
             break;
         }
         if let Some(stmt) = parse_python_except_line(trimmed)? {

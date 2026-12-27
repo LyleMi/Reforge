@@ -45,6 +45,7 @@ const IMPORT_PARSED: &[&str] = &[
     "csharp",
     "kotlin",
     "php",
+    "ruby",
 ];
 const ERROR_PATTERNS: &[&str] = &[
     "rust",
@@ -88,6 +89,8 @@ const COHESION_MODULES: &[&str] = &[
     "tsx",
 ];
 const BOUNDARY_LANGS: &[&str] = &[
+    "rust",
+    "go",
     PYTHON_LANGUAGE,
     JAVASCRIPT_LANGUAGE,
     TYPESCRIPT_LANGUAGE,

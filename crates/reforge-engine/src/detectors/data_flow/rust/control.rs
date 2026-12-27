@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 use tree_sitter::Node;
 
 use super::super::model::NodeId;
-use super::analysis::FunctionAnalyzer;
-use super::{ScopeMap, TypeScopeMap};
+use super::{FunctionAnalyzer, ScopeMap, TypeScopeMap};
 
 struct LetBinding<'tree> {
     pattern: Node<'tree>,

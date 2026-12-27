@@ -21,6 +21,7 @@ use resolution::build_dependency_graph;
 
 const MIN_HUB_FILES: usize = 8;
 const MIN_HUB_DEGREE: usize = 6;
+const MIN_BUTTERFLY_FAN_OUT: usize = 3;
 const MIN_TRANSITIVE_REACH: usize = MIN_HUB_DEGREE * 2;
 const MIN_DEPENDENCY_DEPTH: usize = 4;
 const HUB_OUTLIER_MULTIPLIER: usize = 2;
@@ -182,7 +183,7 @@ fn dependency_hub_detections(graph: &DependencyGraph) -> Vec<DetectedEvidence> {
     graph
         .nodes
         .values()
-        .filter(|node| !is_rust_composition_root(&node.path))
+        .filter(|node| !is_rust_module_root_node(node))
         .filter_map(|node| dependency_hub_detection(graph, node, &context))
         .collect()
 }
@@ -192,6 +193,19 @@ fn is_rust_composition_root(path: &str) -> bool {
         Path::new(path).file_name().and_then(|name| name.to_str()),
         Some("mod.rs" | "lib.rs" | "main.rs")
     )
+}
+
+fn is_rust_module_root_node(node: &GraphNode) -> bool {
+    if is_rust_composition_root(&node.path) {
+        return true;
+    }
+    let Some(stem) = node.path.strip_suffix(".rs") else {
+        return false;
+    };
+    let child_prefix = format!("{stem}/");
+    node.edges
+        .iter()
+        .any(|target| target.starts_with(&child_prefix))
 }
 
 struct HubContext {
@@ -275,7 +289,7 @@ fn dependency_hub_detection(
 
 fn is_dependency_hub(fan_in: usize, fan_out: usize, context: &HubContext) -> bool {
     is_hub_degree(fan_out, context.fan_out_baseline)
-        || is_hub_degree(fan_in, context.fan_in_baseline)
+        || (fan_out >= MIN_BUTTERFLY_FAN_OUT && is_hub_degree(fan_in, context.fan_in_baseline))
 }
 
 fn dependency_hub_metrics(

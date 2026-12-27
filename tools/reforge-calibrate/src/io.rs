@@ -72,3 +72,17 @@ pub(crate) fn aggregate_kv_digest<'a>(
     }
     hex::encode(digest.finalize())
 }
+
+pub(crate) fn packet_digest(sites: &[crate::model::PacketSite]) -> Result<String> {
+    Ok(short_digest("packet", &serde_json::to_string(sites)?))
+}
+
+pub(crate) fn site_id(
+    rule: &str,
+    language: &str,
+    repository_bucket: &str,
+    summary: &serde_json::Value,
+) -> Result<String> {
+    let semantic = serde_json::to_vec(&(rule, language, repository_bucket, summary))?;
+    Ok(short_digest("site", &String::from_utf8_lossy(&semantic)))
+}

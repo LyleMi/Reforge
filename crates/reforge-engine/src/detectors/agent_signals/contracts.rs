@@ -14,7 +14,8 @@ use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocat
 use crate::scan::config::{ArchitectureConfig, EffectRuleConfig, LayerRuleConfig, OwnerRuleConfig};
 use crate::scan::paths::relative_path;
 
-use super::contracts_imports::{
+mod imports;
+use imports::{
     contains_call_expression, extract_file_import_statements, import_matches, is_c_like_path,
     is_comment_line, is_definition_line, single_line_definition_body,
 };

@@ -4,8 +4,7 @@ use tree_sitter::Node;
 
 use crate::detectors::similarity::ParsedSourceFile;
 
-use super::FileContext;
-use super::resources::quoted_literals;
+use super::context::{FileContext, quoted_literals};
 
 const GENERIC_TOKENS: &[&str] = &[
     "get",

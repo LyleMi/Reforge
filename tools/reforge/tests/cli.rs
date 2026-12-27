@@ -283,10 +283,12 @@ fn config_show_reports_effective_value_sources() {
         view["sources"]["dataflow.search.max-path-steps"],
         "cli --set"
     );
+    assert_eq!(view["values"]["codebase"]["max-file-lines"], 800);
     assert_eq!(
         view["sources"]["codebase.max-file-lines"],
-        "built-in default"
+        "balanced preset (built-in default)"
     );
+    assert_eq!(view["sources"]["codebase.preset"], "built-in default");
     std::fs::remove_dir_all(root).unwrap();
 }
 

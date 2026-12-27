@@ -8,7 +8,7 @@ use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, LanguageFamily, METHOD_DECLARATION,
     METHOD_DEFINITION, child_by_kind,
 };
-use crate::scan::is_test_source;
+use crate::scan::asmdef::is_test_source;
 use crate::scan::paths::relative_path;
 
 use super::{GamingFinding, GamingKind};

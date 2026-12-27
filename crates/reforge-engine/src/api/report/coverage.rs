@@ -146,6 +146,7 @@ fn apply_language_status(
     coverage: &mut LanguageCoverage,
 ) {
     if analysis == Analysis::Dataflow && !dataflow_supports(language) {
+        coverage.functions = 0;
         coverage.status = CoverageStatus::Unsupported;
         coverage.limitations.push(CoverageLimitation {
             code: "language_unsupported".into(),

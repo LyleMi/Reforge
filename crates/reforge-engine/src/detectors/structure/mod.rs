@@ -24,7 +24,7 @@ use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{IDENTIFIER_KIND, LanguageFamily, NAME_FIELD, adapter_for_path};
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
-use crate::scan::is_test_source;
+use crate::scan::asmdef::is_test_source;
 
 pub(crate) const RULES: &[Rule] = &[
     Rule::LongFunction,
@@ -323,7 +323,17 @@ fn scan_production_file(
     scan_type_metrics(file, &ast_signals.types, options, signals);
     scan_file_metrics(file, root, traversal, options, signals);
     scan_function_proliferation(file, root, &ast_signals.functions, options, signals);
-    scan_low_module_cohesion(parsed, &ast_signals.functions, options, signals);
+    if matches!(
+        traversal.family,
+        LanguageFamily::JavaScriptTypeScript | LanguageFamily::Python
+    ) {
+        let rebound = if traversal.family == LanguageFamily::Python {
+            python_calls::module_rebindings(root, &file.source)
+        } else {
+            BTreeSet::new()
+        };
+        scan_low_module_cohesion(file, &ast_signals.functions, &rebound, options, signals);
+    }
     collect_directory_concepts(file, traversal.family, signals);
 }
 

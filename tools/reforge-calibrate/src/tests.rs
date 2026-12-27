@@ -4,8 +4,8 @@ use std::path::Path;
 use reforge_engine::api::{Analysis, Config};
 
 use super::*;
+use crate::io::{packet_digest, site_id};
 use crate::model::{PacketSite, ReviewPacket};
-use crate::packet::{packet_digest, site_id};
 
 fn packet_site(repository_bucket: &str) -> PacketSite {
     let summary = serde_json::json!({"path": "src/lib.rs", "line": 10});

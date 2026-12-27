@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::scanning::{
+use crate::scan_support::{
     ProjectFiles, display, extension, graph_cycles, is_editor_path, meta_guid, meta_path,
 };
 use crate::{Asmdef, Assembly, Config, Detection, Scan};

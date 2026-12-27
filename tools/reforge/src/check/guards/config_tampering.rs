@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::configuration::{default_config, value_at};
 
-use super::super::CONFIG_TAMPERING_RULE;
+use super::super::rules::CONFIG_TAMPERING_RULE;
 use super::super::git_diff::{normalize_rel_path, read_config_revisions};
 use super::super::hints::CheckFinding;
 use super::{GuardAlert, GuardContext, guard_finding};

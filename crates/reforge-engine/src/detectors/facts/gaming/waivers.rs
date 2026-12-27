@@ -1,3 +1,5 @@
+use crate::detectors::facts::context::is_outside_quotes;
+
 use super::multi_lang::is_vacuous_word;
 
 pub(super) fn detect_unreasoned_waiver(trimmed: &str) -> Option<String> {
@@ -13,7 +15,7 @@ pub(super) fn detect_unreasoned_waiver(trimmed: &str) -> Option<String> {
 
 fn detect_rust_blanket_allow(trimmed: &str) -> Option<String> {
     for (idx, _) in trimmed.match_indices('#') {
-        if !super::super::is_outside_quotes(trimmed, idx) {
+        if !is_outside_quotes(trimmed, idx) {
             continue;
         }
         if let Some(msg) = check_rust_allow_attr(&trimmed[idx + 1..]) {
@@ -58,7 +60,7 @@ fn check_rust_allow_attr(after_hash: &str) -> Option<String> {
 
 fn detect_suppress_warnings(trimmed: &str) -> Option<String> {
     let idx = trimmed.find("@SuppressWarnings")?;
-    if !super::super::is_outside_quotes(trimmed, idx) {
+    if !is_outside_quotes(trimmed, idx) {
         return None;
     }
     let after_name = &trimmed[idx + "@SuppressWarnings".len()..];
@@ -84,7 +86,7 @@ fn detect_suppress_warnings(trimmed: &str) -> Option<String> {
 
 fn detect_pragma_warning_disable(trimmed: &str) -> Option<String> {
     let idx = trimmed.find('#')?;
-    if !super::super::is_outside_quotes(trimmed, idx) {
+    if !is_outside_quotes(trimmed, idx) {
         return None;
     }
     let after_hash = trimmed[idx + 1..].trim_start();
@@ -117,7 +119,7 @@ fn has_pragma_warning_code(code_part: &str) -> bool {
 
 fn detect_slash_comment_waiver(trimmed: &str) -> Option<String> {
     for (idx, body) in find_comment_bodies(trimmed, &["//", "/*"]) {
-        if !super::super::is_outside_quotes(trimmed, idx) {
+        if !is_outside_quotes(trimmed, idx) {
             continue;
         }
         if let Some(decision) = check_slash_waiver_body(body.trim_start()) {
@@ -175,7 +177,7 @@ fn check_ts_directive_waiver(body: &str) -> Option<Option<String>> {
 
 fn detect_hash_comment_waiver(trimmed: &str) -> Option<String> {
     for (idx, body) in find_comment_bodies(trimmed, &["#"]) {
-        if !super::super::is_outside_quotes(trimmed, idx) {
+        if !is_outside_quotes(trimmed, idx) {
             continue;
         }
         if let Some(decision) = check_hash_waiver_body(body.trim_start()) {

@@ -414,4 +414,47 @@ mod tests {
         round_trip.validate().unwrap();
         assert_eq!(round_trip.issues[0].id, report.issues[0].id);
     }
+
+    #[test]
+    fn isolated_and_combined_dataflow_coverage_match_with_unsupported_script_languages() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "reforge-df-parity-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lib.rs"), "pub fn entry() {}\n").unwrap();
+        std::fs::write(root.join("build.sh"), "#!/usr/bin/env bash\nhelper() { echo ok; }\n")
+            .unwrap();
+
+        let run = |enabled: &str| {
+            let config = Config::parse_toml(&format!(
+                "version = 2\n[analysis]\nenabled = [{enabled}]\n[codebase]\nchurn = \"off\"\n"
+            ))
+            .unwrap();
+            analyze(&AnalyzeOptions {
+                root: root.clone(),
+                config,
+                reproducible: true,
+                metrics_output: None,
+                flow_ir_output: None,
+                diagnostics_output: None,
+            })
+            .unwrap()
+        };
+
+        let isolated = run("\"dataflow\"");
+        let combined = run("\"codebase\", \"dataflow\"");
+        assert_eq!(
+            isolated.coverage["dataflow"], combined.coverage["dataflow"],
+            "isolated and combined dataflow coverage must be identical even when unsupported languages define functions"
+        );
+        assert_eq!(combined.coverage["dataflow"].languages["bash"].functions, 0);
+        assert_eq!(combined.coverage["codebase"].languages["bash"].functions, 1);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

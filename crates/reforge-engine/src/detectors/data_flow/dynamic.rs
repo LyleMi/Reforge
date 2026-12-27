@@ -12,6 +12,7 @@ use super::model::{CallTransition, FlowEdge, FlowGraph, FunctionRecord, NodeId};
 
 mod accessors;
 use accessors::*;
+mod calls;
 mod control;
 mod expressions;
 mod imports;

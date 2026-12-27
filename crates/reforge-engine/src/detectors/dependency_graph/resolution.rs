@@ -54,8 +54,11 @@ fn add_source_dependencies(
     ctx: &ResolutionContext<'_>,
     graph: &mut DependencyGraph,
 ) -> usize {
-    graph.add_node(source.display_path.clone());
     let language = Language::for_path(&source.path);
+    if language == Language::Other {
+        return 0;
+    }
+    graph.add_node(source.display_path.clone());
     match language {
         Language::Rust => add_rust_dependencies(source, ctx, graph),
         Language::CSharp => {

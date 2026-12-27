@@ -7,7 +7,6 @@ use crate::scan::config::ArchitectureConfig;
 
 mod anti_gaming;
 mod contracts;
-mod contracts_imports;
 mod deviant_guard;
 mod ignored_input;
 mod resource_ownership;

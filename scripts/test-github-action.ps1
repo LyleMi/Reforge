@@ -13,6 +13,7 @@ $AnalysisCodebase = "codebase"
 $BoolTrue = "true"
 $BoolFalse = "false"
 $OutExitCodeKey = "exit-code"
+$OutFindingsCountKey = "findings-count"
 
 function Write-Utf8File {
     param([string]$Path, [string]$Content)
@@ -208,7 +209,7 @@ max-file-lines = 10
         }
         Assert-True ($res1.ExitCode -eq 0) "analyze-full should exit 0. Log:`n$($res1.Log)"
         Assert-True ($res1.Outputs[$OutExitCodeKey] -eq "0") "analyze-full exit-code output should be 0"
-        Assert-True ([int]$res1.Outputs["findings-count"] -ge 1) "analyze-full should report >= 1 finding, got $($res1.Outputs['findings-count'])"
+        Assert-True ([int]$res1.Outputs[$OutFindingsCountKey] -ge 1) "analyze-full should report >= 1 finding, got $($res1.Outputs[$OutFindingsCountKey])"
         Assert-True ($res1.Outputs["json-file"] -eq $outJson) "analyze-full json-file output mismatch"
         Assert-True ($res1.Outputs["sarif-file"] -eq $outSarif) "analyze-full sarif-file output mismatch"
         Assert-True ($res1.Outputs["html-file"] -eq $outHtml) "analyze-full html-file output mismatch"
@@ -241,7 +242,7 @@ max-file-lines = 10
         }
         Assert-True ($res2Fail.ExitCode -ne 0) "analyze-gate-fail should exit non-zero"
         Assert-True ($res2Fail.Outputs[$OutExitCodeKey] -ne "0") "analyze-gate-fail output exit-code should be non-zero"
-        Assert-True ([int]$res2Fail.Outputs["findings-count"] -ge 1) "analyze-gate-fail should report findings"
+        Assert-True ([int]$res2Fail.Outputs[$OutFindingsCountKey] -ge 1) "analyze-gate-fail should report findings"
         Assert-True (Test-Path -LiteralPath $gateSarif) "SARIF should still be emitted when gate fails"
         Assert-True ($res2Fail.Summary.Contains("``FAIL``")) "Step summary should report FAIL"
 
@@ -257,7 +258,7 @@ max-file-lines = 10
         }
         Assert-True ($res2Adv.ExitCode -eq 0) "analyze-gate-advisory should exit 0. Log:`n$($res2Adv.Log)"
         Assert-True ($res2Adv.Outputs[$OutExitCodeKey] -ne "0") "analyze-gate-advisory should preserve raw non-zero exit-code"
-        Assert-True ([int]$res2Adv.Outputs["findings-count"] -ge 1) "analyze-gate-advisory should report findings"
+        Assert-True ([int]$res2Adv.Outputs[$OutFindingsCountKey] -ge 1) "analyze-gate-advisory should report findings"
         Assert-True ($res2Adv.Summary.Contains("FAIL (advisory)")) "Step summary should report FAIL (advisory)"
         Write-Host "[PASS] Case 2: analyze gate failure and advisory mode"
 
@@ -296,7 +297,7 @@ max-file-lines = 10
         }
         Assert-True ($res4.ExitCode -eq 0) "check-clean should exit 0. Log:`n$($res4.Log)"
         Assert-True ($res4.Outputs[$OutExitCodeKey] -eq "0") "check-clean exit-code should be 0"
-        Assert-True ($res4.Outputs["findings-count"] -eq "0") "check-clean findings-count should be 0"
+        Assert-True ($res4.Outputs[$OutFindingsCountKey] -eq "0") "check-clean findings-count should be 0"
         Assert-True ($res4.Summary.Contains("``PASS``")) "check-clean summary should report PASS"
         Write-Host "[PASS] Case 4: check mode on clean git repo"
 
@@ -311,7 +312,7 @@ max-file-lines = 10
         }
         Assert-True ($res5Fail.ExitCode -ne 0) "check-dirty-fail should fail on dirty oversized file"
         Assert-True ($res5Fail.Outputs[$OutExitCodeKey] -ne "0") "check-dirty-fail output exit-code should be non-zero"
-        Assert-True ([int]$res5Fail.Outputs["findings-count"] -ge 1) "check-dirty-fail should report >= 1 finding"
+        Assert-True ([int]$res5Fail.Outputs[$OutFindingsCountKey] -ge 1) "check-dirty-fail should report >= 1 finding"
         Assert-True ($res5Fail.Summary.Contains("reforge.codebase.large_file")) "check-dirty-fail summary missing rule"
         Assert-True ($res5Fail.Summary.Contains("src/dirty.py")) "check-dirty-fail summary missing file location"
 
@@ -324,7 +325,7 @@ max-file-lines = 10
         }
         Assert-True ($res5Adv.ExitCode -eq 0) "check-dirty-advisory should exit 0. Log:`n$($res5Adv.Log)"
         Assert-True ($res5Adv.Outputs[$OutExitCodeKey] -ne "0") "check-dirty-advisory should preserve raw non-zero exit-code"
-        Assert-True ([int]$res5Adv.Outputs["findings-count"] -ge 1) "check-dirty-advisory should report >= 1 finding"
+        Assert-True ([int]$res5Adv.Outputs[$OutFindingsCountKey] -ge 1) "check-dirty-advisory should report >= 1 finding"
         Assert-True ($res5Adv.Summary.Contains("FAIL (advisory)")) "check-dirty-advisory summary should report FAIL (advisory)"
         Remove-Item -LiteralPath (Join-Path $gitRepo "src\dirty.py") -Force
         Write-Host "[PASS] Case 5: check mode on dirty working-tree change (blocking + advisory)"
@@ -350,7 +351,7 @@ max-file-lines = 10
             INPUT_STEP_SUMMARY         = $BoolTrue
         }
         Assert-True ($res6Allow.ExitCode -eq 0) "check-config-allow should pass with allow-config-changes=true. Log:`n$($res6Allow.Log)"
-        Assert-True ($res6Allow.Outputs["findings-count"] -eq "0") "check-config-allow should have 0 findings"
+        Assert-True ($res6Allow.Outputs[$OutFindingsCountKey] -eq "0") "check-config-allow should have 0 findings"
         Write-Utf8File (Join-Path $gitRepo "reforge.toml") ($baseConfig.Replace("`r`n", "`n") + "`n")
         Write-Host "[PASS] Case 6: check mode anti-gaming config_tampering guard and allow-config-changes"
 
@@ -504,7 +505,7 @@ exit $code
     Assert-True ($res9.Outputs["json-file"] -eq $stubJson) "stub-single-scan json-file mismatch"
     Assert-True ($res9.Outputs["sarif-file"] -eq $stubSarif) "stub-single-scan sarif-file mismatch"
     Assert-True ($res9.Outputs["html-file"] -eq $stubHtml) "stub-single-scan html-file mismatch"
-    Assert-True ($res9.Outputs["findings-count"] -eq "2") "stub-single-scan findings-count mismatch"
+    Assert-True ($res9.Outputs[$OutFindingsCountKey] -eq "2") "stub-single-scan findings-count mismatch"
 
     # Custom --output in extra-args switches JSON to --json-output and still invokes ONCE
     $stubHuman = Join-Path $testRoot "stub-out\custom.txt"
@@ -558,76 +559,9 @@ exit $code
     Write-Host "[PASS] Case 9: single-scan multi-format sidecar invocation verified (1 scan per run)"
 
     # ---------- Case 10: binary.ps1 hardening (latest redirect + GITHUB_TOKEN + ARM64 detection) ----------
-    $binaryHelper = Join-Path $repoRoot "scripts\action\binary.ps1"
-    $archCheck = & $psExe -NoProfile -ExecutionPolicy Bypass -Command "function Fail-Action([string]`$m) { throw `$m }; . '$binaryHelper'; `$env:PROCESSOR_ARCHITEW6432 = 'ARM64'; Get-WindowsArchitecture"
-    Assert-True ($LASTEXITCODE -eq 0 -and ($archCheck | Out-String).Trim() -eq "arm64") "binary.ps1 Get-WindowsArchitecture failed to detect ARM64: $archCheck"
-
-    $python = Get-Command python -ErrorAction SilentlyContinue
-    if ($python) {
-        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-        $listener.Start()
-        $port = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
-        $listener.Stop()
-
-        $authLog = Join-Path $testRoot "latest-auth.txt"
-        $redirScript = Join-Path $testRoot "redir_server.py"
-        $redirCode = @"
-import http.server
-import sys
-
-port = int(sys.argv[1])
-auth_log = sys.argv[2]
-
-class Handler(http.server.BaseHTTPRequestHandler):
-    def _record_and_handle(self):
-        auth = self.headers.get("Authorization", "")
-        with open(auth_log, "a", encoding="utf-8") as fh:
-            fh.write(f"{self.command} {self.path} {auth}\n")
-        if self.path == "/LyleMi/Reforge/releases/latest":
-            self.send_response(302)
-            self.send_header("Location", f"http://127.0.0.1:{port}/LyleMi/Reforge/releases/tag/v0.4.0")
-            self.end_headers()
-        elif self.path == "/LyleMi/Reforge/releases/tag/v0.4.0":
-            self.send_response(200)
-            self.end_headers()
-            if self.command == "GET":
-                self.wfile.write(b"ok")
-        else:
-            self.send_response(404)
-            self.end_headers()
-    def do_HEAD(self):
-        self._record_and_handle()
-    def do_GET(self):
-        self._record_and_handle()
-    def log_message(self, format, *args):
-        pass
-
-http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
-"@
-        Write-Utf8File $redirScript $redirCode
-        $redirServer = Start-Process $python.Source -ArgumentList $redirScript, "$port", $authLog -PassThru -WindowStyle Hidden
-        try {
-            $deadline = (Get-Date).AddSeconds(15)
-            while ($true) {
-                $probe = [System.Net.Sockets.TcpClient]::new()
-                $ready = $false
-                try { $ready = $probe.ConnectAsync("127.0.0.1", $port).Wait(200) -and $probe.Connected } catch {} finally { $probe.Dispose() }
-                if ($ready) { break }
-                if ((Get-Date) -ge $deadline) { throw "Redirect server failed to start" }
-                Start-Sleep -Milliseconds 100
-            }
-
-            $resolvedTag = & $psExe -NoProfile -ExecutionPolicy Bypass -Command "function Fail-Action([string]`$m) { throw `$m }; . '$binaryHelper'; `$env:NO_PROXY = '127.0.0.1,localhost'; `$env:REFORGE_LATEST_VERSION = `$null; `$env:REFORGE_LATEST_URL = 'http://127.0.0.1:$port/LyleMi/Reforge/releases/latest'; `$env:GITHUB_TOKEN = 'test-secret-token'; Resolve-ReleaseTag -RequestedVersion 'latest' -Repository 'LyleMi/Reforge'"
-            Assert-True ($LASTEXITCODE -eq 0 -and ($resolvedTag | Out-String).Trim() -eq "v0.4.0") "Resolve-ReleaseTag redirect failed: $resolvedTag"
-            $authContent = Get-Content -LiteralPath $authLog -Raw
-            Assert-True ($authContent.Contains("Bearer test-secret-token")) "Expected Authorization header with GITHUB_TOKEN in redirect request: $authContent"
-        } finally {
-            if ($redirServer -and -not $redirServer.HasExited) {
-                Stop-Process -Id $redirServer.Id -Force -ErrorAction SilentlyContinue
-                try { $redirServer.WaitForExit(3000) | Out-Null } catch {}
-            }
-        }
-    }
+    $binaryHardeningTest = Join-Path $PSScriptRoot "action\test-binary-hardening.ps1"
+    & $binaryHardeningTest -RepoRoot $repoRoot -TestRoot $testRoot -PsExe $psExe
+    Assert-True ($LASTEXITCODE -eq 0) "Case 10 binary.ps1 hardening test failed"
     Write-Host "[PASS] Case 10: binary.ps1 hardening (latest web redirect, GITHUB_TOKEN, ARM64 detection)"
 
     Write-Output "github action tests passed"

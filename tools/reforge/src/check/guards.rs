@@ -6,7 +6,7 @@ use reforge_schema::Report;
 
 use super::git_diff::DiffScope;
 use super::hints::{CheckFinding, LocalFinding};
-use super::{CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, TEST_WEAKENING_RULE};
+use super::rules::{CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, TEST_WEAKENING_RULE};
 
 mod config_tampering;
 mod test_weakening;

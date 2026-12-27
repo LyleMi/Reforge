@@ -1,12 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::detectors::concepts::identifier_concepts;
-use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
+use crate::detectors::similarity::SourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
-use crate::lang::LanguageFamily;
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
 
-use super::{FileSignals, FunctionMetric, StructureOptions, python_calls};
+use super::{FileSignals, FunctionMetric, StructureOptions};
 
 const GENERIC_CLUSTER_LABELS: &[&str] = &["code", "line"];
 
@@ -19,20 +18,12 @@ struct CohesionEvidenceData<'analysis, 'metric> {
 }
 
 pub(super) fn scan_low_module_cohesion(
-    parsed: &ParsedSourceFile,
+    file: &SourceFile,
     functions: &[FunctionMetric],
+    rebound: &BTreeSet<String>,
     options: &StructureOptions,
     signals: &mut FileSignals,
 ) {
-    let file = &parsed.file;
-    let family = parsed.family;
-    let root = parsed.tree.root_node();
-    if !matches!(family, LanguageFamily::JavaScriptTypeScript | LanguageFamily::Python) {
-        return;
-    }
-    let rebound = if family == LanguageFamily::Python {
-        python_calls::module_rebindings(root, &file.source)
-    } else { BTreeSet::new() };
     let mut candidates = functions
         .iter()
         .filter(|function| function.is_module_scope && !function.is_anonymous && !rebound.contains(&function.name))

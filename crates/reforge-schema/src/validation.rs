@@ -153,14 +153,26 @@ fn coverage_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
 
 fn comparable_rule_coverage(current: &RuleExecution, baseline: &RuleExecution) -> bool {
     current.status == baseline.status
-        && matches!(
-            current.status,
-            CoverageStatus::Observed | CoverageStatus::NotApplicable
-        )
-        && current.limitations.is_empty()
-        && baseline.limitations.is_empty()
         && current.enabled_source == baseline.enabled_source
         && current.maturity == baseline.maturity
+        && match current.status {
+            CoverageStatus::Observed | CoverageStatus::NotApplicable => {
+                current.limitations.is_empty() && baseline.limitations.is_empty()
+            }
+            CoverageStatus::Partial => {
+                only_unsupported_language_limitations(&current.limitations)
+                    && only_unsupported_language_limitations(&baseline.limitations)
+                    && current.limitations == baseline.limitations
+            }
+            _ => false,
+        }
+}
+
+fn only_unsupported_language_limitations(limitations: &[CoverageLimitation]) -> bool {
+    !limitations.is_empty()
+        && limitations
+            .iter()
+            .all(|limitation| limitation.code == "unsupported_language")
 }
 
 // Inventory and observation counts naturally change when code is added or

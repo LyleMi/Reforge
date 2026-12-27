@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::detectors::facts::boundaries::dominant_write_guards;
-use crate::detectors::facts::resources::TENANT_SCOPE_COLUMNS;
+use crate::detectors::facts::context::TENANT_SCOPE_COLUMNS;
 use crate::detectors::facts::{
     BoundaryEntry, HttpMethod, ResourceAccess, ResourceKind, WorkspaceFacts,
 };

@@ -1,4 +1,4 @@
-use crate::detectors::facts::strip_code_line_literals_and_comments_for_family;
+use crate::detectors::facts::context::strip_code_line_literals_and_comments_for_family;
 use crate::lang::LanguageFamily;
 
 const MAX_COMPACT_CODE_CHARS: usize = 200;

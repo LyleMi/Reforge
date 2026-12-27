@@ -112,7 +112,12 @@ fn detector_language_and_metric_contracts_match_implementations() {
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
-        ["javascript", "python", "tsx", "typescript"]
+        ["go", "javascript", "python", "rust", "tsx", "typescript"]
+    );
+    assert!(
+        rule_spec(Rule::ImportHeavyFile)
+            .language_capabilities
+            .contains_key("ruby")
     );
     for kind in [
         Rule::IgnoredBoundaryInput,

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use reforge_schema::CoverageLimitation;
 
-use crate::scanning::{ProjectFiles, display, extension, guids, meta_guid, meta_path};
+use crate::scan_support::{ProjectFiles, display, extension, guids, meta_guid, meta_path};
 use crate::{Config, Detection, Scan, ZERO_GUID};
 
 pub(crate) fn scan_meta_and_assets(

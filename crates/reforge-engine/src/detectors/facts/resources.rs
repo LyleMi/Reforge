@@ -2,8 +2,12 @@ use std::collections::BTreeSet;
 
 use crate::lang::{LanguageFamily, adapter_for_path};
 
+use super::context::{
+    AccessMode, FileContext, ResourceAccess, ResourceKind, first_quoted_literal_with_end,
+    is_outside_quotes, is_upper_snake_ident, quoted_literals,
+    strip_code_line_literals_and_comments_for_family,
+};
 use super::resources_sql::extract_sql_resources;
-use super::{FileContext, is_outside_quotes, strip_code_line_literals_and_comments_for_family};
 
 const STATE_FILE_EXTENSIONS: &[&str] = &[
     ".json", ".yaml", ".yml", ".toml", ".db", ".sqlite", ".sqlite3", ".lock",
@@ -18,14 +22,6 @@ const IGNORED_FILE_NAMES: &[&str] = &[
     "pyproject.toml",
     "poetry.lock",
     "reforge.toml",
-];
-
-pub(crate) const TENANT_SCOPE_COLUMNS: &[&str] = &[
-    "org_id",
-    "organization_id",
-    "tenant_id",
-    "account_id",
-    "workspace_id",
 ];
 
 const WRITE_VERBS: &[&str] = &[
@@ -69,45 +65,6 @@ const IO_CONTEXT_VERBS: &[&str] = &[
     "exists(",
     "is_file(",
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum ResourceKind {
-    SqlTable,
-    StateFile,
-    EnvVar,
-}
-
-impl ResourceKind {
-    pub(crate) const fn prefix(self) -> &'static str {
-        match self {
-            Self::SqlTable => "sql_table",
-            Self::StateFile => "file",
-            Self::EnvVar => "env",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum AccessMode {
-    Read,
-    Write,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ResourceAccess {
-    pub(crate) kind: ResourceKind,
-    pub(crate) name: String,
-    pub(crate) access: AccessMode,
-    pub(crate) path: String,
-    pub(crate) line: usize,
-    pub(crate) filter_columns: BTreeSet<String>,
-}
-
-impl ResourceAccess {
-    pub(crate) fn canonical_id(&self) -> String {
-        format!("{}:{}", self.kind.prefix(), self.name)
-    }
-}
 
 pub(crate) fn extract_file_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
     let family = adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
@@ -364,7 +321,7 @@ fn extract_process_env_var(line: &str) -> Option<(String, AccessMode)> {
     let name = tail
         .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .next()?;
-    if !super::is_upper_snake_ident(name, 3, 64, false) {
+    if !is_upper_snake_ident(name, 3, 64, false) {
         return None;
     }
     let after = tail[name.len()..].trim_start();
@@ -382,54 +339,4 @@ pub(crate) fn is_split_writers(writer_files: usize, writer_buckets: usize) -> bo
 
 pub(crate) fn is_split_state_readers(reader_buckets: usize) -> bool {
     reader_buckets >= 3
-}
-
-pub(crate) fn first_quoted_literal(text: &str) -> Option<String> {
-    first_quoted_literal_with_end(text).map(|(literal, _)| literal)
-}
-
-fn first_quoted_literal_with_end(text: &str) -> Option<(String, usize)> {
-    let bytes = text.as_bytes();
-    let start = bytes.iter().position(|b| matches!(b, b'"' | b'\''))?;
-    read_quoted_span(text, bytes, start, bytes[start])
-}
-
-pub(crate) fn quoted_literals(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let quote = bytes[i];
-        if quote != b'"' && quote != b'\'' {
-            i += 1;
-            continue;
-        }
-        if let Some((literal, next_idx)) = read_quoted_span(text, bytes, i, quote) {
-            out.push(literal);
-            i = next_idx;
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-pub(super) fn read_quoted_span(
-    text: &str,
-    bytes: &[u8],
-    start_quote: usize,
-    quote: u8,
-) -> Option<(String, usize)> {
-    let mut cursor = start_quote + 1;
-    while cursor < bytes.len() {
-        if bytes[cursor] == b'\\' {
-            cursor += 2;
-            continue;
-        }
-        if bytes[cursor] == quote {
-            return Some((text[start_quote + 1..cursor].to_string(), cursor + 1));
-        }
-        cursor += 1;
-    }
-    None
 }

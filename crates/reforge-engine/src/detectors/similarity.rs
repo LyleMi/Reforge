@@ -171,7 +171,7 @@ pub(crate) fn scan_parsed_similar_functions_report_with_progress(
     let mut candidates = Vec::new();
     let mut interner = TokenInterner::default();
     for (index, file) in files.iter().enumerate() {
-        if options.include_test_similarity || !crate::scan::is_test_source(&file.file.path) {
+        if options.include_test_similarity || !crate::scan::asmdef::is_test_source(&file.file.path) {
             candidates.extend(extract_candidates_from_parsed(
                 file,
                 options.min_tokens,

@@ -2,11 +2,9 @@ use std::collections::BTreeSet;
 
 use crate::lang::LanguageFamily;
 
-use super::resources::{
-    AccessMode, ResourceAccess, ResourceKind, TENANT_SCOPE_COLUMNS, read_quoted_span,
-};
-use super::{
-    FileContext, contains_bounded_token, strip_code_line_literals_and_comments_for_family,
+use super::context::{
+    AccessMode, FileContext, ResourceAccess, ResourceKind, TENANT_SCOPE_COLUMNS,
+    contains_bounded_token, read_quoted_span, strip_code_line_literals_and_comments_for_family,
 };
 
 const SQL_STOP_TABLES: &[&str] = &[

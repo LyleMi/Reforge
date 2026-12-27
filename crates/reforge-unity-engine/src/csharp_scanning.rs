@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::scanning::{class_name, display, extension, is_editor_path, serialized_field_count};
+use crate::scan_support::{class_name, display, extension, is_editor_path, serialized_field_count};
 use crate::{Config, LIFECYCLE_METHODS, Scan};
 
 mod events;

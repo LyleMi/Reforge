@@ -241,6 +241,65 @@ fn observed_and_not_applicable_rule_coverage_are_not_comparable() {
 }
 
 #[test]
+fn partial_unsupported_language_rule_coverage_is_comparable_only_when_unchanged() {
+    let unsupported = |count| RuleExecution {
+        status: CoverageStatus::Partial,
+        maturity: "preview".into(),
+        enabled_source: RuleActivation::Enable,
+        observations: Vec::new(),
+        limitations: vec![CoverageLimitation {
+            code: "unsupported_language".into(),
+            count,
+            message: format!("rule does not analyze {count} source file(s)"),
+        }],
+    };
+    let mut baseline = large_file_report();
+    baseline
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .insert("reforge.codebase.large_file".into(), unsupported(2));
+
+    let same = baseline.clone();
+    assert_eq!(
+        same.compare_to(&baseline).issues[&baseline.issues[0].id].state,
+        BaselineState::Unchanged
+    );
+
+    let mut changed_count = baseline.clone();
+    changed_count
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .insert("reforge.codebase.large_file".into(), unsupported(3));
+    assert_eq!(
+        changed_count.compare_to(&baseline).issues[&baseline.issues[0].id].state,
+        BaselineState::Unknown
+    );
+
+    let mut parse_failed = baseline.clone();
+    parse_failed
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .get_mut("reforge.codebase.large_file")
+        .unwrap()
+        .limitations
+        .push(CoverageLimitation {
+            code: "parse_failure".into(),
+            count: 1,
+            message: "source files could not be parsed".into(),
+        });
+    assert_eq!(
+        parse_failed.compare_to(&baseline).issues[&baseline.issues[0].id].state,
+        BaselineState::Unknown
+    );
+}
+
+#[test]
 fn schema_version_validation_distinguishes_older_and_newer_versions() {
     let mut older = large_file_report();
     older.schema_version = REPORT_SCHEMA_VERSION - 1;

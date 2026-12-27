@@ -143,44 +143,147 @@ enum RustToken {
 pub(super) fn rust_use_paths(source: &str) -> Vec<(usize, Vec<String>)> {
     let tokens = tokenize_rust(source);
     let mut results = Vec::new();
-    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut brace_stack: Vec<(bool, bool)> = Vec::new();
     let mut inline_mod_depth = 0usize;
+    let mut cfg_test_depth = 0usize;
+    let mut pending_cfg_test = false;
     let mut i = 0;
 
     while i < tokens.len() {
+        if let Some((is_cfg_test, next)) = parse_rust_attribute(&tokens, i) {
+            pending_cfg_test |= is_cfg_test;
+            i = next;
+            continue;
+        }
         match &tokens[i] {
             RustToken::Ident(word) if word == "mod" && is_inline_mod_header(&tokens, i) => {
-                brace_stack.push(true);
+                let is_test = std::mem::take(&mut pending_cfg_test);
+                brace_stack.push((true, is_test));
                 inline_mod_depth += 1;
+                if is_test {
+                    cfg_test_depth += 1;
+                }
                 i += 3;
             }
             RustToken::LBrace => {
-                brace_stack.push(false);
+                let is_test = std::mem::take(&mut pending_cfg_test);
+                brace_stack.push((false, is_test));
+                if is_test {
+                    cfg_test_depth += 1;
+                }
                 i += 1;
             }
             RustToken::RBrace => {
-                if brace_stack.pop() == Some(true) {
-                    inline_mod_depth = inline_mod_depth.saturating_sub(1);
+                pending_cfg_test = false;
+                if let Some((is_mod, is_test)) = brace_stack.pop() {
+                    if is_mod {
+                        inline_mod_depth = inline_mod_depth.saturating_sub(1);
+                    }
+                    if is_test {
+                        cfg_test_depth = cfg_test_depth.saturating_sub(1);
+                    }
                 }
                 i += 1;
             }
             RustToken::Ident(word) if word == "use" && is_rust_use_keyword_position(&tokens, i) => {
+                let skip_use = std::mem::take(&mut pending_cfg_test) || cfg_test_depth > 0;
                 i += 1;
-                let mut parser = RustUseParser {
-                    tokens: &tokens,
-                    cursor: &mut i,
-                    prefix: Vec::new(),
-                    inline_mod_depth,
-                    out: &mut results,
-                };
-                parser.parse_tree();
+                if !skip_use {
+                    let mut parser = RustUseParser {
+                        tokens: &tokens,
+                        cursor: &mut i,
+                        prefix: Vec::new(),
+                        inline_mod_depth,
+                        out: &mut results,
+                    };
+                    parser.parse_tree();
+                }
                 advance_past_semicolon(&tokens, &mut i);
+            }
+            RustToken::Semi => {
+                pending_cfg_test = false;
+                i += 1;
             }
             _ => i += 1,
         }
     }
 
     results
+}
+
+fn parse_rust_attribute(tokens: &[RustToken], start: usize) -> Option<(bool, usize)> {
+    if tokens.get(start) != Some(&RustToken::Other('#')) {
+        return None;
+    }
+    let mut cursor = start + 1;
+    if tokens.get(cursor) == Some(&RustToken::Other('!')) {
+        cursor += 1;
+    }
+    if tokens.get(cursor) != Some(&RustToken::Other('[')) {
+        return None;
+    }
+    let content_start = cursor + 1;
+    let mut depth = 1usize;
+    cursor = content_start;
+    while cursor < tokens.len() && depth > 0 {
+        match tokens[cursor] {
+            RustToken::Other('[') => depth += 1,
+            RustToken::Other(']') => depth -= 1,
+            _ => {}
+        }
+        cursor += 1;
+    }
+    let content_end = cursor.saturating_sub(1);
+    let is_cfg_test = is_cfg_test_attr_tokens(&tokens[content_start..content_end]);
+    Some((is_cfg_test, cursor))
+}
+
+fn is_cfg_test_attr_tokens(tokens: &[RustToken]) -> bool {
+    let [
+        RustToken::Ident(cfg),
+        RustToken::Other('('),
+        rest @ ..,
+        RustToken::Other(')'),
+    ] = tokens
+    else {
+        return false;
+    };
+    cfg == "cfg" && contains_positive_test_predicate(rest)
+}
+
+fn contains_positive_test_predicate(tokens: &[RustToken]) -> bool {
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            RustToken::Ident(name) if name == "not" && tokens.get(i + 1) == Some(&RustToken::Other('(')) => {
+                i = skip_paren_group(tokens, i + 1);
+            }
+            RustToken::Ident(name) if name == "test" => {
+                let prev_ident = i > 0 && matches!(tokens[i - 1], RustToken::Other('='));
+                let next_assign = matches!(tokens.get(i + 1), Some(RustToken::Other('=' | '(')));
+                if !prev_ident && !next_assign {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn skip_paren_group(tokens: &[RustToken], open: usize) -> usize {
+    let mut depth = 1usize;
+    let mut i = open + 1;
+    while i < tokens.len() && depth > 0 {
+        match tokens[i] {
+            RustToken::Other('(') => depth += 1,
+            RustToken::Other(')') => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
 }
 
 fn is_inline_mod_header(tokens: &[RustToken], index: usize) -> bool {

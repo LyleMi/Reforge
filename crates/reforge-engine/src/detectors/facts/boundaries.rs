@@ -5,8 +5,9 @@ use crate::lang::{LanguageFamily, adapter_for_path};
 mod js_routes;
 mod surfaces;
 
-use super::resources::{AccessMode, ResourceAccess, ResourceKind, first_quoted_literal};
-use super::{FileContext, leading_spaces};
+use super::context::{
+    AccessMode, FileContext, ResourceAccess, ResourceKind, first_quoted_literal, leading_spaces,
+};
 
 const GUARD_CALL_PREFIXES: &[&str] = &[
     "require_",

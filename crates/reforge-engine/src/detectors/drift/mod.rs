@@ -5,7 +5,7 @@ use crate::detectors::concepts::{is_useful_concept_word, split_identifier_words}
 use crate::detectors::similarity::SourceFile;
 use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::model::{DetectedEvidence, RelatedLocation, Rule};
-use crate::scan::is_test_source;
+use crate::scan::asmdef::is_test_source;
 
 #[derive(Debug, Clone)]
 pub struct ConceptDriftOptions {

@@ -4,7 +4,7 @@ use reforge_schema::{BaselineState, Evidence, Issue, Report, Subject};
 
 use super::git_diff::{ChangedFile, DiffScope};
 use super::hints::UnknownBaselineEntry;
-use super::{FILE_GROWTH_RULES, SHARED_REUSE_RULES};
+use super::rules::{FILE_GROWTH_RULES, SHARED_REUSE_RULES};
 
 const LINE_PROXIMITY_MARGIN: usize = 5;
 

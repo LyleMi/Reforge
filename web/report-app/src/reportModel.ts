@@ -1,7 +1,11 @@
 import { t, type Locale } from "./locale";
-import type { FlowEndpoint, FlowStep, FlowWitness, Issue, Report, Subject } from "./reportTypes";
+import type { Issue, Report, Subject } from "./reportTypes";
 
-export const REPORT_SCHEMA_VERSION = 27;
+export {
+  REPORT_SCHEMA_VERSION,
+  parseEmbeddedReport,
+  validateReport,
+} from "./reportValidation";
 
 export type IssueFilters = {
   query: string;
@@ -40,133 +44,6 @@ const BASELINE_RANK: Record<string, number> = {
 };
 const FALLBACK_BASELINE_RANK = 5;
 
-export function validateReport(value: unknown): Report {
-  if (!value || typeof value !== "object") {
-    throw new Error("Report data must be a JSON object.");
-  }
-  const report = value as Partial<Report> & Record<string, unknown>;
-  validateEnvelope(report);
-  validateRemovedFields(report);
-  validateIssues(report as Report);
-  return report as Report;
-}
-
-function hasValidCounts(report: Partial<Report>): boolean {
-  const { summary, suppression } = report;
-  return Boolean(
-    summary
-    && typeof summary.issue_count === "number"
-    && typeof summary.evidence_count === "number"
-    && typeof summary.scanned_files === "number"
-    && suppression
-    && typeof suppression.evidence_count === "number",
-  );
-}
-
-function validateEnvelope(report: Partial<Report> & Record<string, unknown>): void {
-  if (report.schema_version !== REPORT_SCHEMA_VERSION) {
-    throw new Error(
-      `Unsupported Reforge report schema ${String(report.schema_version ?? "missing")}; this report app requires schema 27.`,
-    );
-  }
-  if (
-    !report.producer?.name
-    || !report.target?.workspace_identity
-    || report.provenance?.identity_scheme !== "reforge-identity-v7"
-    || !report.provenance.scope_digest
-    || !hasValidCounts(report)
-    || !Array.isArray(report.issues)
-    || !report.coverage
-    || Array.isArray(report.coverage)
-  ) {
-    throw new Error("The schema 27 report envelope is incomplete.");
-  }
-}
-
-function validateRemovedFields(report: Record<string, unknown>): void {
-  for (const removed of ["profile", "extensions", "findings"]) {
-    if (removed in report) {
-      throw new Error(`Schema 27 reports must not contain ${removed}.`);
-    }
-  }
-}
-
-function isFlowEndpoint(value: unknown): value is FlowEndpoint {
-  if (!value || typeof value !== "object") return false;
-  const endpoint = value as Record<string, unknown>;
-  return (
-    typeof endpoint.path === "string"
-    && typeof endpoint.symbol === "string"
-    && (endpoint.language === undefined || typeof endpoint.language === "string")
-    && (endpoint.line === undefined || (typeof endpoint.line === "number" && Number.isFinite(endpoint.line)))
-  );
-}
-
-function isFlowStep(value: unknown): value is FlowStep {
-  if (!value || typeof value !== "object") return false;
-  const step = value as Record<string, unknown>;
-  return (
-    typeof step.path === "string"
-    && typeof step.symbol === "string"
-    && typeof step.operation === "string"
-    && typeof step.resolution === "string"
-    && (step.line === undefined || (typeof step.line === "number" && Number.isFinite(step.line)))
-  );
-}
-
-function isValidWitness(value: unknown): value is FlowWitness {
-  if (!value || typeof value !== "object") return false;
-  const witness = value as Record<string, unknown>;
-  return (
-    isFlowEndpoint(witness.source)
-    && isFlowEndpoint(witness.sink)
-    && typeof witness.resolution === "string"
-    && typeof witness.function_hops === "number"
-    && Number.isFinite(witness.function_hops)
-    && typeof witness.module_hops === "number"
-    && Number.isFinite(witness.module_hops)
-    && Array.isArray(witness.ordered_steps)
-    && witness.ordered_steps.every(isFlowStep)
-  );
-}
-
-function validateIssues(report: Report): void {
-  for (const issue of report.issues) {
-    if (!issue.analysis || !(issue.analysis in report.coverage)) {
-      throw new Error(`Issue ${issue.id} names an analysis absent from coverage.`);
-    }
-    if (!Array.isArray(issue.evidence)) {
-      throw new Error(`Issue ${issue.id} must include an evidence list.`);
-    }
-    for (const evidence of issue.evidence) {
-      for (const measurement of evidence.measurements ?? []) {
-        const invalidValue =
-          typeof measurement.value !== "number" || !Number.isFinite(measurement.value);
-        const invalidThreshold =
-          measurement.threshold !== undefined
-          && (typeof measurement.threshold !== "number"
-            || !Number.isFinite(measurement.threshold));
-        if (invalidValue || invalidThreshold) {
-          throw new Error("Schema 27 measurements must use JSON numbers.");
-        }
-      }
-      if (evidence.witness !== undefined && !isValidWitness(evidence.witness)) {
-        throw new Error(`Issue ${issue.id} includes a malformed flow witness.`);
-      }
-    }
-  }
-}
-
-export function parseEmbeddedReport(): { report?: Report; error?: string } {
-  const node = document.getElementById("reforge-report-data");
-  if (!node?.textContent?.trim()) return { error: "Missing JSON report data." };
-  try {
-    return { report: validateReport(JSON.parse(node.textContent)) };
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "Invalid report JSON." };
-  }
-}
-
 export function subjectLabel(subject: Subject, locale: Locale = "en"): string {
   if (subject.kind === "repository") return t(locale, "repositorySubject");
   if (subject.kind === "symbol") {
@@ -203,6 +80,50 @@ function appendSubjectSearchParts(subject: Subject, parts: string[]): void {
   }
 }
 
+function appendEndpointSearchParts(endpoint: unknown, parts: string[]): void {
+  if (!endpoint || typeof endpoint !== "object") return;
+  const record = endpoint as Record<string, unknown>;
+  if (typeof record.path === "string") parts.push(record.path);
+  if (typeof record.symbol === "string") parts.push(record.symbol);
+  if (typeof record.line === "number" && Number.isFinite(record.line)) {
+    parts.push(String(record.line));
+  }
+}
+
+function appendStepSearchParts(step: unknown, parts: string[]): void {
+  if (!step || typeof step !== "object") return;
+  const record = step as Record<string, unknown>;
+  appendEndpointSearchParts(record, parts);
+  if (typeof record.operation === "string") parts.push(record.operation);
+  if (typeof record.resolution === "string") parts.push(record.resolution);
+}
+
+function appendWitnessSearchParts(witness: unknown, parts: string[]): void {
+  if (!witness || typeof witness !== "object") return;
+  const record = witness as Record<string, unknown>;
+  appendEndpointSearchParts(record.source, parts);
+  appendEndpointSearchParts(record.sink, parts);
+  if (typeof record.resolution === "string") {
+    parts.push(record.resolution);
+  }
+  if (Array.isArray(record.ordered_steps)) {
+    for (const step of record.ordered_steps) {
+      appendStepSearchParts(step, parts);
+    }
+  }
+}
+
+function appendEvidenceSearchParts(evidence: Issue["evidence"][number], parts: string[]): void {
+  parts.push(evidence.id, evidence.rule, evidence.message);
+  for (const loc of evidence.locations ?? []) {
+    parts.push(loc.path, loc.symbol ?? "", loc.line === undefined ? "" : String(loc.line));
+  }
+  for (const m of evidence.measurements ?? []) {
+    parts.push(m.name, String(m.value), m.unit);
+  }
+  appendWitnessSearchParts(evidence.witness, parts);
+}
+
 function buildIssueSearchText(issue: Issue): string {
   const parts: string[] = [
     issue.id,
@@ -215,46 +136,7 @@ function buildIssueSearchText(issue: Issue): string {
   ];
   appendSubjectSearchParts(issue.subject, parts);
   for (const evidence of issue.evidence) {
-    parts.push(evidence.id, evidence.rule, evidence.message);
-    for (const loc of evidence.locations ?? []) {
-      parts.push(loc.path, loc.symbol ?? "", loc.line === undefined ? "" : String(loc.line));
-    }
-    for (const m of evidence.measurements ?? []) {
-      parts.push(m.name, String(m.value), m.unit);
-    }
-    if (evidence.witness && typeof evidence.witness === "object") {
-      const { source, sink, resolution, ordered_steps } = evidence.witness;
-      if (source && typeof source === "object") {
-        if (typeof source.path === "string") parts.push(source.path);
-        if (typeof source.symbol === "string") parts.push(source.symbol);
-        if (typeof source.line === "number" && Number.isFinite(source.line)) {
-          parts.push(String(source.line));
-        }
-      }
-      if (sink && typeof sink === "object") {
-        if (typeof sink.path === "string") parts.push(sink.path);
-        if (typeof sink.symbol === "string") parts.push(sink.symbol);
-        if (typeof sink.line === "number" && Number.isFinite(sink.line)) {
-          parts.push(String(sink.line));
-        }
-      }
-      if (typeof resolution === "string") {
-        parts.push(resolution);
-      }
-      if (Array.isArray(ordered_steps)) {
-        for (const step of ordered_steps) {
-          if (step && typeof step === "object") {
-            if (typeof step.path === "string") parts.push(step.path);
-            if (typeof step.symbol === "string") parts.push(step.symbol);
-            if (typeof step.operation === "string") parts.push(step.operation);
-            if (typeof step.resolution === "string") parts.push(step.resolution);
-            if (typeof step.line === "number" && Number.isFinite(step.line)) {
-              parts.push(String(step.line));
-            }
-          }
-        }
-      }
-    }
+    appendEvidenceSearchParts(evidence, parts);
   }
   return parts.filter(Boolean).join("\n").toLowerCase();
 }

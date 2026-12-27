@@ -20,10 +20,15 @@ use crate::pathing::{display_path, strip_verbatim_prefix};
 
 use super::asmdef::{AsmdefCache, is_csharp_test_source, is_test_path_with_cache};
 use super::coverage::detected_language;
-use super::outline::extract_lightweight_outline;
 use super::plan::is_supported_source;
 use super::progress::{ProgressEvent, ProgressSink};
-use super::{ExecutionPlan, WorkspaceIndex, WorkspacePlan, parse_cache, source};
+use super::{ExecutionPlan, WorkspaceIndex, WorkspacePlan};
+
+mod outline;
+mod parse_cache;
+mod source;
+
+use outline::extract_lightweight_outline;
 
 pub(super) fn resolve_scan_root(args: &EffectiveConfig) -> Result<PathBuf> {
     let canonical = args
@@ -159,7 +164,12 @@ fn scan_files_parallel(
     if worker_count <= 1 || files.len() <= 4 {
         return files
             .iter()
-            .map(|path| scan_single_file(path, options, &cache, &asmdef_cache))
+            .map(|path| {
+                if !is_supported_source(path) {
+                    return Ok(ScannedFileOutcome::Skipped);
+                }
+                scan_single_file(path, options, &cache, &asmdef_cache)
+            })
             .collect();
     }
 
@@ -175,8 +185,11 @@ fn scan_files_parallel(
                             if idx >= files.len() {
                                 break;
                             }
-                            let outcome =
-                                scan_single_file(&files[idx], options, &cache, &asmdef_cache);
+                            let outcome = if !is_supported_source(&files[idx]) {
+                                Ok(ScannedFileOutcome::Skipped)
+                            } else {
+                                scan_single_file(&files[idx], options, &cache, &asmdef_cache)
+                            };
                             local.push((idx, outcome));
                         }
                         local
@@ -203,46 +216,57 @@ fn scan_single_file(
     cache: &Mutex<parse_cache::ParseCache>,
     asmdef_cache: &Mutex<AsmdefCache>,
 ) -> Result<ScannedFileOutcome> {
-    if !is_supported_source(path) {
-        return Ok(ScannedFileOutcome::Skipped);
-    }
-
-    let source_text = match source::read_source(path) {
-        Ok(source) => source,
-        Err(reason) => {
-            return Ok(ScannedFileOutcome::SourceFailure(SourceFailure {
-                path: display_path(path),
-                reason,
-            }));
-        }
+    let source_file = match load_source_file(path) {
+        Ok(file) => file,
+        Err(failure) => return Ok(ScannedFileOutcome::SourceFailure(failure)),
     };
-    let source: Arc<str> = Arc::from(source_text);
+    analyze_loaded_source_file(source_file, options, cache, asmdef_cache)
+}
+
+fn load_source_file(path: &Path) -> std::result::Result<SourceFile, SourceFailure> {
     let display = display_path(path);
-    let is_test =
-        is_test_path_with_cache(path, asmdef_cache) || is_csharp_test_source(path, &source);
+    match source::read_source(path) {
+        Ok(source_text) => Ok(SourceFile {
+            path: path.to_path_buf(),
+            display_path: display,
+            source: Arc::from(source_text),
+        }),
+        Err(reason) => Err(SourceFailure {
+            path: display,
+            reason,
+        }),
+    }
+}
 
-    let (file_metric, detections) =
-        collect_file_observations(&display, &source, is_test, options);
+fn analyze_loaded_source_file(
+    source_file: SourceFile,
+    options: FileScanOptions,
+    cache: &Mutex<parse_cache::ParseCache>,
+    asmdef_cache: &Mutex<AsmdefCache>,
+) -> Result<ScannedFileOutcome> {
+    let is_test = is_test_path_with_cache(&source_file.path, asmdef_cache)
+        || is_csharp_test_source(&source_file.path, &source_file.source);
+    let (file_metric, detections) = collect_file_observations(
+        &source_file.display_path,
+        &source_file.source,
+        is_test,
+        options,
+    );
 
-    let source_file = SourceFile {
-        path: path.to_path_buf(),
-        display_path: display.clone(),
-        source,
-    };
-
-    let (source_file, parsed, parse_failure) = if should_parse_for_plan(path, options.execution) {
-        let (source_file, parsed) = parse_with_shared_cache(source_file, cache)?;
-        let failure = (parsed.is_none() && is_supported_structure_source(path)).then(|| {
-            ParseFailure {
-                path: display,
-                language: detected_language(path).unwrap_or_else(|| "unknown".into()),
-                reason: ParseFailureReason::SyntaxError,
-            }
-        });
-        (source_file, parsed, failure)
-    } else {
-        (source_file, None, None)
-    };
+    let (source_file, parsed, parse_failure) =
+        if should_parse_for_plan(&source_file.path, options.execution) {
+            let (source_file, parsed) = parse_with_shared_cache(source_file, cache)?;
+            let failure = (parsed.is_none() && is_supported_structure_source(&source_file.path))
+                .then(|| ParseFailure {
+                    path: source_file.display_path.clone(),
+                    language: detected_language(&source_file.path)
+                        .unwrap_or_else(|| "unknown".into()),
+                    reason: ParseFailureReason::SyntaxError,
+                });
+            (source_file, parsed, failure)
+        } else {
+            (source_file, None, None)
+        };
 
     let (functions, types) = if !options.execution.collect_raw_metrics {
         parsed.as_ref().map_or_else(

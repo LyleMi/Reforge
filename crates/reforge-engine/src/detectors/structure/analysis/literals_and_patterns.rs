@@ -10,6 +10,7 @@ impl StructureSignalCollector<'_, '_> {
     pub(in crate::detectors::structure) fn collect_literal_occurrence(&mut self, node: Node<'_>) {
         if is_literal_node(node)
             && !has_literal_ancestor(node)
+            && !is_interpolated_shell_string(node, self.traversal.family)
             && !has_repeated_literal_noise_ancestor(node, self.traversal)
             && let Ok(text) = node.utf8_text(self.traversal.source.as_bytes())
             && let Some(literal) = normalize_literal(text)
@@ -49,6 +50,26 @@ pub(in crate::detectors::structure) fn has_literal_ancestor(mut node: Node<'_>) 
     }
 
     false
+}
+
+/// Skip shell double-quoted strings containing variable or command expansions
+/// (e.g. `"$json_file"` in Bash or `"$Path"` in PowerShell), which are
+/// idiomatic variable references rather than repeated static string literals.
+fn is_interpolated_shell_string(node: Node<'_>, family: LanguageFamily) -> bool {
+    if !matches!(family, LanguageFamily::Bash | LanguageFamily::PowerShell) {
+        return false;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).any(|child| {
+        matches!(
+            child.kind(),
+            "simple_expansion"
+                | "expansion"
+                | "command_substitution"
+                | "variable"
+                | "sub_expression"
+        )
+    })
 }
 
 /// Filter out AST positions where repeated string tokens are structural syntax,

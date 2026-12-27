@@ -1,7 +1,6 @@
-use crate::detectors::facts::resources::{first_quoted_literal, quoted_literals};
-use crate::detectors::facts::{
-    FileContext, contains_bounded_token, leading_spaces,
-    strip_code_line_literals_and_comments_for_family,
+use crate::detectors::facts::context::{
+    FileContext, contains_bounded_token, first_quoted_literal, is_outside_quotes, leading_spaces,
+    quoted_literals, strip_code_line_literals_and_comments_for_family,
 };
 use crate::lang::{LanguageFamily, adapter_for_path};
 
@@ -264,7 +263,7 @@ fn parse_rust_clap_builder_flag(trimmed: &str, path: &str, line_no: usize) -> Op
         return None;
     }
     let pos = trimmed.find(".long(")?;
-    if !crate::detectors::facts::is_outside_quotes(trimmed, pos) {
+    if !is_outside_quotes(trimmed, pos) {
         return None;
     }
     let literal = first_quoted_literal(&trimmed[pos + ".long(".len()..])?;
@@ -306,7 +305,7 @@ fn parse_go_cli_flag_line(trimmed: &str, path: &str, line_no: usize) -> Option<C
         let Some(pos) = trimmed.find(&needle) else {
             continue;
         };
-        if !crate::detectors::facts::is_outside_quotes(trimmed, pos) {
+        if !is_outside_quotes(trimmed, pos) {
             continue;
         }
         let after = &trimmed[pos + needle.len()..];

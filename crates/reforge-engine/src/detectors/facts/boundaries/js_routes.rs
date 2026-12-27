@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::{BoundaryEntry, HttpMethod};
-use crate::detectors::facts::FileContext;
-use crate::detectors::facts::resources::first_quoted_literal;
+use crate::detectors::facts::context::{FileContext, first_quoted_literal};
 
 pub(super) fn extract_js_ts_routes(ctx: &FileContext<'_>, entries: &mut Vec<BoundaryEntry>) {
     for index in 0..ctx.lines.len() {

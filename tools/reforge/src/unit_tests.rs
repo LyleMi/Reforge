@@ -227,6 +227,7 @@ fn config_show_materializes_all_preset_threshold_sources() {
     sources.insert("codebase.preset".into(), "cli --set".into());
     materialize_preset_thresholds(&mut value, &mut sources).unwrap();
     for (key, expected) in [
+        ("codebase.max-file-lines", 600),
         ("codebase.max-dir-files", 30),
         ("codebase.min-similar-functions", 2),
         ("codebase.min-function-tokens", 60),
@@ -502,14 +503,20 @@ fn discovered_config_overlays_built_in_defaults() {
     let mut defaults: toml::Value = toml::from_str(default_config()).unwrap();
     let configured: toml::Value =
         toml::from_str("version = 2\n[dataflow.search]\nmax-path-steps = 22\n").unwrap();
-    merge_config(&mut defaults, configured);
+    merge_config(&mut defaults, configured.clone());
     assert_eq!(
         value_at(&defaults, "dataflow.search.max-path-steps").and_then(toml::Value::as_integer),
         Some(22)
     );
     assert_eq!(
-        value_at(&defaults, "codebase.max-file-lines").and_then(toml::Value::as_integer),
-        Some(600)
+        value_at(&defaults, "codebase.preset").and_then(toml::Value::as_str),
+        Some("balanced")
+    );
+    assert_eq!(value_at(&defaults, "codebase.max-file-lines"), None);
+    let effective = effective_config_with_preset(&configured).unwrap();
+    assert_eq!(
+        value_at(&effective, "codebase.max-file-lines").and_then(toml::Value::as_integer),
+        Some(800)
     );
 }
 

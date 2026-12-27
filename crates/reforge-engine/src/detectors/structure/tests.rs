@@ -267,3 +267,31 @@ fn repeat_tags() -> (&'static str, &'static str, usize, usize) {
     );
     Ok(())
 }
+
+#[test]
+fn repeated_literal_ignores_shell_variable_expansions_but_keeps_static_strings() -> Result<()> {
+    let source = r#"#!/usr/bin/env bash
+run_steps() {
+    echo "$json_file"
+    cat "$json_file"
+    rm -f "$json_file"
+    echo "Repeated Static Error Message"
+    echo "Repeated Static Error Message"
+}
+"#;
+    let detections = scan_structure(&[SourceFile::new("scripts/run.sh", source)], &options())?;
+    assert!(
+        detections
+            .iter()
+            .all(|d| !d.message.contains("$json_file")),
+        "quoted shell variable expansions must not be flagged as repeated literals: {detections:#?}"
+    );
+    assert!(
+        detections
+            .iter()
+            .any(|d| d.kind == Rule::RepeatedLiteral
+                && d.message.contains("Repeated Static Error Message")),
+        "repeated static shell strings should still be detected: {detections:#?}"
+    );
+    Ok(())
+}

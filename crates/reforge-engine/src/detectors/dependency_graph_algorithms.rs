@@ -18,11 +18,16 @@ pub(super) fn internal_edge_count(graph: &DependencyGraph, paths: &[String]) -> 
 
 pub(super) fn edge_density_percent(edge_count: usize, node_count: usize) -> usize {
     let possible_edges = node_count.saturating_mul(node_count.saturating_sub(1));
-    if possible_edges == 0 {
+    rounded_percent(edge_count, possible_edges)
+}
+
+fn rounded_percent(numerator: usize, denominator: usize) -> usize {
+    const PERCENT_SCALE: usize = 100;
+    if denominator == 0 {
         return 0;
     }
 
-    ((edge_count * 100) + (possible_edges / 2)) / possible_edges
+    ((numerator * PERCENT_SCALE) + (denominator / 2)) / denominator
 }
 
 pub(super) fn fan_in_counts(graph: &DependencyGraph) -> BTreeMap<String, usize> {
@@ -150,12 +155,7 @@ fn component_dependency_depth(
 }
 
 pub(super) fn instability_percent(fan_in: usize, fan_out: usize) -> usize {
-    let total = fan_in + fan_out;
-    if total == 0 {
-        return 0;
-    }
-
-    ((fan_out * 100) + (total / 2)) / total
+    rounded_percent(fan_out, fan_in + fan_out)
 }
 
 pub(super) fn is_hub_degree(degree: usize, baseline: usize) -> bool {

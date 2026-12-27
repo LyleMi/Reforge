@@ -103,18 +103,31 @@ fn check_rule_coverage(report: &Report, rule: &str, failures: &mut BTreeSet<Stri
                 "{rule}: explicitly enable this rule in rules.enable"
             ));
         }
-        Some(receipt)
-            if !matches!(
-                receipt.status,
-                CoverageStatus::Observed | CoverageStatus::NotApplicable
-            ) || !receipt.limitations.is_empty() =>
-        {
+        Some(receipt) if !rule_coverage_complete_for_supported_languages(receipt) => {
             failures.insert(format!(
                 "{rule}: incomplete coverage ({:?})",
                 receipt.status
             ));
         }
         _ => {}
+    }
+}
+
+fn rule_coverage_complete_for_supported_languages(
+    receipt: &reforge_schema::RuleExecution,
+) -> bool {
+    match receipt.status {
+        CoverageStatus::Observed | CoverageStatus::NotApplicable => {
+            receipt.limitations.is_empty()
+        }
+        CoverageStatus::Partial => {
+            !receipt.limitations.is_empty()
+                && receipt
+                    .limitations
+                    .iter()
+                    .all(|limitation| limitation.code == "unsupported_language")
+        }
+        _ => false,
     }
 }
 

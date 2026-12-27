@@ -4,7 +4,7 @@ use crate::configuration::{
 
 use super::super::{GuardAlert, guard_finding};
 use super::{ConfigDiff, find_line_number};
-use crate::check::CONFIG_TAMPERING_RULE;
+use crate::check::rules::CONFIG_TAMPERING_RULE;
 use crate::check::hints::CheckFinding;
 
 struct ThresholdComparison<'a> {

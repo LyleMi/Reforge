@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 
+use crate::io::{packet_digest, site_id};
 use crate::model::{LabelFile, ReviewPacket};
-use crate::packet::{packet_digest, site_id};
 
 pub(crate) const DIMENSIONS: [&str; 7] = [
     "instrumentation_correctness",

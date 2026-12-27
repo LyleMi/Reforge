@@ -169,6 +169,8 @@ pub(super) fn resolve_method(
     None
 }
 
+const MAX_IMPORT_EXPANSION_STEPS: usize = 16;
+
 fn resolve_candidate(
     candidate: &str,
     crate_key: &str,
@@ -176,7 +178,8 @@ fn resolve_candidate(
 ) -> Option<(String, usize)> {
     let mut current = candidate.to_string();
     let mut seen = BTreeSet::new();
-    loop {
+    let mut used_imports = BTreeSet::new();
+    for _ in 0..=MAX_IMPORT_EXPANSION_STEPS {
         if !seen.insert(current.clone()) {
             return None;
         }
@@ -186,11 +189,19 @@ fn resolve_candidate(
         {
             return (indices.len() == 1).then_some((current, indices[0]));
         }
-        current = expand_import_step(&current, crate_key, graph)?;
+        let (next, edge) = expand_import_step(&current, crate_key, graph, &used_imports)?;
+        used_imports.insert(edge);
+        current = next;
     }
+    None
 }
 
-fn expand_import_step(current: &str, crate_key: &str, graph: &FlowGraph) -> Option<String> {
+fn expand_import_step(
+    current: &str,
+    crate_key: &str,
+    graph: &FlowGraph,
+    used_imports: &BTreeSet<(String, String)>,
+) -> Option<(String, (String, String))> {
     let mut search_end = current.len();
     while let Some(pos) = current[..search_end].rfind("::") {
         let module = &current[..pos];
@@ -199,15 +210,18 @@ fn expand_import_step(current: &str, crate_key: &str, graph: &FlowGraph) -> Opti
             Some((segment, suffix)) => (segment, Some(suffix)),
             None => (remainder, None),
         };
-        if let Some(target) = graph
-            .imports
-            .get(&resolution_key(crate_key, module))
-            .and_then(|imports| imports.get(segment))
+        let edge = (module.to_owned(), segment.to_owned());
+        if !used_imports.contains(&edge)
+            && let Some(target) = graph
+                .imports
+                .get(&resolution_key(crate_key, module))
+                .and_then(|imports| imports.get(segment))
         {
-            return Some(match suffix {
+            let expanded = match suffix {
                 Some(suffix) => format!("{target}::{suffix}"),
                 None => target.clone(),
-            });
+            };
+            return Some((expanded, edge));
         }
         search_end = pos;
     }

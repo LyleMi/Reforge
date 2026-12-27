@@ -48,7 +48,7 @@ pub(super) fn evaluate(graph: &FlowGraph, config: &DataFlowConfig) -> ObserveRes
                 && node.name != "self"
                 && incoming.get(&index).copied().unwrap_or_default() == 0)
                 .then_some(node)
-                .filter(|node| !crate::scan::is_test_source(std::path::Path::new(&node.path)))
+                .filter(|node| !crate::scan::asmdef::is_test_source(std::path::Path::new(&node.path)))
                 .map(|_| index)
         })
         .collect::<Vec<_>>();

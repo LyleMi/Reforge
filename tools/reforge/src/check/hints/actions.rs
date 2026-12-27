@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use reforge_schema::Issue;
 
 use super::CheckLocation;
-use crate::check::FILE_GROWTH_RULES;
+use crate::check::rules::FILE_GROWTH_RULES;
 use crate::check::git_diff::DiffScope;
 
 const SHARED_PATH_TOKENS: &[&str] = &[

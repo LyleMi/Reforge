@@ -42,7 +42,7 @@ struct OutlineCollector<'a> {
 
 impl OutlineCollector<'_> {
     fn visit(&mut self, node: Node<'_>) {
-        if let Some(name) = outline_function_name(node, self.family, self.source) {
+        if let Some(name) = self.outline_function_name(node) {
             let start = node.start_position().row;
             let end = node.end_position().row;
             self.functions.push(FunctionRawMetric {
@@ -57,7 +57,7 @@ impl OutlineCollector<'_> {
             });
         }
         if self.include_types
-            && let Some(name) = outline_type_name(node, self.family, self.source)
+            && let Some(name) = self.outline_type_name(node)
         {
             let start = node.start_position().row;
             let end = node.end_position().row;
@@ -75,45 +75,91 @@ impl OutlineCollector<'_> {
             self.visit(child);
         }
     }
-}
 
-fn outline_function_name(node: Node<'_>, family: LanguageFamily, source: &str) -> Option<String> {
-    let kind = node.kind();
-    match family {
-        LanguageFamily::JavaScriptTypeScript
-            if matches!(
+    fn outline_function_name(&self, node: Node<'_>) -> Option<String> {
+        let kind = node.kind();
+        match self.family {
+            LanguageFamily::JavaScriptTypeScript
+                if matches!(
+                    kind,
+                    FUNCTION_DECLARATION
+                        | GENERATOR_FUNCTION_DECLARATION
+                        | METHOD_DEFINITION
+                        | ARROW_FUNCTION
+                        | "function_expression"
+                ) =>
+            {
+                js_ts_function_name(node, self.source)
+            }
+            LanguageFamily::Kotlin if kind == FUNCTION_DECLARATION => {
+                child_by_kind(node, "function_body")?;
+                node.child_by_field_name(NAME_FIELD)?
+                    .utf8_text(self.source.as_bytes())
+                    .ok()
+                    .map(str::to_string)
+            }
+            LanguageFamily::PowerShell if kind == "function_statement" => {
+                child_by_kind(node, "script_block")?;
+                child_by_kind(node, "function_name")?
+                    .utf8_text(self.source.as_bytes())
+                    .ok()
+                    .map(str::to_string)
+            }
+            _ if is_standard_function_node(self.family, kind) => {
+                node.child_by_field_name(BODY_FIELD)?;
+                node.child_by_field_name(NAME_FIELD)?
+                    .utf8_text(self.source.as_bytes())
+                    .ok()
+                    .map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+
+    fn outline_type_name(&self, node: Node<'_>) -> Option<String> {
+        let kind = node.kind();
+        let is_type = match self.family {
+            LanguageFamily::Rust => {
+                matches!(kind, "struct_item" | "enum_item" | "trait_item" | "impl_item")
+            }
+            LanguageFamily::JavaScriptTypeScript => matches!(
                 kind,
-                FUNCTION_DECLARATION
-                    | GENERATOR_FUNCTION_DECLARATION
-                    | METHOD_DEFINITION
-                    | ARROW_FUNCTION
-                    | "function_expression"
-            ) =>
-        {
-            js_ts_function_name(node, source)
-        }
-        LanguageFamily::Kotlin if kind == FUNCTION_DECLARATION => {
-            child_by_kind(node, "function_body")?;
-            node.child_by_field_name(NAME_FIELD)?
-                .utf8_text(source.as_bytes())
-                .ok()
-                .map(str::to_string)
-        }
-        LanguageFamily::PowerShell if kind == "function_statement" => {
-            child_by_kind(node, "script_block")?;
-            child_by_kind(node, "function_name")?
-                .utf8_text(source.as_bytes())
-                .ok()
-                .map(str::to_string)
-        }
-        _ if is_standard_function_node(family, kind) => {
-            node.child_by_field_name(BODY_FIELD)?;
-            node.child_by_field_name(NAME_FIELD)?
-                .utf8_text(source.as_bytes())
-                .ok()
-                .map(str::to_string)
-        }
-        _ => None,
+                CLASS_DECLARATION | INTERFACE_DECLARATION | "type_alias_declaration"
+            ),
+            LanguageFamily::Python => kind == "class_definition",
+            LanguageFamily::Go => kind == "type_spec",
+            LanguageFamily::Java => matches!(
+                kind,
+                CLASS_DECLARATION
+                    | INTERFACE_DECLARATION
+                    | ENUM_DECLARATION
+                    | "annotation_type_declaration"
+            ),
+            LanguageFamily::CSharp => matches!(
+                kind,
+                CLASS_DECLARATION
+                    | INTERFACE_DECLARATION
+                    | "struct_declaration"
+                    | "record_declaration"
+                    | ENUM_DECLARATION
+            ),
+            LanguageFamily::Kotlin => matches!(kind, CLASS_DECLARATION | "object_declaration"),
+            LanguageFamily::Php => matches!(
+                kind,
+                CLASS_DECLARATION | INTERFACE_DECLARATION | "trait_declaration" | ENUM_DECLARATION
+            ),
+            LanguageFamily::Ruby => matches!(kind, "class" | "module"),
+            LanguageFamily::Bash | LanguageFamily::PowerShell => false,
+        };
+        let name_node = match self.family {
+            LanguageFamily::Rust if kind == "impl_item" => node.child_by_field_name("type"),
+            _ if is_type => node.child_by_field_name(NAME_FIELD),
+            _ => None,
+        }?;
+        name_node
+            .utf8_text(self.source.as_bytes())
+            .ok()
+            .map(str::to_string)
     }
 }
 
@@ -151,47 +197,4 @@ fn is_standard_function_node(family: LanguageFamily, kind: &str) -> bool {
             | (LanguageFamily::Php, FUNCTION_DEFINITION | METHOD_DECLARATION)
             | (LanguageFamily::Ruby, "method" | "singleton_method")
     )
-}
-
-fn outline_type_name(node: Node<'_>, family: LanguageFamily, source: &str) -> Option<String> {
-    let kind = node.kind();
-    let is_type = match family {
-        LanguageFamily::Rust => {
-            matches!(kind, "struct_item" | "enum_item" | "trait_item" | "impl_item")
-        }
-        LanguageFamily::JavaScriptTypeScript => matches!(
-            kind,
-            CLASS_DECLARATION | INTERFACE_DECLARATION | "type_alias_declaration"
-        ),
-        LanguageFamily::Python => kind == "class_definition",
-        LanguageFamily::Go => kind == "type_spec",
-        LanguageFamily::Java => matches!(
-            kind,
-            CLASS_DECLARATION
-                | INTERFACE_DECLARATION
-                | ENUM_DECLARATION
-                | "annotation_type_declaration"
-        ),
-        LanguageFamily::CSharp => matches!(
-            kind,
-            CLASS_DECLARATION
-                | INTERFACE_DECLARATION
-                | "struct_declaration"
-                | "record_declaration"
-                | ENUM_DECLARATION
-        ),
-        LanguageFamily::Kotlin => matches!(kind, CLASS_DECLARATION | "object_declaration"),
-        LanguageFamily::Php => matches!(
-            kind,
-            CLASS_DECLARATION | INTERFACE_DECLARATION | "trait_declaration" | ENUM_DECLARATION
-        ),
-        LanguageFamily::Ruby => matches!(kind, "class" | "module"),
-        LanguageFamily::Bash | LanguageFamily::PowerShell => false,
-    };
-    is_type
-        .then(|| node.child_by_field_name(NAME_FIELD))
-        .flatten()?
-        .utf8_text(source.as_bytes())
-        .ok()
-        .map(str::to_string)
 }

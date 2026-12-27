@@ -15,6 +15,7 @@ mod assembly_scanning;
 mod asset_scanning;
 mod csharp_scanning;
 mod projection;
+mod scan_support;
 mod scanning;
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use reforge_schema::{Evidence, Issue, Location, Measurement, Subject, SuppressionSummary};
 use serde::Serialize;
 
-use super::SHARED_REUSE_RULES;
+use super::rules::SHARED_REUSE_RULES;
 use super::git_diff::{DiffScope, normalize_rel_path};
 
 mod actions;

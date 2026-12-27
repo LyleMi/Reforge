@@ -9,8 +9,8 @@ export type Subject =
 export type Location = { path: string; line?: number; symbol?: string };
 export type Measurement = { name: string; value: number; threshold?: number; unit: string };
 export type FlowResolution = "exact" | "modeled" | "unresolved" | "unsupported";
-export type FlowEndpoint = { path: string; symbol: string; language: string; line?: number };
-export type FlowStep = { path: string; symbol: string; line?: number; operation: string; resolution: FlowResolution };
+export type FlowEndpoint = Location & { symbol: string; language: string };
+export type FlowStep = Location & { symbol: string; operation: string; resolution: FlowResolution };
 export type FlowWitness = {
   source: FlowEndpoint;
   sink: FlowEndpoint;

@@ -293,6 +293,26 @@ run_check_mode() {
     set -e
 }
 
+append_analyze_sidecar_flag() {
+    local file_path="$1"
+    local flag_name="$2"
+    [ -n "$file_path" ] || return 0
+    mkdir -p "$(dirname "$file_path")"
+    extra_args_has_flag "$flag_name" || cmd_args+=("$flag_name" "$file_path")
+}
+
+verify_analyze_sidecar() {
+    local file_path="$1"
+    local label="$2"
+    local out_var="$3"
+    [ -n "$file_path" ] || return 0
+    if [ -s "$file_path" ]; then
+        printf -v "$out_var" '%s' "$file_path"
+    elif [ -s "$json_file" ]; then
+        die "Failed to generate ${label} report at ${file_path}"
+    fi
+}
+
 run_analyze_mode() {
     cmd_args=("$reforge_bin" "analyze" "$target_path")
     extra_args_has_flag "$FLAG_REPRODUCIBLE" || cmd_args+=("$FLAG_REPRODUCIBLE")
@@ -306,14 +326,8 @@ run_analyze_mode() {
         cmd_args+=("--output" "json" "--output-file" "$json_file")
     fi
 
-    if [ -n "$sarif_file" ]; then
-        mkdir -p "$(dirname "$sarif_file")"
-        extra_args_has_flag "--sarif-output" || cmd_args+=("--sarif-output" "$sarif_file")
-    fi
-    if [ -n "$html_file" ]; then
-        mkdir -p "$(dirname "$html_file")"
-        extra_args_has_flag "--html-output" || cmd_args+=("--html-output" "$html_file")
-    fi
+    append_analyze_sidecar_flag "$sarif_file" "--sarif-output"
+    append_analyze_sidecar_flag "$html_file" "--html-output"
 
     [ -z "$gate_mode" ] || cmd_args+=("--gate" "$gate_mode")
     for rule_id in ${GATE_RULES_ARR[@]+"${GATE_RULES_ARR[@]}"}; do cmd_args+=("--gate-rule" "$rule_id"); done
@@ -325,20 +339,8 @@ run_analyze_mode() {
     raw_exit_code=$?
     set -e
 
-    if [ -n "$sarif_file" ]; then
-        if [ -s "$sarif_file" ]; then
-            emitted_sarif="$sarif_file"
-        elif [ -s "$json_file" ]; then
-            die "Failed to generate SARIF report at ${sarif_file}"
-        fi
-    fi
-    if [ -n "$html_file" ]; then
-        if [ -s "$html_file" ]; then
-            emitted_html="$html_file"
-        elif [ -s "$json_file" ]; then
-            die "Failed to generate HTML report at ${html_file}"
-        fi
-    fi
+    verify_analyze_sidecar "$sarif_file" "SARIF" emitted_sarif
+    verify_analyze_sidecar "$html_file" "HTML" emitted_html
 }
 
 if is_check_mode; then

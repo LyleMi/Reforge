@@ -493,6 +493,32 @@ install_agy_agent() {
     fi
 }
 
+try_install_claude_global_plugin() {
+    allow_explicit=$1
+    base=$2
+    if [ "$allow_explicit" -ne 1 ] || [ -n "$project_dir" ] || [ "$mode" != plugin ]; then
+        return 1
+    fi
+    if [ -n "$explicit_plugin_dir" ]; then
+        install_claude_plugin "$explicit_plugin_dir"
+        return 0
+    fi
+    if [ "$explicit_mode" -eq 1 ]; then
+        install_claude_plugin "$base/plugins/reforge"
+        return 0
+    fi
+    return 1
+}
+
+install_dsh_hook_for_scope() {
+    base=$1
+    if [ -n "$project_dir" ]; then
+        install_dsh_hook_example "$project_dir/.dsh/cordis.patch.reforge.yml"
+    else
+        install_dsh_hook_example "$base/cordis.patch.reforge.yml"
+    fi
+}
+
 install_portable_agent() {
     selected=$1
     allow_explicit=${2:-0}
@@ -509,15 +535,8 @@ install_portable_agent() {
 
     base=$(portable_agent_base "$selected" "$allow_explicit")
 
-    if [ "$selected" = claude ] && [ "$allow_explicit" -eq 1 ] && [ -z "$project_dir" ] && [ "$mode" = plugin ]; then
-        if [ -n "$explicit_plugin_dir" ]; then
-            install_claude_plugin "$explicit_plugin_dir"
-            return
-        fi
-        if [ "$explicit_mode" -eq 1 ]; then
-            install_claude_plugin "$base/plugins/reforge"
-            return
-        fi
+    if [ "$selected" = claude ] && try_install_claude_global_plugin "$allow_explicit" "$base"; then
+        return
     fi
 
     instructions=$(portable_agent_instruction_path "$selected" "$base")
@@ -528,14 +547,7 @@ install_portable_agent() {
 
     install_instruction_file "$instructions" "$selected"
     [ -z "$skills" ] || install_skill_set "$skills"
-
-    if [ "$selected" = dsh ]; then
-        if [ -n "$project_dir" ]; then
-            install_dsh_hook_example "$project_dir/.dsh/cordis.patch.reforge.yml"
-        else
-            install_dsh_hook_example "$base/cordis.patch.reforge.yml"
-        fi
-    fi
+    [ "$selected" != dsh ] || install_dsh_hook_for_scope "$base"
 }
 
 if [ "$agent" = all ]; then

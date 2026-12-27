@@ -1,6 +1,6 @@
 use anyhow::Result;
 
-use super::super::TEST_WEAKENING_RULE;
+use super::super::rules::TEST_WEAKENING_RULE;
 use super::super::git_diff::ChangedFile;
 use super::super::hints::CheckFinding;
 use super::super::ratchets::{is_comment_only_line, is_test_path, unignored_changed_files};

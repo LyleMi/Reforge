@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use crate::detectors::similarity::SourceFile;
-use crate::scan::is_test_source;
+use crate::scan::asmdef::is_test_source;
 
 use super::constants::{
     CONFIG_BOUNDARY_WORDS, FS_BOUNDARY_WORDS, HTTP_BOUNDARY_WORDS, LOG_BOUNDARY_WORDS, WORD_CONFIG,
