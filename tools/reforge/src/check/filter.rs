@@ -295,6 +295,7 @@ mod tests {
                 .into_iter()
                 .map(|file| (file.path.clone(), file))
                 .collect::<BTreeMap<_, _>>(),
+            ..Default::default()
         }
     }
 

@@ -151,44 +151,50 @@ fn check_file_surface_ratchets(
     flags: RatchetFlags,
     out: &mut Vec<CheckFinding>,
 ) {
+    if !file.has_hunk_data {
+        return;
+    }
     for (line_no, raw_line) in &file.added_lines {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || is_comment_only_line(trimmed) {
-            continue;
+        if !trimmed.is_empty() && !is_comment_only_line(trimmed) {
+            check_ratchet_line(&file.path, *line_no, trimmed, flags, out);
         }
-        if flags.cli && looks_like_new_cli_flag(trimmed) {
-            out.push(ratchet_finding(
-                "new_cli_flag",
-                &file.path,
-                *line_no,
-                format!("Diff introduces a new CLI flag in {}:{}", file.path, line_no),
-                "Reuse existing CLI surface or explicitly approve surface growth before adding another flag.",
-            ));
-        }
-        if flags.env && looks_like_new_env_var(trimmed) {
-            out.push(ratchet_finding(
-                "new_env_var",
-                &file.path,
-                *line_no,
-                format!(
-                    "Diff introduces a new environment variable read in {}:{}",
-                    file.path, line_no
-                ),
-                "Centralize configuration in the repository config layer instead of adding ad-hoc environment switches.",
-            ));
-        }
-        if flags.branches && looks_like_new_fallback_branch(trimmed) {
-            out.push(ratchet_finding(
-                "new_compat_branch",
-                &file.path,
-                *line_no,
-                format!(
-                    "Diff introduces a new compatibility/fallback branch in {}:{}",
-                    file.path, line_no
-                ),
-                "Replace or delete obsolete paths instead of stacking another fallback branch.",
-            ));
-        }
+    }
+}
+
+fn check_ratchet_line(
+    path: &str,
+    line_no: usize,
+    trimmed: &str,
+    flags: RatchetFlags,
+    out: &mut Vec<CheckFinding>,
+) {
+    if flags.cli && looks_like_new_cli_flag(trimmed) {
+        out.push(ratchet_finding(
+            "new_cli_flag",
+            path,
+            line_no,
+            format!("Diff introduces a new CLI flag in {path}:{line_no}"),
+            "Reuse existing CLI surface or explicitly approve surface growth before adding another flag.",
+        ));
+    }
+    if flags.env && looks_like_new_env_var(trimmed) {
+        out.push(ratchet_finding(
+            "new_env_var",
+            path,
+            line_no,
+            format!("Diff introduces a new environment variable read in {path}:{line_no}"),
+            "Centralize configuration in the repository config layer instead of adding ad-hoc environment switches.",
+        ));
+    }
+    if flags.branches && looks_like_new_fallback_branch(trimmed) {
+        out.push(ratchet_finding(
+            "new_compat_branch",
+            path,
+            line_no,
+            format!("Diff introduces a new compatibility/fallback branch in {path}:{line_no}"),
+            "Replace or delete obsolete paths instead of stacking another fallback branch.",
+        ));
     }
 }
 

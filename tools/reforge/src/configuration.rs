@@ -31,7 +31,7 @@ pub(super) fn config(command: ConfigCommand) -> Result<()> {
                 sources.insert(key.into(), "cli --set".into());
             }
             validate_config(&value)?;
-            materialize_low_module_cohesion_thresholds(&mut value, &mut sources)?;
+            materialize_preset_thresholds(&mut value, &mut sources)?;
             render_config_view(
                 &EffectiveConfigView {
                     config_file: path.map(|path| path.display().to_string()),
@@ -44,7 +44,104 @@ pub(super) fn config(command: ConfigCommand) -> Result<()> {
     }
 }
 
-pub(super) fn materialize_low_module_cohesion_thresholds(
+pub(super) struct PresetThresholds {
+    pub(super) integers: &'static [(&'static str, i64)],
+    pub(super) function_similarity: f64,
+}
+
+const STRICT_INT_THRESHOLDS: &[(&str, i64)] = &[
+    ("codebase.max-file-lines", 600),
+    ("codebase.max-dir-files", 30),
+    ("codebase.min-similar-functions", 2),
+    ("codebase.min-function-tokens", 60),
+    ("codebase.max-function-lines", 60),
+    ("codebase.max-function-complexity", 12),
+    ("codebase.max-nesting-depth", 3),
+    ("codebase.max-function-parameters", 4),
+    ("codebase.max-type-lines", 200),
+    ("codebase.max-type-members", 25),
+    ("codebase.max-imports", 25),
+    ("codebase.max-public-items", 20),
+    ("codebase.max-functions-per-file", 35),
+    ("codebase.max-functions-per-100-lines", 10),
+    ("codebase.max-small-function-ratio", 65),
+    ("codebase.min-module-functions", 16),
+    ("codebase.min-clustered-function-percent", 40),
+    ("codebase.min-repeated-literal-occurrences", 8),
+    ("codebase.min-data-clump-occurrences", 3),
+];
+
+const BALANCED_INT_THRESHOLDS: &[(&str, i64)] = &[
+    ("codebase.max-file-lines", 800),
+    ("codebase.max-dir-files", 40),
+    ("codebase.min-similar-functions", 3),
+    ("codebase.min-function-tokens", 80),
+    ("codebase.max-function-lines", 80),
+    ("codebase.max-function-complexity", 15),
+    ("codebase.max-nesting-depth", 4),
+    ("codebase.max-function-parameters", 5),
+    ("codebase.max-type-lines", 250),
+    ("codebase.max-type-members", 30),
+    ("codebase.max-imports", 35),
+    ("codebase.max-public-items", 30),
+    ("codebase.max-functions-per-file", 40),
+    ("codebase.max-functions-per-100-lines", 12),
+    ("codebase.max-small-function-ratio", 70),
+    ("codebase.min-module-functions", 20),
+    ("codebase.min-clustered-function-percent", 50),
+    ("codebase.min-repeated-literal-occurrences", 12),
+    ("codebase.min-data-clump-occurrences", 4),
+];
+
+const RELAXED_INT_THRESHOLDS: &[(&str, i64)] = &[
+    ("codebase.max-file-lines", 1_200),
+    ("codebase.max-dir-files", 60),
+    ("codebase.min-similar-functions", 4),
+    ("codebase.min-function-tokens", 120),
+    ("codebase.max-function-lines", 120),
+    ("codebase.max-function-complexity", 20),
+    ("codebase.max-nesting-depth", 5),
+    ("codebase.max-function-parameters", 6),
+    ("codebase.max-type-lines", 400),
+    ("codebase.max-type-members", 45),
+    ("codebase.max-imports", 50),
+    ("codebase.max-public-items", 45),
+    ("codebase.max-functions-per-file", 60),
+    ("codebase.max-functions-per-100-lines", 18),
+    ("codebase.max-small-function-ratio", 80),
+    ("codebase.min-module-functions", 30),
+    ("codebase.min-clustered-function-percent", 60),
+    ("codebase.min-repeated-literal-occurrences", 20),
+    ("codebase.min-data-clump-occurrences", 6),
+];
+
+pub(super) fn preset_thresholds(preset: &str) -> PresetThresholds {
+    match preset {
+        "strict" => PresetThresholds {
+            integers: STRICT_INT_THRESHOLDS,
+            function_similarity: 0.88,
+        },
+        "relaxed" => PresetThresholds {
+            integers: RELAXED_INT_THRESHOLDS,
+            function_similarity: 0.90,
+        },
+        _ => PresetThresholds {
+            integers: BALANCED_INT_THRESHOLDS,
+            function_similarity: 0.85,
+        },
+    }
+}
+
+pub(super) fn effective_config_with_preset(raw: &toml::Value) -> Result<toml::Value> {
+    let mut effective: toml::Value =
+        toml::from_str(default_config()).expect("built-in configuration must be valid");
+    merge_config(&mut effective, raw.clone());
+    let mut sources = BTreeMap::new();
+    materialize_preset_thresholds(&mut effective, &mut sources)?;
+    Ok(effective)
+}
+
+pub(super) fn materialize_preset_thresholds(
     value: &mut toml::Value,
     sources: &mut BTreeMap<String, String>,
 ) -> Result<()> {
@@ -52,26 +149,47 @@ pub(super) fn materialize_low_module_cohesion_thresholds(
         .get("codebase")
         .and_then(|value| value.get("preset"))
         .and_then(toml::Value::as_str)
-        .unwrap_or("balanced");
-    let (functions, percent) = match preset {
-        "strict" => (16, 40),
-        "relaxed" => (30, 60),
-        _ => (20, 50),
-    };
+        .unwrap_or("balanced")
+        .to_owned();
+    let thresholds = preset_thresholds(&preset);
     let preset_source = sources
         .get("codebase.preset")
         .map(String::as_str)
         .unwrap_or("built-in default");
     let source = format!("{preset} preset ({preset_source})");
-    for (key, threshold) in [
-        ("codebase.min-module-functions", functions),
-        ("codebase.min-clustered-function-percent", percent),
-    ] {
+    for &(key, threshold) in thresholds.integers {
         if value_at(value, key).is_none() {
-            apply_override(value, &format!("{key}={threshold}"))?;
+            set_nested_value(value, key, toml::Value::Integer(threshold))?;
             sources.insert(key.into(), source.clone());
         }
     }
+    let sim_key = "codebase.function-similarity";
+    if value_at(value, sim_key).is_none() {
+        set_nested_value(
+            value,
+            sim_key,
+            toml::Value::Float(thresholds.function_similarity),
+        )?;
+        sources.insert(sim_key.into(), source);
+    }
+    Ok(())
+}
+
+fn set_nested_value(root: &mut toml::Value, key: &str, parsed: toml::Value) -> Result<()> {
+    let mut current = root;
+    let segments = key.split('.').collect::<Vec<_>>();
+    for segment in &segments[..segments.len() - 1] {
+        let table = current
+            .as_table_mut()
+            .with_context(|| format!("cannot set `{key}` because `{segment}` is not a table"))?;
+        current = table
+            .entry((*segment).to_owned())
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+    }
+    let table = current
+        .as_table_mut()
+        .with_context(|| format!("cannot set nested key `{key}`"))?;
+    table.insert(segments[segments.len() - 1].to_owned(), parsed);
     Ok(())
 }
 
@@ -121,11 +239,6 @@ fn load_config_parts(
         toml::from_str(default_config()).expect("built-in configuration must be valid");
     let configured = match &path {
         Some(path) => {
-            if path.file_name().and_then(|name| name.to_str()) != Some(CONFIG_NAME) {
-                bail!(
-                    "Reforge 0.2 only reads versioned {CONFIG_NAME}; regenerate legacy configuration"
-                );
-            }
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read configuration {}", path.display()))?;
             let raw: toml::Value = toml::from_str(&text)
@@ -183,21 +296,7 @@ pub(super) fn apply_override(root: &mut toml::Value, input: &str) -> Result<()> 
         .ok()
         .and_then(|document| document.get("value").cloned())
         .unwrap_or_else(|| toml::Value::String(raw_value.to_owned()));
-    let mut current = root;
-    let segments = key.split('.').collect::<Vec<_>>();
-    for segment in &segments[..segments.len() - 1] {
-        let table = current
-            .as_table_mut()
-            .with_context(|| format!("cannot set `{key}` because `{segment}` is not a table"))?;
-        current = table
-            .entry((*segment).to_owned())
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-    }
-    let table = current
-        .as_table_mut()
-        .with_context(|| format!("cannot set nested key `{key}`"))?;
-    table.insert(segments[segments.len() - 1].to_owned(), parsed);
-    Ok(())
+    set_nested_value(root, key, parsed)
 }
 
 pub(super) fn effective_sources(
@@ -242,10 +341,11 @@ fn visit_leaf_paths(value: &toml::Value, prefix: &str, visitor: &mut impl FnMut(
 }
 
 pub(super) fn render_values(values: &[serde_json::Value], format: TextFormatArg) -> Result<()> {
-    match format {
-        TextFormatArg::Json => serde_json::to_writer_pretty(std::io::stdout().lock(), values)?,
-        TextFormatArg::Yaml => serde_yaml::to_writer(std::io::stdout().lock(), values)?,
+    let rendered = match format {
+        TextFormatArg::Json => serde_json::to_string_pretty(values)?,
+        TextFormatArg::Yaml => serde_yaml::to_string(values)?,
         TextFormatArg::Human => {
+            let mut out = String::new();
             for entry in values {
                 let subjects = entry["subjects"]
                     .as_array()
@@ -280,7 +380,9 @@ pub(super) fn render_values(values: &[serde_json::Value], format: TextFormatArg)
                             .join(", ")
                     })
                     .unwrap_or_default();
-                println!(
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    out,
                     "{}\n  analysis: {}\n  family: {}\n  subjects: {}\n  maturity: {}\n  semantic version: {}\n  validation basis: {}\n  default enabled: {}\n  enforceable: {}\n  observation: {} ({})\n  description: {}\n  guidance: {}\n  languages: {}\n  measurements: {}\n",
                     entry["rule"].as_str().unwrap_or_default(),
                     entry["analysis"].as_str().unwrap_or_default(),
@@ -306,24 +408,28 @@ pub(super) fn render_values(values: &[serde_json::Value], format: TextFormatArg)
                         .unwrap_or_default(),
                 );
             }
+            out
         }
-    }
-    Ok(())
+    };
+    write_text_output(None, &rendered)
 }
 
 pub(super) fn render_config_view(view: &EffectiveConfigView, format: TextFormatArg) -> Result<()> {
-    match format {
-        TextFormatArg::Json => serde_json::to_writer_pretty(std::io::stdout().lock(), view)?,
-        TextFormatArg::Yaml => serde_yaml::to_writer(std::io::stdout().lock(), view)?,
+    let rendered = match format {
+        TextFormatArg::Json => serde_json::to_string_pretty(view)?,
+        TextFormatArg::Yaml => serde_yaml::to_string(view)?,
         TextFormatArg::Human => {
-            println!("{}", toml::to_string_pretty(&view.values)?);
-            println!("Sources:");
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            let _ = writeln!(out, "{}", toml::to_string_pretty(&view.values)?);
+            let _ = writeln!(out, "Sources:");
             for (key, source) in &view.sources {
-                println!("  {key}: {source}");
+                let _ = writeln!(out, "  {key}: {source}");
             }
+            out
         }
-    }
-    Ok(())
+    };
+    write_text_output(None, &rendered)
 }
 
 pub(super) fn config_destination(path: &Path) -> PathBuf {
