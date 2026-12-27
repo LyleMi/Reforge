@@ -1,5 +1,5 @@
 import { t, type Locale } from "./locale";
-import type { Issue, Report, Subject } from "./reportTypes";
+import type { FlowEndpoint, FlowStep, FlowWitness, Issue, Report, Subject } from "./reportTypes";
 
 export const REPORT_SCHEMA_VERSION = 27;
 
@@ -91,6 +91,45 @@ function validateRemovedFields(report: Record<string, unknown>): void {
   }
 }
 
+function isFlowEndpoint(value: unknown): value is FlowEndpoint {
+  if (!value || typeof value !== "object") return false;
+  const endpoint = value as Record<string, unknown>;
+  return (
+    typeof endpoint.path === "string"
+    && typeof endpoint.symbol === "string"
+    && (endpoint.language === undefined || typeof endpoint.language === "string")
+    && (endpoint.line === undefined || (typeof endpoint.line === "number" && Number.isFinite(endpoint.line)))
+  );
+}
+
+function isFlowStep(value: unknown): value is FlowStep {
+  if (!value || typeof value !== "object") return false;
+  const step = value as Record<string, unknown>;
+  return (
+    typeof step.path === "string"
+    && typeof step.symbol === "string"
+    && typeof step.operation === "string"
+    && typeof step.resolution === "string"
+    && (step.line === undefined || (typeof step.line === "number" && Number.isFinite(step.line)))
+  );
+}
+
+function isValidWitness(value: unknown): value is FlowWitness {
+  if (!value || typeof value !== "object") return false;
+  const witness = value as Record<string, unknown>;
+  return (
+    isFlowEndpoint(witness.source)
+    && isFlowEndpoint(witness.sink)
+    && typeof witness.resolution === "string"
+    && typeof witness.function_hops === "number"
+    && Number.isFinite(witness.function_hops)
+    && typeof witness.module_hops === "number"
+    && Number.isFinite(witness.module_hops)
+    && Array.isArray(witness.ordered_steps)
+    && witness.ordered_steps.every(isFlowStep)
+  );
+}
+
 function validateIssues(report: Report): void {
   for (const issue of report.issues) {
     if (!issue.analysis || !(issue.analysis in report.coverage)) {
@@ -110,6 +149,9 @@ function validateIssues(report: Report): void {
         if (invalidValue || invalidThreshold) {
           throw new Error("Schema 27 measurements must use JSON numbers.");
         }
+      }
+      if (evidence.witness !== undefined && !isValidWitness(evidence.witness)) {
+        throw new Error(`Issue ${issue.id} includes a malformed flow witness.`);
       }
     }
   }
@@ -180,11 +222,37 @@ function buildIssueSearchText(issue: Issue): string {
     for (const m of evidence.measurements ?? []) {
       parts.push(m.name, String(m.value), m.unit);
     }
-    if (evidence.witness) {
+    if (evidence.witness && typeof evidence.witness === "object") {
       const { source, sink, resolution, ordered_steps } = evidence.witness;
-      parts.push(source.path, source.symbol, sink.path, sink.symbol, resolution);
-      for (const step of ordered_steps) {
-        parts.push(step.path, step.symbol, step.operation, step.resolution);
+      if (source && typeof source === "object") {
+        if (typeof source.path === "string") parts.push(source.path);
+        if (typeof source.symbol === "string") parts.push(source.symbol);
+        if (typeof source.line === "number" && Number.isFinite(source.line)) {
+          parts.push(String(source.line));
+        }
+      }
+      if (sink && typeof sink === "object") {
+        if (typeof sink.path === "string") parts.push(sink.path);
+        if (typeof sink.symbol === "string") parts.push(sink.symbol);
+        if (typeof sink.line === "number" && Number.isFinite(sink.line)) {
+          parts.push(String(sink.line));
+        }
+      }
+      if (typeof resolution === "string") {
+        parts.push(resolution);
+      }
+      if (Array.isArray(ordered_steps)) {
+        for (const step of ordered_steps) {
+          if (step && typeof step === "object") {
+            if (typeof step.path === "string") parts.push(step.path);
+            if (typeof step.symbol === "string") parts.push(step.symbol);
+            if (typeof step.operation === "string") parts.push(step.operation);
+            if (typeof step.resolution === "string") parts.push(step.resolution);
+            if (typeof step.line === "number" && Number.isFinite(step.line)) {
+              parts.push(String(step.line));
+            }
+          }
+        }
       }
     }
   }

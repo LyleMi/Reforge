@@ -6,7 +6,6 @@ enabled = ["codebase"]
 [scope]
 exclude-tests = true
 ignore-paths = [
-  "assets/report-app.js",
   "crates/reforge-output/assets/report-app.js",
   "web/report-app/src/vite-env.d.ts",
   "tools/reforge-workflow",

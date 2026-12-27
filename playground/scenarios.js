@@ -2,7 +2,7 @@ export const copy = {
   en: {
     language: "Language", docs: "Documentation", heroLabel: "Agent code, reviewed at repository scale", headline: "Fix the bad habits agents leave in your codebase.",
     intro: "The patch works. The tests pass. But the agent copied an old workaround, crossed a boundary, or bent dependencies around the task. Reforge finds the pattern behind the patch—and shows the evidence needed to fix it.",
-    startReview: "See three agent habits ↓", fixtureNote: "Small, built-in repositories. Real analyzer output. Nothing is uploaded.",
+    startReview: "See three agent habits", fixtureNote: "Small, built-in repositories. Real analyzer output. Nothing is uploaded.",
     chooseLabel: "Three plausible patches. Three repository-level mistakes.", scenarios: "Choose the habit you want to inspect.", scenarioHelp: "Each example starts with a small agent task, then connects the patch to the wider pattern it damages.", openExample: "Inspect the evidence",
     selected: "Selected", nowReviewing: "Agent habit under review",
     maintainerTask: "The task", agentChose: "The agent habit", repositoryConflict: "Why it does not fit", reviewResult: "Repository evidence",
@@ -18,7 +18,7 @@ export const copy = {
   "zh-CN": {
     language: "语言", docs: "文档", heroLabel: "从整个仓库审查 Agent 代码", headline: "修掉 Agent 留在代码库里的坏习惯。",
     intro: "Patch 能跑，测试也通过；但 Agent 可能复制了旧权宜之计、越过已有边界，或为了眼前任务扭转依赖。Reforge 找出 Patch 背后的模式，并给出足以动手修正的证据。",
-    startReview: "看看三种 Agent 坏习惯 ↓", fixtureNote: "内置小型仓库、真实分析器输出，不上传任何代码。",
+    startReview: "看看三种 Agent 坏习惯", fixtureNote: "内置小型仓库、真实分析器输出，不上传任何代码。",
     chooseLabel: "三个看似合理的 Patch，三个仓库级错误。", scenarios: "选择一种坏习惯，看看问题在哪。", scenarioHelp: "每个示例从一个小任务出发，再把 Patch 与它破坏的仓库级模式连起来。", openExample: "查看证据",
     selected: "已选择", nowReviewing: "正在审查的 Agent 习惯",
     maintainerTask: "任务", agentChose: "Agent 的坏习惯", repositoryConflict: "为什么不合适",

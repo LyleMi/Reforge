@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "sh ./hooks/reforge-agy-stop.sh",
+        "command": "sh \"${PLUGIN_ROOT:-.}/hooks/reforge-agy-stop.sh\"",
         "timeout": 30
       }
     ]

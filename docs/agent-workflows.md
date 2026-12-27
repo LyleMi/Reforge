@@ -6,6 +6,16 @@ Use `reforge check` as a fast diff-scoped guardrail in local hooks, coding-agent
 
 - **Diff targets:** check working-tree changes (`reforge check .`), staged edits (`reforge check . --staged`), a git ref range (`reforge check . --diff main...HEAD`), or explicit paths (`reforge check . --files src/auth.ts`).
 - **Anti-gaming guards:** by default, `reforge check` fails closed on weakening edits to `reforge.toml` (`reforge.anti_gaming.config_tampering`, opt out with `--allow-config-changes` after human review), added test skips / tautological or deleted test assertions (`reforge.anti_gaming.test_weakening`), and baseline suppression or `unresolved_*` limitation growth when baseline Issues disappear (`reforge.anti_gaming.coverage_regression`). Pass `--advisory` to report without exiting non-zero.
+- **Architecture surface ratchets (`reforge.architecture.surface_ratchet`):** opt-in diff-scoped ratchets configured under `[architecture.ratchets]` in `reforge.toml` (all flags default to `false`):
+
+  ```toml
+  [architecture.ratchets]
+  forbid-new-cli-flags = true       # flags added CLI flag declarations (Rust #[arg(...)], argparse add_argument, .option)
+  forbid-new-env-vars = true        # flags added env reads (os.getenv, os.environ, process.env., std::env::var, env::var)
+  forbid-new-compat-branches = true # flags added if/elif/else if/def/fn/function lines containing legacy/compat/fallback
+  ```
+
+  Evaluates only unignored production code files in the diff scope (honors `scope.ignore-paths` / `--ignore-path` and skips comment-only lines, non-code extensions, and test files/directories). Runs automatically when any ratchet flag is enabled, or selectively via `--rule reforge.architecture.surface_ratchet` (or `--rule reforge.codebase.architecture_contract`). Setting an enabled `forbid-new-*` flag back to `false` in `reforge.toml` is blocked by `reforge.anti_gaming.config_tampering` unless `--allow-config-changes` is passed after review.
 
 ## Optional approval guard (`reforge-workflow`)
 

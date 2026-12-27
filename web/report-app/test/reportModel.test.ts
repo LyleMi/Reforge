@@ -144,4 +144,67 @@ describe("schema 27 report model", () => {
     expect(filterAndSortIssues(indexed, { ...EMPTY_FILTERS, maturity: "stable" }, "en").map(item => item.issue.id)).toEqual(["ri7-policy"]);
     expect(filterAndSortIssues(indexed, { ...EMPTY_FILTERS, baseline: "new" }, "en").map(item => item.issue.id)).toEqual(["ri7-new"]);
   });
+
+  it("validates flow witnesses and handles malformed witnesses defensively during indexing", () => {
+    const validWitness = {
+      source: { path: "src/route.ts", symbol: "searchUser", language: "typescript", line: 12 },
+      sink: { path: "src/db.ts", symbol: "queryUser", language: "typescript", line: 4 },
+      ordered_steps: [
+        { path: "src/route.ts", symbol: "searchUser", line: 15, operation: "call", resolution: "exact" as const },
+      ],
+      function_hops: 1,
+      module_hops: 1,
+      resolution: "exact" as const,
+    };
+    const validReport = report({
+      coverage: {
+        dataflow: { status: "observed", scanned_files: 2 },
+      },
+      issues: [sampleIssue({
+        id: "ri7-flow",
+        analysis: "dataflow",
+        evidence: [{
+          id: "re7-flow",
+          rule: "reforge.dataflow.adapter_flow_bypass",
+          message: "bypasses adapter",
+          witness: validWitness,
+        }],
+      })],
+    });
+    expect(validateReport(validReport).issues).toHaveLength(1);
+    const indexedValid = indexIssues(validReport);
+    expect(filterAndSortIssues(indexedValid, { ...EMPTY_FILTERS, query: "src/route.ts" }, "en")).toHaveLength(1);
+    expect(filterAndSortIssues(indexedValid, { ...EMPTY_FILTERS, query: "exact" }, "en")).toHaveLength(1);
+
+    const malformedReport = report({
+      coverage: { dataflow: { status: "observed", scanned_files: 2 } },
+      issues: [sampleIssue({
+        id: "ri7-bad-witness",
+        analysis: "dataflow",
+        evidence: [{
+          id: "re7-bad",
+          rule: "reforge.dataflow.adapter_flow_bypass",
+          message: "malformed",
+          witness: { source: null, sink: undefined, ordered_steps: "bad" } as unknown as typeof validWitness,
+        }],
+      })],
+    });
+    expect(() => validateReport(malformedReport)).toThrow(/malformed flow witness/);
+    expect(() => indexIssues(malformedReport)).not.toThrow();
+  });
+
+  it("indexes and filters unknown issue maturity cleanly", () => {
+    const unknownReport = report({
+      coverage: {
+        codebase: { status: "observed", scanned_files: 1, rules: {} },
+      },
+      issues: [sampleIssue({ id: "ri7-unknown" })],
+    });
+    const indexed = indexIssues(unknownReport);
+    expect(indexed[0].maturity).toBe("unknown");
+    expect(
+      filterAndSortIssues(indexed, { ...EMPTY_FILTERS, maturity: "unknown" }, "en").map(item => item.issue.id),
+    ).toEqual(["ri7-unknown"]);
+    expect(translatedLabel("zh-CN", "unknown")).toBe("未知");
+  });
 });

@@ -21,9 +21,17 @@ resolve_release_tag() {
         if [ -n "${REFORGE_LATEST_VERSION:-}" ]; then
             tag="$(trim "$REFORGE_LATEST_VERSION")"
         else
-            local latest_url
-            latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/${repository}/releases/latest")" \
-                || die "Failed to resolve latest release tag for ${repository}"
+            local latest_uri latest_url
+            latest_uri="${REFORGE_LATEST_URL:-https://github.com/${repository}/releases/latest}"
+            if [ -n "${GITHUB_TOKEN:-}" ]; then
+                latest_url="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -o /dev/null -w '%{url_effective}' "$latest_uri")" \
+                    || die "Failed to resolve latest release tag for ${repository}"
+            else
+                latest_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_uri")" \
+                    || die "Failed to resolve latest release tag for ${repository}"
+            fi
+            latest_url="${latest_url%%\?*}"
+            latest_url="${latest_url%/}"
             tag="${latest_url##*/}"
         fi
     fi

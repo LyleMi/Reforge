@@ -32,4 +32,5 @@ cargo build --locked --release -p reforge-cli --manifest-path "$repo_root/Cargo.
     '
 )
 
-printf '%s\n' "Generated assets/report-preview.png from sindresorhus/p-limit@df476048d023ff868cd45b35ee47f5fb0ca2b25a"
+cp "$repo_root/assets/report-preview.png" "$repo_root/docs/assets/report-preview.png"
+printf '%s\n' "Generated assets/report-preview.png and synced docs/assets/report-preview.png from sindresorhus/p-limit@df476048d023ff868cd45b35ee47f5fb0ca2b25a"

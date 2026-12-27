@@ -3,6 +3,7 @@ set -eu
 
 repository=${REFORGE_REPOSITORY:-LyleMi/Reforge}
 release_base=${REFORGE_RELEASE_BASE_URL:-https://github.com/$repository/releases/download}
+release_base=${release_base%/}
 version=""
 bin_dir=${REFORGE_INSTALL_DIR:-"$HOME/.local/bin"}
 agent=codex
@@ -53,6 +54,11 @@ case "$agent" in
         ;;
 esac
 
+if ! printf '%s' "$repository" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'; then
+    printf '%s\n' "error: invalid repository slug: $repository (expected owner/repo)" >&2
+    exit 1
+fi
+
 command -v curl >/dev/null 2>&1 || { printf '%s\n' "error: curl is required" >&2; exit 1; }
 command -v tar >/dev/null 2>&1 || { printf '%s\n' "error: tar is required" >&2; exit 1; }
 
@@ -60,14 +66,21 @@ if [ -z "$version" ]; then
     if [ -n "${REFORGE_LATEST_VERSION:-}" ]; then
         version=$REFORGE_LATEST_VERSION
     else
-        latest_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "https://github.com/$repository/releases/latest")
+        latest_uri=${REFORGE_LATEST_URL:-"https://github.com/$repository/releases/latest"}
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+            latest_url=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -o /dev/null -w '%{url_effective}' "$latest_uri")
+        else
+            latest_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_uri")
+        fi
+        latest_url=${latest_url%%\?*}
+        latest_url=${latest_url%/}
         version=${latest_url##*/}
     fi
 fi
-case "$version" in
-    v[0-9]*) ;;
-    *) printf '%s\n' "error: invalid release tag: $version" >&2; exit 1 ;;
-esac
+if ! printf '%s' "$version" | grep -Eq '^v[0-9][0-9A-Za-z._-]*$'; then
+    printf '%s\n' "error: invalid release tag: $version" >&2
+    exit 1
+fi
 
 case "$(uname -s)" in
     Linux) platform=linux ;;
@@ -85,26 +98,43 @@ if [ "$platform" = linux ] && [ "$architecture" != x86_64 ]; then
 fi
 
 asset="reforge-$platform-$architecture.tar.gz"
-tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/reforge-install.XXXXXX")
-trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+tmp_base=${TMPDIR:-/tmp}
+tmp_base=${tmp_base%/}
+tmp_dir=$(mktemp -d "$tmp_base/reforge-install.XXXXXX")
+cleanup_stage=""
+cleanup() {
+    [ -z "$cleanup_stage" ] || rm -f "$cleanup_stage"
+    rm -rf "$tmp_dir"
+}
+trap cleanup EXIT HUP INT TERM
 
 curl -fsSL "$release_base/$version/$asset" -o "$tmp_dir/$asset"
 curl -fsSL "$release_base/$version/SHA256SUMS" -o "$tmp_dir/SHA256SUMS"
-expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp_dir/SHA256SUMS")
-[ -n "$expected" ] || { printf '%s\n' "error: checksum missing for $asset" >&2; exit 1; }
+expected=$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1; exit }' "$tmp_dir/SHA256SUMS" | tr '[:upper:]' '[:lower:]')
+if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
+    printf '%s\n' "error: valid SHA-256 checksum entry missing for $asset" >&2
+    exit 1
+fi
 if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$tmp_dir/$asset" | awk '{print $1}')
+    actual=$(sha256sum "$tmp_dir/$asset" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
+elif command -v shasum >/dev/null 2>&1; then
+    actual=$(shasum -a 256 "$tmp_dir/$asset" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
 else
-    actual=$(shasum -a 256 "$tmp_dir/$asset" | awk '{print $1}')
+    printf '%s\n' "error: sha256sum or shasum is required to verify release checksums" >&2
+    exit 1
 fi
 [ "$actual" = "$expected" ] || { printf '%s\n' "error: SHA-256 verification failed for $asset" >&2; exit 1; }
 
 mkdir "$tmp_dir/unpacked"
 tar -xzf "$tmp_dir/$asset" -C "$tmp_dir/unpacked"
-[ -f "$tmp_dir/unpacked/reforge" ] || { printf '%s\n' "error: release archive does not contain reforge" >&2; exit 1; }
-chmod +x "$tmp_dir/unpacked/reforge"
+extracted_bin="$tmp_dir/unpacked/reforge"
+if [ ! -f "$extracted_bin" ] || [ -L "$extracted_bin" ]; then
+    printf '%s\n' "error: release archive does not contain a regular reforge binary" >&2
+    exit 1
+fi
+chmod +x "$extracted_bin"
 expected_version=${version#v}
-actual_version=$($tmp_dir/unpacked/reforge --version)
+actual_version=$("$extracted_bin" --version)
 [ "$actual_version" = "reforge $expected_version" ] || {
     printf '%s\n' "error: downloaded binary reports '$actual_version', expected 'reforge $expected_version'" >&2
     exit 1
@@ -116,10 +146,12 @@ install_atomic_file() {
     mode=${3:-}
     dir=$(dirname "$dst")
     mkdir -p "$dir"
-    stage="$dir/.$(basename "$dst").$$.tmp"
+    stage=$(mktemp "$dir/.$(basename "$dst").XXXXXX")
+    cleanup_stage="$stage"
     cp "$src" "$stage"
     [ -z "$mode" ] || chmod "$mode" "$stage"
     mv -f "$stage" "$dst"
+    cleanup_stage=""
 }
 
 install_skill_for_agent() {
@@ -149,7 +181,7 @@ install_skill_for_agent() {
     fi
 }
 
-install_atomic_file "$tmp_dir/unpacked/reforge" "$bin_dir/reforge" +x
+install_atomic_file "$extracted_bin" "$bin_dir/reforge" +x
 
 if [ "$skip_skill" -eq 0 ]; then
     skill_source="$tmp_dir/unpacked/skills/reforge-analyze"

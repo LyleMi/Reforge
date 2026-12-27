@@ -12,10 +12,37 @@ const escapeHtml = value =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-const humanize = value =>
-  String(value ?? "")
+const ZH_LABELS = {
+  observed: "已观测",
+  partial: "部分覆盖",
+  unsupported: "不支持",
+  not_applicable: "不适用",
+  stable: "稳定",
+  preview: "预览",
+  experimental: "实验性",
+  unknown: "未知",
+  codebase: "代码库",
+  dataflow: "数据流",
+  exact: "精确",
+  modeled: "建模",
+  unresolved: "未解析",
+};
+
+const humanize = (value, currentLocale = locale) => {
+  const raw = String(value ?? "");
+  const normalized = raw.toLowerCase();
+  if (currentLocale === "zh-CN" && normalized in ZH_LABELS) {
+    return ZH_LABELS[normalized];
+  }
+  return raw
     .replaceAll("_", " ")
     .replace(/\b\w/g, character => character.toUpperCase());
+};
+
+const formatLocation = (path, line) =>
+  line !== undefined && line !== null && line > 0
+    ? `${escapeHtml(path)}:${line}`
+    : escapeHtml(path);
 
 function normalizedLocale(value) {
   if (!value) return undefined;
@@ -62,11 +89,15 @@ function getCachedDiff(sources, path) {
 }
 
 function updateUrl() {
-  const url = new URL(location.href);
-  if (scenarioId) url.searchParams.set("scenario", scenarioId);
-  else url.searchParams.delete("scenario");
-  url.searchParams.set("lang", locale);
-  history.replaceState(null, "", url);
+  try {
+    const url = new URL(location.href);
+    if (scenarioId) url.searchParams.set("scenario", scenarioId);
+    else url.searchParams.delete("scenario");
+    url.searchParams.set("lang", locale);
+    history.replaceState(null, "", url);
+  } catch {
+    // Restricted origins and file URLs may disallow replacing history entries.
+  }
 }
 
 function evidenceLines(issue, path) {
@@ -134,17 +165,27 @@ function filesForTab(scenario, sources) {
 }
 
 function renderCodePanel() {
-  if (!currentSources) return;
+  if (!currentSources || !scenarioId) return;
   const scenario = scenarios[scenarioId];
   const files = filesForTab(scenario, currentSources);
-  if (files.length && !files.includes(activeFile)) activeFile = files[0];
   const fileTabs = byId("file-tabs");
-  fileTabs.hidden = files.length === 0;
+  if (!files.length) {
+    activeFile = undefined;
+    fileTabs.hidden = true;
+    fileTabs.innerHTML = "";
+    if (activeTab === "patch") byId("patch-files").innerHTML = "";
+    else if (activeTab === "context") byId("context-files").innerHTML = "";
+    else if (activeTab === "source") byId("source-files").innerHTML = "";
+    return;
+  }
+  if (!files.includes(activeFile)) activeFile = files[0];
+  fileTabs.hidden = false;
+  const panelTarget = `${activeTab}-files`;
   fileTabs.innerHTML = files
     .map(
       path =>
-        `<button role="tab" data-file="${escapeHtml(path)}" aria-selected="${path === activeFile}" `
-        + `class="${evidenceLines(currentIssue, path).size ? "has-evidence" : ""}">${escapeHtml(path)}</button>`,
+        `<button type="button" role="tab" data-file="${escapeHtml(path)}" aria-selected="${path === activeFile}" `
+        + `aria-controls="${panelTarget}" class="${evidenceLines(currentIssue, path).size ? "has-evidence" : ""}">${escapeHtml(path)}</button>`,
     )
     .join("");
   if (activeTab === "patch") {
@@ -169,11 +210,12 @@ function renderTabs() {
 }
 
 function renderEndpoint(target, role) {
+  const symbolName = String(target?.symbol ?? "").split("::").at(-1) ?? "";
   return (
     `<div class="flow-endpoint">`
     + `<span>${escapeHtml(copy[locale][role])}</span>`
-    + `<strong>${escapeHtml(target.symbol.split("::").at(-1))}</strong>`
-    + `<small>${escapeHtml(target.path)}:${target.line}</small>`
+    + `<strong>${escapeHtml(symbolName)}</strong>`
+    + `<small>${formatLocation(target?.path ?? "", target?.line)}</small>`
     + `</div>`
   );
 }
@@ -189,17 +231,25 @@ function renderSpecialEvidence(issue, evidence) {
   const container = byId("special-evidence");
   if (scenario.visualization === "witness") {
     const { witness } = evidence;
-    const steps = witness.ordered_steps
+    if (!witness?.source || !witness?.sink) {
+      container.innerHTML = "";
+      return;
+    }
+    const formatResolution = value =>
+      locale === "zh-CN" && String(value ?? "").toLowerCase() in ZH_LABELS
+        ? ZH_LABELS[String(value).toLowerCase()]
+        : String(value ?? "");
+    const steps = (witness.ordered_steps ?? [])
       .map(
         (step, index) =>
           `<li><i>${index + 1}</i><div><strong>${escapeHtml(step.operation)}</strong>`
-          + `<small>${escapeHtml(step.path)}:${step.line} · ${escapeHtml(step.symbol)} · ${escapeHtml(step.resolution)}</small>`
+          + `<small>${formatLocation(step.path, step.line)} · ${escapeHtml(step.symbol)} · ${escapeHtml(formatResolution(step.resolution))}</small>`
           + `</div></li>`,
       )
       .join("");
     container.innerHTML =
       `<div class="witness"><p><strong>${escapeHtml(copy[locale].exactWitness)}</strong>`
-      + `<span>${escapeHtml(witness.resolution)}</span></p>`
+      + `<span>${escapeHtml(formatResolution(witness.resolution))}</span></p>`
       + `${renderEndpoint(witness.source, "source")}<ol>${steps}</ol>${renderEndpoint(witness.sink, "sink")}</div>`;
     return;
   }
@@ -208,9 +258,9 @@ function renderSpecialEvidence(issue, evidence) {
     const items = members
       .map(
         (member, index) =>
-          `<button data-evidence-path="${escapeHtml(member.path)}" data-evidence-line="1">`
+          `<button type="button" data-evidence-path="${escapeHtml(member.path)}" data-evidence-line="1">`
           + `<span>0${index + 1}</span><strong>${escapeHtml(member.path)}</strong>`
-          + `<small>${escapeHtml(member.symbol)}</small></button>`,
+          + `${member.symbol ? `<small>${escapeHtml(member.symbol)}</small>` : ""}</button>`,
       )
       .join("");
     container.innerHTML = `<div class="implementation-group"><p>${escapeHtml(copy[locale].implementationGroup)}</p><div>${items}</div></div>`;
@@ -258,8 +308,8 @@ function renderReport(report) {
   byId("evidence-locations").innerHTML = (evidence.locations ?? [])
     .map(
       location =>
-        `<button data-evidence-path="${escapeHtml(location.path)}" data-evidence-line="${location.line ?? 0}">`
-        + `${escapeHtml(location.path)}${location.line ? `:${location.line}` : ""}`
+        `<button type="button" data-evidence-path="${escapeHtml(location.path)}" data-evidence-line="${location.line ?? 0}">`
+        + `${formatLocation(location.path, location.line)}`
         + `${location.symbol ? `<span>${escapeHtml(location.symbol)}</span>` : ""}</button>`,
     )
     .join("");
@@ -281,7 +331,7 @@ function updateScenarioCopy(scenario) {
     ["review-setup", text.setup],
     ["scenario-title", text.title],
     ["change-title", text.change],
-    ["scenario-language", `${scenario.language} · ${scenario.analysis}`],
+    ["scenario-language", `${scenario.language} · ${humanize(scenario.analysis)}`],
     ["maintainer-task", text.task],
     ["agent-chose", text.chose],
     ["repository-conflict", `${text.expects} ${text.observed}`],
@@ -291,9 +341,9 @@ function updateScenarioCopy(scenario) {
   for (const [id, value] of fields) byId(id).textContent = value;
   byId("report-link").href = `reports/${scenarioId}/?lang=${encodeURIComponent(locale)}`;
   byId("scenario-command").textContent =
-    `reforge analyze "$PWD/playground/fixtures/${scenarioId}/after" \\\n`
-    + `  --config playground/fixtures/${scenarioId}/reforge.toml \\\n`
-    + `  --output html --output-file reforge-report.html --reproducible`;
+    `reforge analyze playground/fixtures/${scenarioId}/after `
+    + `--config playground/fixtures/${scenarioId}/reforge.toml `
+    + `--output html --output-file reforge-report.html --reproducible`;
 }
 
 async function renderDetail() {
@@ -356,7 +406,7 @@ function render() {
   byId("scenario-cards").innerHTML = Object.entries(scenarios)
     .map(
       ([id, scenario]) =>
-        `<button class="scenario-card" data-scenario="${id}" aria-pressed="${id === scenarioId}">`
+        `<button type="button" class="scenario-card" data-scenario="${id}" aria-pressed="${id === scenarioId}" aria-controls="scenario-detail">`
         + `<span class="habit-label">${escapeHtml(scenario[locale].habit)}</span>`
         + `<strong>${escapeHtml(scenario[locale].title)}</strong>`
         + `<span class="card-summary">${escapeHtml(scenario[locale].chose)}</span>`
@@ -432,9 +482,22 @@ async function copySnippet(text) {
       return true;
     }
   } catch {
-    // Restricted contexts may disallow clipboard writes.
+    // Fallback below handles restricted contexts and non-HTTPS origins.
   }
-  return false;
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
 }
 
 document.addEventListener("click", event => {

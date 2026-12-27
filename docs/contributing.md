@@ -15,12 +15,12 @@ scripts/check-ci.sh             # full gate: fmt, clippy, tests, installers, rep
 scripts/install-git-hooks.sh    # optional pre-push hook
 ```
 
-Self-audit (`scripts/check-self-audit.sh`) enforces zero Codebase issues, byte-identical repeated reports, and isolated/combined coverage parity.
+Self-audit (`scripts/check-self-audit.sh`) enforces zero Codebase and Dataflow issues, byte-identical repeated reports, and isolated/combined coverage parity.
 
 ## Report app (`web/report-app`) & docs site
 
-- **Report app** (Node `^22.12.0` / `^24.0.0` / `>=26.0.0`, Vite 8): `cd web/report-app && npm ci && npm test && npm run build && npm run test:e2e`. `npm run build` updates `assets/report-app.{js,css}` and syncs `crates/reforge-output/assets/` (the sole committed generated assets). Playwright writes failure artifacts to `target/playwright`.
-- **Docs site** (`mdbook` v0.5.4 exact): build to `target/docs-site` or serve locally via `scripts/{build,serve}-docs.{sh,ps1}`. GitHub Pages deploys from `main` and validates `/sample/` issue bounds, rule variety, non-zero coverage, and exclusion of generated assets.
+- **Report app** (Node `^22.12.0` / `^24.0.0` / `>=26.0.0`, Vite 8): `cd web/report-app && npm ci && npm test && npm run build && npm run test:e2e`. `npm run build` emits directly to `crates/reforge-output/assets/report-app.{js,css}` (the sole committed generated assets). Playwright writes failure artifacts to `target/playwright`.
+- **Docs site** (`mdbook` 0.5.x; CI pins v0.5.4): build to `target/docs-site` or serve locally via `scripts/{build,serve}-docs.{sh,ps1}`. CI and GitHub Pages build via `scripts/build-pages.mjs` and validate `/sample/` issue bounds, rule variety, non-zero coverage, playground fixtures, and exclusion of generated assets.
 
 ## Compatibility & PR rules
 

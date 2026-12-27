@@ -1,6 +1,6 @@
 # Data-flow Signals Research Archive
 
-> **Status:** Archived design rationale. Normative behavior lives in [Dataflow](../../dataflow.md), [Codebase Analysis](../../analyses.md), [Configuration](../../configuration.md), [Report Format](../../report-schema.md), and [Calibration Protocol](../../../calibration/README.md).
+> **Status:** Archived design rationale. Normative behavior lives in [Dataflow](../../dataflow.md), [Codebase Analysis](../../analyses.md), [Configuration](../../configuration.md), [Report Format](../../report-schema.md), and [Calibration Protocol](https://github.com/LyleMi/Reforge/blob/main/calibration/README.md).
 
 ## Decision
 

@@ -1,3 +1,46 @@
+BEGIN {
+    hex_digits = "0123456789abcdef"
+    for (idx = 1; idx <= 16; idx++) {
+        ch = substr(hex_digits, idx, 1)
+        hex_val[ch] = idx - 1
+        hex_val[toupper(ch)] = idx - 1
+    }
+    awk_unicode = (sprintf("%c", 321) != "A")
+}
+
+function parse_hex4(str, pos,    k, ch, val) {
+    if (pos + 3 > length(str)) return -1
+    val = 0
+    for (k = 0; k < 4; k++) {
+        ch = substr(str, pos + k, 1)
+        if (!(ch in hex_val)) return -1
+        val = val * 16 + hex_val[ch]
+    }
+    return val
+}
+
+function encode_codepoint(cp,    b1, b2, b3, b4) {
+    if (cp == 0) return "\\u0000"
+    if (cp < 128) return sprintf("%c", cp)
+    if (awk_unicode) return sprintf("%c", cp)
+    if (cp < 2048) {
+        b1 = 192 + int(cp / 64)
+        b2 = 128 + (cp % 64)
+        return sprintf("%c%c", b1, b2)
+    }
+    if (cp < 65536) {
+        b1 = 224 + int(cp / 4096)
+        b2 = 128 + (int(cp / 64) % 64)
+        b3 = 128 + (cp % 64)
+        return sprintf("%c%c%c", b1, b2, b3)
+    }
+    b1 = 240 + int(cp / 262144)
+    b2 = 128 + (int(cp / 4096) % 64)
+    b3 = 128 + (int(cp / 64) % 64)
+    b4 = 128 + (cp % 64)
+    return sprintf("%c%c%c%c", b1, b2, b3, b4)
+}
+
 function skip_ws(    c) {
     while (i <= n) {
         c = substr(buf, i, 1)
@@ -9,7 +52,7 @@ function skip_ws(    c) {
     }
 }
 
-function read_str(    out, c, esc) {
+function read_str(    out, c, esc, cp, lo, full, raw_hex) {
     out = ""
     i++
     while (i <= n) {
@@ -28,8 +71,35 @@ function read_str(    out, c, esc) {
             else if (esc == "t") out = out "\t"
             else if (esc == "b") out = out "\b"
             else if (esc == "f") out = out "\f"
-            else if (esc == "u") i += 4
-            else out = out esc
+            else if (esc == "u") {
+                cp = parse_hex4(buf, i + 1)
+                if (cp < 0) {
+                    out = out "\\u"
+                } else {
+                    raw_hex = substr(buf, i + 1, 4)
+                    i += 4
+                    if (cp >= 55296 && cp <= 56319) {
+                        if (i + 6 <= n && substr(buf, i + 1, 2) == "\\u") {
+                            lo = parse_hex4(buf, i + 3)
+                            if (lo >= 56320 && lo <= 57343) {
+                                full = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                                out = out encode_codepoint(full)
+                                i += 6
+                            } else {
+                                out = out "\\u" raw_hex
+                            }
+                        } else {
+                            out = out "\\u" raw_hex
+                        }
+                    } else if (cp >= 56320 && cp <= 57343) {
+                        out = out "\\u" raw_hex
+                    } else {
+                        out = out encode_codepoint(cp)
+                    }
+                }
+            } else {
+                out = out esc
+            }
             i++
             continue
         }

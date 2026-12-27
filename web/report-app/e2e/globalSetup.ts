@@ -2,28 +2,42 @@ import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { scenarios } from "../../../playground/scenarios.js";
 
 export const reportPath = resolve(
   dirname(fileURLToPath(import.meta.url)),
   "../../../target/playwright/reforge-report.html",
 );
 
-export default function generateReport() {
-  const reportAppRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-  const repositoryRoot = resolve(reportAppRoot, "../..");
-  mkdirSync(dirname(reportPath), { recursive: true });
-
+function ensureReforgeBinary(repositoryRoot: string): string {
+  const configured = process.env.REFORGE_BIN;
+  if (configured) return resolve(repositoryRoot, configured);
   execFileSync(
     "cargo",
     [
-      "run",
+      "build",
       "--locked",
       "--quiet",
       "-p",
       "reforge-cli",
       "--manifest-path",
       resolve(repositoryRoot, "Cargo.toml"),
-      "--",
+    ],
+    { cwd: repositoryRoot, stdio: "inherit" },
+  );
+  const binaryName = process.platform === "win32" ? "reforge.exe" : "reforge";
+  return resolve(repositoryRoot, "target/debug", binaryName);
+}
+
+export default function generateReport() {
+  const reportAppRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const repositoryRoot = resolve(reportAppRoot, "../..");
+  mkdirSync(dirname(reportPath), { recursive: true });
+  const reforgeBin = ensureReforgeBinary(repositoryRoot);
+
+  execFileSync(
+    reforgeBin,
+    [
       "analyze",
       resolve(reportAppRoot, "src"),
       "--analysis",
@@ -50,15 +64,22 @@ export default function generateReport() {
   cpSync(resolve(repositoryRoot, "playground"), resolve(siteRoot, "playground"), { recursive: true });
   mkdirSync(resolve(siteRoot, "assets"), { recursive: true });
   cpSync(resolve(repositoryRoot, "assets/reforge-logo.png"), resolve(siteRoot, "assets/reforge-logo.png"));
-  for (const scenario of ["typescript-service-bypass", "python-duplicated-validation", "typescript-helper-cycle"]) {
+  for (const scenario of Object.keys(scenarios)) {
     const fixture = resolve(repositoryRoot, "playground/fixtures", scenario);
     const output = resolve(siteRoot, "playground/reports", scenario, "index.html");
     mkdirSync(dirname(output), { recursive: true });
     execFileSync(
-      "cargo",
+      reforgeBin,
       [
-        "run", "--locked", "--quiet", "-p", "reforge-cli", "--manifest-path", resolve(repositoryRoot, "Cargo.toml"), "--",
-        "analyze", resolve(fixture, "after"), "--config", resolve(fixture, "reforge.toml"), "--output", "html", "--output-file", output, "--reproducible",
+        "analyze",
+        resolve(fixture, "after"),
+        "--config",
+        resolve(fixture, "reforge.toml"),
+        "--output",
+        "html",
+        "--output-file",
+        output,
+        "--reproducible",
       ],
       { cwd: repositoryRoot, stdio: "inherit" },
     );

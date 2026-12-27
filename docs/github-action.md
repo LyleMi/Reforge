@@ -24,7 +24,7 @@ jobs:
   reforge-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -54,7 +54,7 @@ jobs:
   reforge-sarif:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Analyze repository
         id: reforge
@@ -90,7 +90,7 @@ jobs:
   reforge-html:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Generate HTML report
         id: reforge
@@ -102,7 +102,7 @@ jobs:
 
       - name: Upload HTML report
         if: always() && steps.reforge.outputs.html-file != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: reforge-report
           path: ${{ steps.reforge.outputs.html-file }}
@@ -126,7 +126,7 @@ jobs:
   reforge-gate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Run baseline gate
         id: reforge

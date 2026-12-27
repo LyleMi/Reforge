@@ -5,8 +5,8 @@
 ## Validation
 
 - [ ] `cargo fmt --all -- --check`
-- [ ] `cargo clippy --all-targets --all-features`
-- [ ] `cargo test`
+- [ ] `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- [ ] `cargo test --workspace --all-targets --all-features`
 - [ ] `cargo run -p reforge-cli -- analyze . --reproducible`
 
 ## Notes

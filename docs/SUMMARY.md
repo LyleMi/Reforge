@@ -19,6 +19,7 @@
 - [Rule Reference](rule-cards.md)
 - [Detector Reference](detectors.md)
 - [Dataflow (Advanced)](dataflow.md)
+  - [Dataflow Signals Research Archive](research/data-flow-signals/README.md)
 
 # Work with results
 
@@ -31,4 +32,5 @@
 - [Architecture](architecture.md)
 - [Contributing](contributing.md)
 - [Release & Calibration](release.md)
+  - [Calibration Samples](calibration-samples.md)
 - [Upgrading from 0.1 to 0.2](upgrading-to-0.2.md)

@@ -4,7 +4,7 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   build: {
-    outDir: "../../assets",
+    outDir: "../../crates/reforge-output/assets",
     emptyOutDir: false,
     cssCodeSplit: false,
     minify: true,

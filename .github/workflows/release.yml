@@ -7,19 +7,158 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  preflight:
+    name: release preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Verify release notes and versioned manifests
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -LiteralPath "Cargo.toml" -Raw
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"]+)"') {
+            throw "failed to read workspace.package.version from Cargo.toml"
+          }
+          $packageVersion = $Matches[1]
+
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            if ($env:GITHUB_REF_NAME -ne "v$packageVersion") {
+              throw "release tag '$($env:GITHUB_REF_NAME)' does not match package version $packageVersion"
+            }
+            $notesPath = ".github/release-notes-$($env:GITHUB_REF_NAME).md"
+            if (-not (Test-Path -LiteralPath $notesPath -PathType Leaf)) {
+              throw "missing release notes file: $notesPath"
+            }
+            if ([string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $notesPath -Raw))) {
+              throw "release notes file is empty: $notesPath"
+            }
+          }
+
+          foreach ($manifest in @(".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")) {
+            if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+              throw "missing required plugin manifest: $manifest"
+            }
+            $plugin = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+            if ($plugin.version -ne $packageVersion) {
+              throw "$manifest version '$($plugin.version)' does not match CLI version $packageVersion"
+            }
+          }
+
+          $bundlePath = ".codex-plugin/bundle.json"
+          if (-not (Test-Path -LiteralPath $bundlePath -PathType Leaf)) {
+            throw "missing required bundle manifest: $bundlePath"
+          }
+          $bundle = Get-Content -LiteralPath $bundlePath -Raw | ConvertFrom-Json
+          if ($bundle.cli_version -ne $packageVersion) {
+            throw "$bundlePath cli_version '$($bundle.cli_version)' does not match CLI version $packageVersion"
+          }
+          if ($null -eq $bundle.binaries -or $null -eq $bundle.binaries.reforge -or $bundle.binaries.reforge.version -ne $packageVersion) {
+            throw "$bundlePath binaries.reforge.version '$($bundle.binaries.reforge.version)' does not match CLI version $packageVersion"
+          }
+          if ($bundle.report_schema -ne 27) {
+            throw "$bundlePath report_schema '$($bundle.report_schema)' does not match schema 27"
+          }
+
+          $marketplacePath = ".claude-plugin/marketplace.json"
+          if (-not (Test-Path -LiteralPath $marketplacePath -PathType Leaf)) {
+            throw "missing required marketplace manifest: $marketplacePath"
+          }
+          $marketplace = Get-Content -LiteralPath $marketplacePath -Raw | ConvertFrom-Json
+          if ($null -eq $marketplace.metadata -or $marketplace.metadata.version -ne $packageVersion) {
+            throw "$marketplacePath metadata.version '$($marketplace.metadata.version)' does not match CLI version $packageVersion"
+          }
+          $plugins = @($marketplace.plugins)
+          if ($plugins.Count -eq 0) {
+            throw "$marketplacePath must declare at least one plugin entry"
+          }
+          foreach ($entry in $plugins) {
+            if ($entry.version -ne $packageVersion) {
+              throw "$marketplacePath plugin '$($entry.name)' version '$($entry.version)' does not match CLI version $packageVersion"
+            }
+          }
+
+          if (-not (Test-Path -LiteralPath "action.yml" -PathType Leaf)) {
+            throw "missing required GitHub Action manifest: action.yml"
+          }
+          $inVersion = $false
+          $actionVersion = $null
+          foreach ($line in Get-Content -LiteralPath "action.yml") {
+            if ($line -match '^  version:\s*$') { $inVersion = $true; continue }
+            if ($inVersion -and $line -match '^  \S') { break }
+            if ($inVersion -and $line -match "^    default:\s*['""]?([^'""\s]+)['""]?\s*$") {
+              $actionVersion = $Matches[1]
+              break
+            }
+          }
+          if ($actionVersion -ne "v$packageVersion") {
+            throw "action.yml default version '$actionVersion' does not match v$packageVersion"
+          }
+
+          $templatePath = "skills/SKILL.template.md"
+          if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
+            throw "missing required skill template: $templatePath"
+          }
+          $template = Get-Content -LiteralPath $templatePath -Raw
+          if (-not $template.Contains("CLI_VERSION=$packageVersion ") -or -not $template.Contains(('version `{0}`' -f $packageVersion))) {
+            throw "$templatePath does not match CLI version $packageVersion"
+          }
+          if (-not $template.Contains('report schema `27`') -or -not $template.Contains('artifact schema `6`')) {
+            throw "$templatePath does not declare report schema 27 and artifact schema 6"
+          }
+
+          $coreSkillPath = "skills/reforge-analyze/SKILL.md"
+          if (-not (Test-Path -LiteralPath $coreSkillPath -PathType Leaf)) {
+            throw "missing required core skill: $coreSkillPath"
+          }
+          $coreSkill = Get-Content -LiteralPath $coreSkillPath -Raw
+          if (-not $coreSkill.Contains(('CLI `{0}`,' -f $packageVersion)) -or -not $coreSkill.Contains('report schema `27`') -or -not $coreSkill.Contains('artifact schema `6`')) {
+            throw "$coreSkillPath does not match CLI $packageVersion / report schema 27 / artifact schema 6"
+          }
+
+          foreach ($expectedWorkflowSkill in @("reforge-plan", "reforge-apply", "reforge-verify")) {
+            $expectedPath = "tools/reforge-workflow/skills/$expectedWorkflowSkill/SKILL.md"
+            if (-not (Test-Path -LiteralPath $expectedPath -PathType Leaf)) {
+              throw "missing required workflow skill: $expectedPath"
+            }
+          }
+          $workflowSkills = @(Get-ChildItem -Path "tools/reforge-workflow/skills/*/SKILL.md" -File)
+          if ($workflowSkills.Count -eq 0) {
+            throw "no workflow skills found under tools/reforge-workflow/skills/*/SKILL.md"
+          }
+          foreach ($skillFile in $workflowSkills) {
+            $content = Get-Content -LiteralPath $skillFile.FullName -Raw
+            if (-not $content.Contains(('CLI `{0}`,' -f $packageVersion)) -or -not $content.Contains('report schema `27`') -or -not $content.Contains('artifact schema `6`')) {
+              throw "$($skillFile.FullName) does not match CLI $packageVersion / report schema 27 / artifact schema 6"
+            }
+          }
+
+          $investigatorPath = "tools/reforge-workflow/agents/reforge-investigator.toml"
+          if (-not (Test-Path -LiteralPath $investigatorPath -PathType Leaf)) {
+            throw "missing required investigator agent config: $investigatorPath"
+          }
+          $investigator = Get-Content -LiteralPath $investigatorPath -Raw
+          if (-not $investigator.Contains("Require CLI $packageVersion and")) {
+            throw "$investigatorPath does not require CLI $packageVersion"
+          }
+
   calibration:
     name: calibration gate
+    needs: preflight
     uses: ./.github/workflows/calibration.yml
 
   build:
     name: build (${{ matrix.os }})
-    needs: calibration
+    needs:
+      - preflight
+      - calibration
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -94,40 +233,6 @@ jobs:
           if (-not (Test-Path "dist/README.md") -or -not (Test-Path "dist/LICENSE")) {
             throw "release documentation is missing"
           }
-          foreach ($manifest in @(".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")) {
-            if (Test-Path $manifest) {
-              $plugin = Get-Content $manifest -Raw | ConvertFrom-Json
-              if ($plugin.version -ne $packageVersion) {
-                throw "$manifest version '$($plugin.version)' does not match CLI version $packageVersion"
-              }
-            }
-          }
-          if (Test-Path ".claude-plugin/marketplace.json") {
-            $marketplace = Get-Content ".claude-plugin/marketplace.json" -Raw | ConvertFrom-Json
-            if ($null -ne $marketplace.metadata -and $marketplace.metadata.version -ne $packageVersion) {
-              throw ".claude-plugin/marketplace.json metadata.version '$($marketplace.metadata.version)' does not match CLI version $packageVersion"
-            }
-            foreach ($entry in @($marketplace.plugins)) {
-              if ($entry.version -ne $packageVersion) {
-                throw ".claude-plugin/marketplace.json plugin '$($entry.name)' version '$($entry.version)' does not match CLI version $packageVersion"
-              }
-            }
-          }
-          if (Test-Path "action.yml") {
-            $inVersion = $false
-            $actionVersion = $null
-            foreach ($line in Get-Content "action.yml") {
-              if ($line -match '^  version:\s*$') { $inVersion = $true; continue }
-              if ($inVersion -and $line -match '^  \S') { break }
-              if ($inVersion -and $line -match "^    default:\s*['""]?([^'""\s]+)['""]?\s*$") {
-                $actionVersion = $Matches[1]
-                break
-              }
-            }
-            if ($actionVersion -ne "v$packageVersion") {
-              throw "action.yml default version '$actionVersion' does not match v$packageVersion"
-            }
-          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -143,6 +248,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
     steps:
       - name: Checkout release notes
         uses: actions/checkout@v7
