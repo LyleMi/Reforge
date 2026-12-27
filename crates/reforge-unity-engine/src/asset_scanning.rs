@@ -1,14 +1,26 @@
-fn scan_meta_and_assets(
-    root: &Path,
-    paths: &[PathBuf],
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use reforge_schema::CoverageLimitation;
+
+use crate::scanning::{ProjectFiles, display, extension, guids, meta_guid, meta_path};
+use crate::{Config, Detection, Scan, ZERO_GUID};
+
+pub(crate) fn scan_meta_and_assets(
+    files: &ProjectFiles<'_>,
     config: &Config,
     scan: &mut Scan,
 ) -> Result<()> {
-    let guid_paths = collect_meta_guids(root, paths);
+    let guid_paths = collect_meta_guids(files.root, files.paths);
     record_duplicate_guids(scan, &guid_paths);
-    let known_guids = guid_paths.keys().cloned().collect::<BTreeSet<_>>();
-    let package_cache = root.join("Library/PackageCache").is_dir();
-    if !package_cache {
+    let mut known_guids = guid_paths.keys().cloned().collect::<BTreeSet<_>>();
+    if files.package_cache {
+        for guid in collect_meta_guids(files.root, files.package_cache_paths).into_keys() {
+            known_guids.insert(guid);
+        }
+    } else {
         scan.limitations.push(CoverageLimitation {
             code: "package_cache_unavailable".into(),
             count: 1,
@@ -16,13 +28,26 @@ fn scan_meta_and_assets(
         });
     }
     let context = AssetScanContext {
-        root,
+        root: files.root,
         config,
         known_guids: &known_guids,
-        package_cache,
+        package_cache: files.package_cache,
     };
-    for path in paths {
-        scan_asset(&context, scan, path);
+    let mut binary_assets = 0;
+    for path in files.paths {
+        scan_asset(&context, scan, path, &mut binary_assets);
+    }
+    if binary_assets > 0 {
+        let message = if binary_assets == 1 {
+            "1 binary Unity asset could not be reference-checked".into()
+        } else {
+            format!("{binary_assets} binary Unity assets could not be reference-checked")
+        };
+        scan.limitations.push(CoverageLimitation {
+            code: "binary_asset".into(),
+            count: binary_assets,
+            message,
+        });
     }
     Ok(())
 }
@@ -44,14 +69,13 @@ fn collect_meta_guids(root: &Path, paths: &[PathBuf]) -> BTreeMap<String, Vec<St
 
 fn record_duplicate_guids(scan: &mut Scan, guid_paths: &BTreeMap<String, Vec<String>>) {
     for paths in guid_paths.values().filter(|paths| paths.len() > 1) {
-        let mut detection = detection!(
+        let mut detection = Detection::new(
             "duplicate_guid",
             &paths[0],
             2,
             format!("Unity GUID is declared by {} local meta files", paths.len()),
-            paths.len(),
-            1,
-        );
+        )
+        .with_metric(paths.len(), 1);
         detection.related = paths
             .iter()
             .map(|path| (path.clone(), "duplicate GUID".into()))
@@ -67,13 +91,17 @@ struct AssetScanContext<'a> {
     package_cache: bool,
 }
 
-fn scan_asset(context: &AssetScanContext<'_>, scan: &mut Scan, path: &Path) {
+fn scan_asset(
+    context: &AssetScanContext<'_>,
+    scan: &mut Scan,
+    path: &Path,
+    binary_assets: &mut usize,
+) {
     if extension(path) == Some("meta") {
         if !path.with_extension("").exists() {
-            push!(
-                scan,
+            scan.push_simple(
                 "orphan_meta",
-                &display(context.root, path),
+                display(context.root, path),
                 "Unity meta file has no matching asset",
             );
         }
@@ -86,20 +114,15 @@ fn scan_asset(context: &AssetScanContext<'_>, scan: &mut Scan, path: &Path) {
         return;
     }
     if !meta_path(path).exists() {
-        push!(
-            scan,
+        scan.push_simple(
             "missing_meta",
-            &display(context.root, path),
+            display(context.root, path),
             "Unity asset has no matching meta file",
         );
     }
     let Ok(bytes) = fs::read(path) else { return };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        scan.limitations.push(CoverageLimitation {
-            code: "binary_asset".into(),
-            count: 1,
-            message: "a Unity asset could not be reference-checked".into(),
-        });
+        *binary_assets += 1;
         return;
     };
     if text.starts_with("%YAML") || text.contains("--- !u!") {
@@ -107,12 +130,7 @@ fn scan_asset(context: &AssetScanContext<'_>, scan: &mut Scan, path: &Path) {
     }
 }
 
-fn scan_yaml_asset(
-    context: &AssetScanContext<'_>,
-    scan: &mut Scan,
-    path: &Path,
-    text: &str,
-) {
+fn scan_yaml_asset(context: &AssetScanContext<'_>, scan: &mut Scan, path: &Path, text: &str) {
     let objects = text
         .lines()
         .filter(|line| line.starts_with("--- !u!"))
@@ -123,14 +141,11 @@ fn scan_yaml_asset(
         _ => None,
     } && objects > limit
     {
-        push!(
-            scan,
+        scan.push_metric(
             rule,
-            &display(context.root, path),
-            1,
-            &format!("Unity {noun} contains {objects} serialized objects"),
-            objects,
-            limit,
+            display(context.root, path),
+            format!("Unity {noun} contains {objects} serialized objects"),
+            (objects, limit),
         );
     }
     if context.package_cache {
@@ -145,6 +160,7 @@ fn record_broken_guids(
     text: &str,
     known_guids: &BTreeSet<String>,
 ) {
+    let display_path = display(root, path);
     for (index, line) in text.lines().enumerate() {
         for guid in guids(line) {
             if guid == ZERO_GUID || known_guids.contains(&guid) {
@@ -158,7 +174,7 @@ fn record_broken_guids(
                     "Unity asset contains an unresolved GUID reference",
                 )
             };
-            push!(scan, rule, &display(root, path), index + 1, message);
+            scan.push_at(rule, display_path.clone(), index + 1, message);
         }
     }
 }

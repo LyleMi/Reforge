@@ -1,21 +1,27 @@
 //! Independent producer for Reforge's experimental Unity analysis.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use reforge_schema::{
     ANALYSIS_UNITY, AnalysisCoverage, CoverageLimitation, CoverageObservation, CoverageStatus,
-    EntityRef, Evidence, Issue, LanguageCoverage, Location, Measurement, Producer, Report,
-    ReportInput, RuleExecution, Subject, SuppressionSummary, Target, default_provenance,
+    LanguageCoverage, Producer, Report, ReportInput, RuleExecution, SuppressionSummary, Target,
+    default_provenance,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
-const ZERO_GUID: &str = "00000000000000000000000000000000";
-const LIFECYCLE_METHODS: &[&str] = &[
+mod assembly_scanning;
+mod asset_scanning;
+mod csharp_scanning;
+mod projection;
+mod scanning;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) const ZERO_GUID: &str = "00000000000000000000000000000000";
+pub(crate) const LIFECYCLE_METHODS: &[&str] = &[
     " Awake(",
     " OnEnable(",
     " Start(",
@@ -59,30 +65,30 @@ pub struct AnalyzeOptions {
 }
 
 #[derive(Clone, Copy)]
-struct RuleDef {
-    name: &'static str,
-    family: &'static str,
-    subject: SubjectKind,
-    observation: ObservationKind,
-    description: &'static str,
+pub(crate) struct RuleDef {
+    pub(crate) name: &'static str,
+    pub(crate) family: &'static str,
+    pub(crate) subject: SubjectKind,
+    pub(crate) observation: ObservationKind,
+    pub(crate) description: &'static str,
 }
 
 #[derive(Clone, Copy)]
-enum SubjectKind {
+pub(crate) enum SubjectKind {
     File,
     Symbol,
     Group,
 }
 
 #[derive(Clone, Copy)]
-enum ObservationKind {
+pub(crate) enum ObservationKind {
     Assets,
     Assemblies,
 }
 
 macro_rules! unity_rules {
     ($(($name:expr, $family:expr, $subject:ident, $observation:ident, $description:expr)),* $(,)?) => {
-        const RULES: &[RuleDef] = &[$(RuleDef {
+        pub(crate) const RULES: &[RuleDef] = &[$(RuleDef {
             name: $name,
             family: $family,
             subject: SubjectKind::$subject,
@@ -122,9 +128,9 @@ pub fn rules() -> Vec<serde_json::Value> {
                 ObservationKind::Assemblies => ("unity_assemblies", "unity_assembly"),
             };
             serde_json::json!({
-                "rule": unity_id(rule.name),
+                "rule": projection::unity_id(rule.name),
                 "analysis": ANALYSIS_UNITY,
-                "family": unity_id(rule.family),
+                "family": projection::unity_id(rule.family),
                 "subject": match rule.subject {
                     SubjectKind::File => "file",
                     SubjectKind::Symbol => "symbol",
@@ -132,7 +138,7 @@ pub fn rules() -> Vec<serde_json::Value> {
                 },
                 "observation": { "source": source, "unit": unit },
                 "description": rule.description,
-                "guidance": guidance(rule.family),
+                "guidance": projection::guidance(rule.family),
                 "languages": ["unity"],
                 "measurements": ["group.size"],
             })
@@ -141,41 +147,98 @@ pub fn rules() -> Vec<serde_json::Value> {
 }
 
 #[derive(Debug)]
-struct Detection {
-    rule: &'static str,
-    path: String,
-    line: usize,
-    message: String,
-    value: usize,
-    threshold: usize,
-    related: Vec<(String, String)>,
+pub(crate) struct Detection {
+    pub(crate) rule: &'static str,
+    pub(crate) path: String,
+    pub(crate) line: usize,
+    pub(crate) message: String,
+    pub(crate) value: usize,
+    pub(crate) threshold: usize,
+    pub(crate) related: Vec<(String, String)>,
+}
+
+impl Detection {
+    pub(crate) fn new(
+        rule: &'static str,
+        path: impl Into<String>,
+        line: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule,
+            path: path.into(),
+            line,
+            message: message.into(),
+            value: 1,
+            threshold: 1,
+            related: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_metric(mut self, value: usize, threshold: usize) -> Self {
+        self.value = value;
+        self.threshold = threshold;
+        self
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Asmdef {
-    name: String,
+pub(crate) struct Asmdef {
+    pub(crate) name: String,
     #[serde(default)]
-    references: Vec<String>,
+    pub(crate) references: Vec<String>,
     #[serde(default)]
-    include_platforms: Vec<String>,
+    pub(crate) include_platforms: Vec<String>,
 }
 
 #[derive(Debug)]
-struct Assembly {
-    name: String,
-    path: String,
-    references: Vec<String>,
-    editor_only: bool,
-    guid: Option<String>,
+pub(crate) struct Assembly {
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) references: Vec<String>,
+    pub(crate) editor_only: bool,
+    pub(crate) guid: Option<String>,
 }
 
 #[derive(Default)]
-struct Scan {
-    detections: Vec<Detection>,
-    limitations: Vec<CoverageLimitation>,
-    assets: usize,
-    assemblies: usize,
+pub(crate) struct Scan {
+    pub(crate) detections: Vec<Detection>,
+    pub(crate) limitations: Vec<CoverageLimitation>,
+    pub(crate) assets: usize,
+    pub(crate) assemblies: usize,
+}
+
+impl Scan {
+    pub(crate) fn push_metric(
+        &mut self,
+        rule: &'static str,
+        path: impl Into<String>,
+        message: impl Into<String>,
+        metric: (usize, usize),
+    ) {
+        self.detections
+            .push(Detection::new(rule, path, 1, message).with_metric(metric.0, metric.1));
+    }
+
+    pub(crate) fn push_at(
+        &mut self,
+        rule: &'static str,
+        path: impl Into<String>,
+        line: usize,
+        message: impl Into<String>,
+    ) {
+        self.detections.push(Detection::new(rule, path, line, message));
+    }
+
+    pub(crate) fn push_simple(
+        &mut self,
+        rule: &'static str,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.push_at(rule, path, 1, message);
+    }
 }
 
 pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
@@ -190,10 +253,15 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
         );
     }
 
-    let scan = scan_project(&root, &options.config)?;
+    let scan = scanning::scan_project(&root, &options.config)?;
     let coverage = unity_coverage(&scan);
-    let issues = project_issues(scan.detections);
+    let issues = projection::project_issues(scan.detections);
     let provenance = default_provenance(&coverage, &issues);
+    let reported_root = if options.reproducible {
+        ".".into()
+    } else {
+        projection::normalize_path_text(&root.to_string_lossy())
+    };
     Ok(Report::new(ReportInput {
         producer: Producer {
             name: "reforge.unity".into(),
@@ -201,34 +269,15 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
             revision: option_env!("REFORGE_BUILD_REVISION").map(str::to_owned),
         },
         target: Target {
-            root: root.to_string_lossy().into_owned(),
-            workspace_identity: workspace_identity(&root),
-            source_revision: git(&root, &["rev-parse", "HEAD"]),
+            root: reported_root,
+            workspace_identity: projection::workspace_identity(&root),
+            source_revision: projection::git(&root, &["rev-parse", "HEAD"]),
         },
         provenance,
         suppression: SuppressionSummary::default(),
         coverage,
         issues,
     }))
-}
-
-fn scan_project(root: &Path, config: &Config) -> Result<Scan> {
-    let mut paths = Vec::new();
-    collect_files(&root.join("Assets"), &mut paths)?;
-    collect_files(&root.join("Packages"), &mut paths)?;
-    let mut scan = Scan {
-        assets: paths
-            .iter()
-            .filter(|path| extension(path) != Some("meta"))
-            .count(),
-        ..Scan::default()
-    };
-    scan_project_settings(root, &mut scan);
-    scan_meta_and_assets(root, &paths, config, &mut scan)?;
-    scan_assemblies(root, &paths, config, &mut scan)?;
-    scan_csharp(root, &paths, config, &mut scan)?;
-    scan_build_settings(root, &paths, &mut scan);
-    Ok(scan)
 }
 
 fn unity_coverage(scan: &Scan) -> BTreeMap<String, AnalysisCoverage> {
@@ -266,7 +315,7 @@ fn unity_coverage(scan: &Scan) -> BTreeMap<String, AnalysisCoverage> {
                         ),
                     };
                     (
-                        unity_id(rule.name),
+                        projection::unity_id(rule.name),
                         RuleExecution {
                             status,
                             maturity: "experimental".into(),
@@ -285,6 +334,3 @@ fn unity_coverage(scan: &Scan) -> BTreeMap<String, AnalysisCoverage> {
         },
     )])
 }
-
-include!("projection.rs");
-include!("scanning.rs");

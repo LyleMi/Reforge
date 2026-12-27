@@ -1,3 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::scanning::{
+    ProjectFiles, display, extension, graph_cycles, is_editor_path, meta_guid, meta_path,
+};
+use crate::{Asmdef, Assembly, Config, Detection, Scan};
+
 struct AssemblyIndex {
     names: BTreeSet<String>,
     guid_names: BTreeMap<String, String>,
@@ -5,30 +16,34 @@ struct AssemblyIndex {
     package_cache: bool,
 }
 
-fn scan_assemblies(
-    root: &Path,
-    paths: &[PathBuf],
+pub(crate) fn scan_assemblies(
+    files: &ProjectFiles<'_>,
     config: &Config,
     scan: &mut Scan,
 ) -> Result<()> {
-    let assemblies = load_assemblies(root, paths);
+    let assemblies = load_assemblies(files.root, files.paths);
     scan.assemblies = assemblies.len();
+    let cache_assemblies = if files.package_cache {
+        load_assemblies(files.root, files.package_cache_paths)
+    } else {
+        Vec::new()
+    };
+    let all_assemblies = assemblies.iter().chain(cache_assemblies.iter());
     let index = AssemblyIndex {
-        names: assemblies.iter().map(|item| item.name.clone()).collect(),
-        guid_names: assemblies
-            .iter()
+        names: all_assemblies.clone().map(|item| item.name.clone()).collect(),
+        guid_names: all_assemblies
+            .clone()
             .filter_map(|item| {
                 item.guid
                     .as_ref()
                     .map(|guid| (guid.clone(), item.name.clone()))
             })
             .collect(),
-        editor_names: assemblies
-            .iter()
+        editor_names: all_assemblies
             .filter(|item| item.editor_only)
             .map(|item| item.name.clone())
             .collect(),
-        package_cache: root.join("Library/PackageCache").is_dir(),
+        package_cache: files.package_cache,
     };
     let mut adjacency = BTreeMap::<String, Vec<String>>::new();
     for assembly in &assemblies {
@@ -75,18 +90,15 @@ fn analyze_assembly(
     adjacency: &mut BTreeMap<String, Vec<String>>,
 ) {
     if assembly.references.len() > config.max_assembly_dependencies {
-        push!(
-            scan,
+        scan.push_metric(
             "assembly_hub",
             &assembly.path,
-            1,
-            &format!(
+            format!(
                 "Unity assembly {} has {} direct dependencies",
                 assembly.name,
                 assembly.references.len()
             ),
-            assembly.references.len(),
-            config.max_assembly_dependencies,
+            (assembly.references.len(), config.max_assembly_dependencies),
         );
     }
     for reference in &assembly.references {
@@ -122,11 +134,10 @@ fn record_unresolved_assembly(
         || target.starts_with("Microsoft")
         || target.starts_with("nunit");
     if !index.names.contains(target) && !predefined && index.package_cache {
-        push!(
-            scan,
+        scan.push_simple(
             "unresolved_assembly_reference",
             &assembly.path,
-            &format!("Unity assembly reference '{reference}' could not be resolved"),
+            format!("Unity assembly reference '{reference}' could not be resolved"),
         );
     }
 }
@@ -140,11 +151,10 @@ fn record_runtime_editor_dependency(
     if !assembly.editor_only
         && (target.starts_with("UnityEditor") || index.editor_names.contains(target))
     {
-        push!(
-            scan,
+        scan.push_simple(
             "runtime_editor_dependency",
             &assembly.path,
-            &format!(
+            format!(
                 "runtime Unity assembly {} depends on Editor-only assembly {target}",
                 assembly.name
             ),
@@ -165,14 +175,13 @@ fn record_assembly_cycles(
                 .map(|item| item.path.clone())
                 .unwrap_or_else(|| name.into())
         };
-        let mut value = detection!(
+        let mut value = Detection::new(
             "assembly_cycle",
-            &path_for(&members[0]),
+            path_for(&members[0]),
             1,
             format!("Unity assembly cycle spans {} assemblies", members.len()),
-            members.len(),
-            2,
-        );
+        )
+        .with_metric(members.len(), 2);
         value.related = members
             .iter()
             .map(|name| (path_for(name), name.clone()))
