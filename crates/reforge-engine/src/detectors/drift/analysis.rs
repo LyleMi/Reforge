@@ -1,6 +1,9 @@
-include!("analysis/messages_and_boundaries.rs");
-include!("analysis/source_syntax.rs");
-include!("analysis/naming.rs");
-include!("analysis/constants.rs");
+mod constants;
+mod messages_and_boundaries;
+mod naming;
+mod source_syntax;
 
-use crate::detectors::concepts::{is_useful_concept_word, normalize_word, split_identifier_words};
+pub(super) use constants::*;
+pub(super) use messages_and_boundaries::*;
+pub(super) use naming::*;
+pub(super) use source_syntax::*;

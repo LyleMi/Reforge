@@ -1,11 +1,23 @@
-struct FunctionParts<'tree> {
-    name: String,
-    is_anonymous: bool,
-    parameters: Option<Node<'tree>>,
-    body: Node<'tree>,
+use std::collections::BTreeSet;
+
+use tree_sitter::Node;
+
+use crate::lang::{
+    ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
+    GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
+    METHOD_DEFINITION, NAME_FIELD, PARAMETERS_FIELD, child_by_kind,
+};
+
+use super::{StructureTraversal, python_calls};
+
+pub(super) struct FunctionParts<'tree> {
+    pub(super) name: String,
+    pub(super) is_anonymous: bool,
+    pub(super) parameters: Option<Node<'tree>>,
+    pub(super) body: Node<'tree>,
 }
 
-fn function_parts<'tree>(
+pub(super) fn function_parts<'tree>(
     node: Node<'tree>,
     traversal: StructureTraversal<'_>,
 ) -> Option<FunctionParts<'tree>> {
@@ -104,7 +116,7 @@ fn callable_binding_name(node: Node<'_>, source: &str) -> Option<String> {
         .flatten()
 }
 
-fn is_module_scope_callable(node: Node<'_>, family: LanguageFamily) -> bool {
+pub(super) fn is_module_scope_callable(node: Node<'_>, family: LanguageFamily) -> bool {
     if family == LanguageFamily::Python {
         return node.kind() == FUNCTION_DEFINITION
             && node.parent().is_some_and(|parent| parent.kind() == "module");
@@ -131,7 +143,10 @@ fn is_module_scope_callable(node: Node<'_>, family: LanguageFamily) -> bool {
     parent.is_some_and(|node| node.kind() == "program")
 }
 
-fn direct_identifier_calls(body: Node<'_>, traversal: StructureTraversal<'_>) -> BTreeSet<String> {
+pub(super) fn direct_identifier_calls(
+    body: Node<'_>,
+    traversal: StructureTraversal<'_>,
+) -> BTreeSet<String> {
     if traversal.family == LanguageFamily::Python {
         return python_calls::calls(body, traversal.source);
     }
@@ -176,7 +191,7 @@ fn is_javascript_callable(kind: &str) -> bool {
     )
 }
 
-fn collect_local_call_bindings(
+pub(super) fn collect_local_call_bindings(
     node: Node<'_>,
     traversal: StructureTraversal<'_>,
     bindings: &mut BTreeSet<String>,
@@ -212,7 +227,7 @@ fn collect_local_call_bindings(
     }
 }
 
-fn complexity(node: Node<'_>, traversal: StructureTraversal<'_>) -> usize {
+pub(super) fn complexity(node: Node<'_>, traversal: StructureTraversal<'_>) -> usize {
     let mut score = 1;
     add_complexity(node, traversal, &mut score);
     score
@@ -229,7 +244,7 @@ fn add_complexity(node: Node<'_>, traversal: StructureTraversal<'_>, score: &mut
     }
 }
 
-fn max_nesting_depth(node: Node<'_>, current_depth: usize) -> usize {
+pub(super) fn max_nesting_depth(node: Node<'_>, current_depth: usize) -> usize {
     let next_depth = current_depth + usize::from(is_nesting_node(node));
     let mut max_depth = next_depth;
     let mut cursor = node.walk();
@@ -240,41 +255,82 @@ fn max_nesting_depth(node: Node<'_>, current_depth: usize) -> usize {
 }
 
 fn is_decision_node(node: Node<'_>, traversal: StructureTraversal<'_>) -> bool {
+    if !node.is_named() {
+        return false;
+    }
     let kind = node.kind();
-    if is_nesting_node(node) || kind == "conditional_expression" {
+    if is_branch_decision_kind(kind) {
         return true;
+    }
+    if matches!(kind, "conjunction_expression" | "disjunction_expression") {
+        return true;
+    }
+    if kind == "list" && traversal.family == LanguageFamily::Bash {
+        return direct_logical_operator(node, traversal);
     }
     if kind != "binary_expression" && kind != "boolean_operator" {
         return false;
     }
-    node.utf8_text(traversal.source.as_bytes())
-        .ok()
-        .is_some_and(|text| {
-            text.contains("&&")
-                || text.contains("||")
-                || (traversal.family == LanguageFamily::Python
-                    && (text.contains(" and ") || text.contains(" or ")))
-        })
+    direct_logical_operator(node, traversal)
 }
 
-fn is_nesting_node(node: Node<'_>) -> bool {
+/// Inspect ONLY the direct operator child of a `binary_expression` /
+/// `boolean_operator` node so nested `&&`/`||` inside sub-expressions or string
+/// literals are never double-counted on enclosing arithmetic/comparison nodes.
+fn direct_logical_operator(node: Node<'_>, traversal: StructureTraversal<'_>) -> bool {
+    let bytes = traversal.source.as_bytes();
+    if let Some(op_node) = node.child_by_field_name("operator")
+        && let Ok(text) = op_node.utf8_text(bytes)
+    {
+        return is_logical_operator_token(text.trim(), traversal.family);
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named()
+            && let Ok(text) = child.utf8_text(bytes)
+            && is_logical_operator_token(text.trim(), traversal.family)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_logical_operator_token(op: &str, family: LanguageFamily) -> bool {
+    match op {
+        "&&" | "||" => true,
+        "and" | "or" => matches!(
+            family,
+            LanguageFamily::Python | LanguageFamily::Ruby | LanguageFamily::Php
+        ),
+        _ if family == LanguageFamily::PowerShell => {
+            op.eq_ignore_ascii_case("-and") || op.eq_ignore_ascii_case("-or")
+        }
+        _ => false,
+    }
+}
+
+fn is_branch_decision_kind(kind: &str) -> bool {
     matches!(
-        node.kind(),
+        kind,
         "if_expression"
             | "if_statement"
+            | "elif_clause"
             | "for_expression"
             | "for_statement"
+            | "foreach_statement"
             | "while_expression"
             | "while_statement"
+            | "do_statement"
             | "loop_expression"
             | "match_expression"
             | "switch_statement"
+            | "switch_case"
             | "case_clause"
             | "case_item"
-            | "elif_clause"
             | "catch_clause"
             | "except_clause"
-            | "try_statement"
+            | "conditional_expression"
             | "if"
             | "unless"
             | "for"
@@ -282,8 +338,45 @@ fn is_nesting_node(node: Node<'_>) -> bool {
             | "case"
             | "when"
             | "rescue"
+            | "case_statement"
+    )
+}
+
+/// Only count structural nesting containers — never child branch clauses
+/// (`catch_clause`/`except_clause` inside `try_statement`, `case_clause`/
+/// `case_item`/`when` inside `switch`/`case`, `elif_clause` inside `if_statement`,
+/// or `else if` chains whose parent is `else_clause`).
+fn is_nesting_node(node: Node<'_>) -> bool {
+    if !node.is_named() {
+        return false;
+    }
+    let kind = node.kind();
+    if matches!(kind, "if_expression" | "if_statement")
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "else_clause")
+    {
+        return false;
+    }
+    matches!(
+        kind,
+        "if_expression"
+            | "if_statement"
+            | "for_expression"
+            | "for_statement"
             | "foreach_statement"
+            | "while_expression"
+            | "while_statement"
             | "do_statement"
+            | "loop_expression"
+            | "match_expression"
+            | "switch_statement"
+            | "try_statement"
+            | "if"
+            | "unless"
+            | "for"
+            | "while"
+            | "case"
             | "case_statement"
     )
 }

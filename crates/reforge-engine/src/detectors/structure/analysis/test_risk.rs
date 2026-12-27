@@ -1,4 +1,11 @@
-pub(super) fn collect_happy_path_test_risk(
+use crate::detectors::similarity::SourceFile;
+use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::lang::LanguageFamily;
+use crate::model::{DetectedEvidence, DetectedMeasurement, Rule};
+
+use super::{FileSignals, Occurrence};
+
+pub(in crate::detectors::structure) fn collect_happy_path_test_risk(
     file: &SourceFile,
     family: LanguageFamily,
     signals: &mut FileSignals,
@@ -16,7 +23,7 @@ pub(super) fn collect_happy_path_test_risk(
     }
 }
 
-pub(super) fn happy_path_test_detections(test_files: Vec<(usize, Vec<Occurrence>)>) -> Vec<DetectedEvidence> {
+pub(in crate::detectors::structure) fn happy_path_test_detections(test_files: Vec<(usize, Vec<Occurrence>)>) -> Vec<DetectedEvidence> {
     test_files
         .into_iter()
         .filter_map(|(test_count, locations)| {

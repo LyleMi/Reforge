@@ -44,10 +44,7 @@ fn build_detection(cluster: &[&VocabularySet], distinct_file_count: usize) -> De
             path: member.path.clone(),
             line: member.line,
             name: Some(member.name.clone()),
-            entity_key: Some(format!(
-                "vocab:{}:{}:{}",
-                member.path, member.line, member.name
-            )),
+            entity_key: Some(format!("vocab:{}:{}", member.path, member.name)),
         })
         .collect();
 

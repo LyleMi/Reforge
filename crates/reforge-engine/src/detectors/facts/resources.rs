@@ -1,44 +1,9 @@
 use std::collections::BTreeSet;
 
-use super::FileContext;
+use crate::lang::{LanguageFamily, adapter_for_path};
 
-const SQL_STOP_TABLES: &[&str] = &[
-    "select",
-    "where",
-    "values",
-    "set",
-    "from",
-    "into",
-    "join",
-    "left",
-    "right",
-    "inner",
-    "outer",
-    "group",
-    "order",
-    "limit",
-    "offset",
-    "having",
-    "union",
-    "all",
-    "distinct",
-    "as",
-    "on",
-    "and",
-    "or",
-    "not",
-    "null",
-    "true",
-    "false",
-    "dual",
-    "unnest",
-    "lateral",
-    "generate_series",
-    "json_each",
-    "jsonb_each",
-    "information_schema",
-    "pg_catalog",
-];
+use super::resources_sql::extract_sql_resources;
+use super::{FileContext, is_outside_quotes, strip_code_line_literals_and_comments_for_family};
 
 const STATE_FILE_EXTENSIONS: &[&str] = &[
     ".json", ".yaml", ".yml", ".toml", ".db", ".sqlite", ".sqlite3", ".lock",
@@ -63,8 +28,6 @@ pub(crate) const TENANT_SCOPE_COLUMNS: &[&str] = &[
     "workspace_id",
 ];
 
-const EXTRA_SCOPE_COLUMNS: &[&str] = &["owner_id", "user_id", "version"];
-
 const WRITE_VERBS: &[&str] = &[
     "write_text",
     "write_bytes",
@@ -75,13 +38,17 @@ const WRITE_VERBS: &[&str] = &[
     "yaml.dump",
     "fs::write",
     "save_json",
-    "\"w\"",
-    "'w'",
-    "\"wb\"",
-    "'wb'",
-    "\"a\"",
-    "'a'",
 ];
+
+const OPEN_CALL_MARKERS: &[&str] = &[
+    "open(",
+    "fopen(",
+    "file.open(",
+    "fs.open(",
+    "openoptions",
+];
+
+const OPEN_WRITE_MODES: &[&str] = &["w", "wb", "w+", "wb+", "a", "ab", "a+", "ab+", "x", "xb"];
 
 const IO_CONTEXT_VERBS: &[&str] = &[
     "open(",
@@ -143,207 +110,25 @@ impl ResourceAccess {
 }
 
 pub(crate) fn extract_file_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
-    extract_sql_resources(ctx, out);
-    extract_state_file_resources(ctx, out);
-    extract_env_resources(ctx, out);
+    let family = adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
+    extract_sql_resources(ctx, family, out);
+    extract_state_file_resources(ctx, family, out);
+    extract_env_resources(ctx, family, out);
 }
 
-fn extract_sql_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
+fn extract_state_file_resources(
+    ctx: &FileContext<'_>,
+    family: Option<LanguageFamily>,
+    out: &mut Vec<ResourceAccess>,
+) {
     for (index, line) in ctx.lines.iter().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        let trimmed = lower.trim();
-        if !is_sql_candidate(trimmed) {
-            continue;
-        }
-        let window = sql_statement_window(&ctx.lines, index);
-        let filters = extract_where_columns(&window);
-        push_sql_line_accesses(
-            SqlLine {
-                path: ctx.path,
-                line_no: index + 1,
-                trimmed,
-                window: &window,
-                filters: &filters,
-            },
-            out,
-        );
-    }
-}
-
-struct SqlLine<'a> {
-    path: &'a str,
-    line_no: usize,
-    trimmed: &'a str,
-    window: &'a str,
-    filters: &'a BTreeSet<String>,
-}
-
-fn is_sql_candidate(trimmed: &str) -> bool {
-    !trimmed.is_empty() && !trimmed.starts_with(['#', '/', '*']) && looks_like_sql_line(trimmed)
-}
-
-fn push_sql_line_accesses(line: SqlLine<'_>, out: &mut Vec<ResourceAccess>) {
-    let skip_from_read = line.trimmed.contains("delete from ");
-    for (keyword, mode) in [
-        ("insert into ", AccessMode::Write),
-        ("update ", AccessMode::Write),
-        ("delete from ", AccessMode::Write),
-        ("from ", AccessMode::Read),
-        ("join ", AccessMode::Read),
-    ] {
-        if keyword == "from " && skip_from_read {
-            continue;
-        }
-        let Some(table) = extract_sql_table_after(line.trimmed, keyword, mode) else {
-            continue;
-        };
-        let mut filter_columns = line.filters.clone();
-        if keyword == "insert into " {
-            filter_columns.extend(extract_insert_columns(line.window));
-        }
-        out.push(ResourceAccess {
-            kind: ResourceKind::SqlTable,
-            name: table,
-            access: mode,
-            path: line.path.to_string(),
-            line: line.line_no,
-            filter_columns,
-        });
-    }
-}
-
-fn sql_statement_window(lines: &[&str], index: usize) -> String {
-    let mut window = String::new();
-    for offset in 0..8 {
-        let Some(line) = lines.get(index + offset) else {
-            break;
-        };
-        let lower = line.to_ascii_lowercase();
-        if offset > 0 && looks_like_sql_line(lower.trim()) {
-            break;
-        }
-        window.push_str(&lower);
-        window.push(' ');
-        if let Some(semicolon) = window.find(';') {
-            window.truncate(semicolon);
-            break;
-        }
-        if quote_count_is_even(&window) {
-            break;
-        }
-    }
-    window
-}
-
-fn quote_count_is_even(line: &str) -> bool {
-    let mut escaped = false;
-    let mut single = 0usize;
-    let mut double = 0usize;
-    for ch in line.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '\'' => single += 1,
-            '"' => double += 1,
-            _ => {}
-        }
-    }
-    single % 2 == 0 && double % 2 == 0
-}
-
-fn extract_insert_columns(window_lower: &str) -> BTreeSet<String> {
-    let mut columns = BTreeSet::new();
-    let Some(pos) = window_lower.find("insert into ") else {
-        return columns;
-    };
-    let rest = &window_lower[pos + "insert into ".len()..];
-    let Some(open) = rest.find('(') else {
-        return columns;
-    };
-    let Some(close) = rest[open + 1..].find(')') else {
-        return columns;
-    };
-    for raw in rest[open + 1..open + 1 + close].split(',') {
-        let column = raw.trim().trim_matches(['"', '`', '\'']);
-        if !column.is_empty()
-            && column.len() <= 64
-            && column
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            columns.insert(column.to_string());
-        }
-    }
-    columns
-}
-
-fn looks_like_sql_line(lower: &str) -> bool {
-    let has_sql = lower.contains("insert into ")
-        || lower.contains("delete from ")
-        || (lower.contains("update ") && (lower.contains(" set ") || lower.ends_with(" set")))
-        || (lower.contains("select ") && lower.contains(" from "))
-        || (lower.contains("from ") && lower.contains(" where "))
-        || (lower.contains("join ") && lower.contains(" on "));
-    if !has_sql {
-        return false;
-    }
-    // Avoid Python `from pkg import x` statements.
-    !(lower.starts_with("from ") && lower.contains(" import "))
-}
-
-fn extract_sql_table_after(lower: &str, keyword: &str, mode: AccessMode) -> Option<String> {
-    let pos = lower.find(keyword)?;
-    if keyword == "update " && !lower[pos..].contains(" set") {
-        return None;
-    }
-    if mode == AccessMode::Read && lower.starts_with("from ") && lower.contains(" import ") {
-        return None;
-    }
-    let after = lower[pos + keyword.len()..].trim_start();
-    let token = after
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '"' | '`')))
-        .next()?
-        .trim_matches(['"', '`']);
-    let table = token.rsplit('.').next().unwrap_or(token);
-    if table.len() < 2
-        || table.len() > 48
-        || SQL_STOP_TABLES.contains(&table)
-        || !table.chars().next()?.is_ascii_alphabetic()
-    {
-        return None;
-    }
-    Some(table.to_string())
-}
-
-fn extract_where_columns(window_lower: &str) -> BTreeSet<String> {
-    let mut columns = BTreeSet::new();
-    let Some(where_pos) = window_lower.find(" where ") else {
-        return columns;
-    };
-    let tail = &window_lower[where_pos + 7..];
-    for column in TENANT_SCOPE_COLUMNS
-        .iter()
-        .chain(EXTRA_SCOPE_COLUMNS.iter())
-    {
-        if super::contains_bounded_token(tail, column, false) {
-            columns.insert((*column).to_string());
-        }
-    }
-    columns
-}
-
-fn extract_state_file_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
-    for (index, line) in ctx.lines.iter().enumerate() {
-        if let Some(access_mode) = classify_io_line(line) {
+        if let Some(access_mode) = classify_io_line(line, family) {
             push_state_file_hits(ctx.path, index + 1, line.trim(), access_mode, out);
         }
     }
 }
 
-fn classify_io_line(line: &str) -> Option<AccessMode> {
+fn classify_io_line(line: &str, family: Option<LanguageFamily>) -> Option<AccessMode> {
     let trimmed = line.trim();
     if trimmed.is_empty()
         || trimmed.starts_with(['#', '/', '*', '@'])
@@ -352,14 +137,71 @@ fn classify_io_line(line: &str) -> Option<AccessMode> {
     {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if WRITE_VERBS.iter().any(|verb| lower.contains(verb)) {
+    let code_lower =
+        strip_code_line_literals_and_comments_for_family(trimmed, family).to_ascii_lowercase();
+    if WRITE_VERBS.iter().any(|verb| code_lower.contains(verb))
+        || open_call_uses_write_mode(trimmed, &code_lower)
+    {
         return Some(AccessMode::Write);
     }
     IO_CONTEXT_VERBS
         .iter()
-        .any(|verb| lower.contains(verb))
+        .any(|verb| code_lower.contains(verb))
         .then_some(AccessMode::Read)
+}
+
+fn open_call_uses_write_mode(trimmed: &str, code_lower: &str) -> bool {
+    if !OPEN_CALL_MARKERS
+        .iter()
+        .any(|marker| code_lower.contains(marker))
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in OPEN_CALL_MARKERS {
+        let Some(pos) = lower.find(marker) else {
+            continue;
+        };
+        if !is_outside_quotes(trimmed, pos) {
+            continue;
+        }
+        let args = extract_paren_arguments(&trimmed[pos + marker.len()..]);
+        for literal in quoted_literals(args) {
+            let mode = literal.trim().to_ascii_lowercase();
+            if OPEN_WRITE_MODES.contains(&mode.as_str()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_paren_arguments(after_open_paren: &str) -> &str {
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let bytes = after_open_paren.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' => {
+                i += 2;
+                continue;
+            }
+            Some(q) if b == q => quote = None,
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None if b == b'(' => depth += 1,
+            None if b == b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &after_open_paren[..i];
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    after_open_paren
 }
 
 fn push_state_file_hits(
@@ -404,13 +246,18 @@ fn normalize_state_file_name(literal: &str) -> Option<String> {
     Some(basename.to_string())
 }
 
-fn extract_env_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
+fn extract_env_resources(
+    ctx: &FileContext<'_>,
+    family: Option<LanguageFamily>,
+    out: &mut Vec<ResourceAccess>,
+) {
     for (index, line) in ctx.lines.iter().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with(['#', '/', '*']) {
             continue;
         }
-        if let Some((name, access)) = extract_env_var_on_line(trimmed) {
+        let active = strip_env_trailing_comment(trimmed, family);
+        if let Some((name, access)) = extract_env_var_on_line(active) {
             out.push(ResourceAccess {
                 kind: ResourceKind::EnvVar,
                 name,
@@ -423,6 +270,41 @@ fn extract_env_resources(ctx: &FileContext<'_>, out: &mut Vec<ResourceAccess>) {
     }
 }
 
+fn strip_env_trailing_comment(line: &str, family: Option<LanguageFamily>) -> &str {
+    let hash_comments = matches!(
+        family,
+        None | Some(
+            LanguageFamily::Python
+                | LanguageFamily::Ruby
+                | LanguageFamily::Bash
+                | LanguageFamily::PowerShell
+                | LanguageFamily::Php
+        )
+    );
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' => {
+                i += 2;
+                continue;
+            }
+            Some(q) if b == q => quote = None,
+            None if (hash_comments && b == b'#')
+                || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) =>
+            {
+                return &line[..i];
+            }
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
 fn extract_env_var_on_line(line: &str) -> Option<(String, AccessMode)> {
     extract_call_env_var(line).or_else(|| extract_process_env_var(line))
 }
@@ -430,23 +312,29 @@ fn extract_env_var_on_line(line: &str) -> Option<(String, AccessMode)> {
 fn extract_call_env_var(line: &str) -> Option<(String, AccessMode)> {
     for (marker, access) in [
         ("os.environ.get(", AccessMode::Read),
+        ("os.environ.setdefault(", AccessMode::Write),
         ("os.getenv(", AccessMode::Read),
+        ("os.putenv(", AccessMode::Write),
         ("std::env::var(", AccessMode::Read),
         ("env::var(", AccessMode::Read),
         ("os.Getenv(", AccessMode::Read),
+        ("os.Setenv(", AccessMode::Write),
         ("std::env::set_var(", AccessMode::Write),
         ("os.environ[", AccessMode::Read),
     ] {
         let Some(pos) = line.find(marker) else {
             continue;
         };
+        if !is_outside_quotes(line, pos) {
+            continue;
+        }
         let tail = &line[pos + marker.len()..];
-        let name = first_quoted_literal(tail)?;
+        let (name, after_quote) = first_quoted_literal_with_end(tail)?;
         if !super::is_upper_snake_ident(&name, 3, 64, false) {
             return None;
         }
-        let actual = if marker == "os.environ[" && tail.contains("] =") {
-            AccessMode::Write
+        let actual = if marker == "os.environ[" {
+            classify_python_environ_subscript(&tail[after_quote..])
         } else {
             access
         };
@@ -455,8 +343,23 @@ fn extract_call_env_var(line: &str) -> Option<(String, AccessMode)> {
     None
 }
 
+fn classify_python_environ_subscript(after_key_quote: &str) -> AccessMode {
+    let Some(after_bracket) = after_key_quote.trim_start().strip_prefix(']') else {
+        return AccessMode::Read;
+    };
+    let op = after_bracket.trim_start();
+    if (op.starts_with('=') && !op.starts_with("==")) || op.starts_with("+=") {
+        AccessMode::Write
+    } else {
+        AccessMode::Read
+    }
+}
+
 fn extract_process_env_var(line: &str) -> Option<(String, AccessMode)> {
     let pos = line.find("process.env.")?;
+    if !is_outside_quotes(line, pos) {
+        return None;
+    }
     let tail = &line[pos + "process.env.".len()..];
     let name = tail
         .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
@@ -482,9 +385,13 @@ pub(crate) fn is_split_state_readers(reader_buckets: usize) -> bool {
 }
 
 pub(crate) fn first_quoted_literal(text: &str) -> Option<String> {
+    first_quoted_literal_with_end(text).map(|(literal, _)| literal)
+}
+
+fn first_quoted_literal_with_end(text: &str) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
     let start = bytes.iter().position(|b| matches!(b, b'"' | b'\''))?;
-    read_quoted_span(text, bytes, start, bytes[start]).map(|(literal, _)| literal)
+    read_quoted_span(text, bytes, start, bytes[start])
 }
 
 pub(crate) fn quoted_literals(text: &str) -> Vec<String> {
@@ -507,7 +414,7 @@ pub(crate) fn quoted_literals(text: &str) -> Vec<String> {
     out
 }
 
-fn read_quoted_span(
+pub(super) fn read_quoted_span(
     text: &str,
     bytes: &[u8],
     start_quote: usize,

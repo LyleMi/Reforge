@@ -1,7 +1,9 @@
-pub(super) const WORD_CONFIG: &str = "config";
-pub(super) const WORD_FACTORY: &str = "factory";
+use super::super::{BypassKind, BypassRule};
 
-pub(super) const HTTP_BYPASS_PATTERNS: &[&str] = &[
+pub(in crate::detectors::drift) const WORD_CONFIG: &str = "config";
+pub(in crate::detectors::drift) const WORD_FACTORY: &str = "factory";
+
+pub(in crate::detectors::drift) const HTTP_BYPASS_PATTERNS: &[&str] = &[
     "fetch(",
     "axios.",
     "axios(",
@@ -12,7 +14,7 @@ pub(super) const HTTP_BYPASS_PATTERNS: &[&str] = &[
     "http.client",
 ];
 
-pub(super) const CONFIG_BYPASS_PATTERNS: &[&str] = &[
+pub(in crate::detectors::drift) const CONFIG_BYPASS_PATTERNS: &[&str] = &[
     "process.env",
     "std::env::var",
     "env::var(",
@@ -21,9 +23,8 @@ pub(super) const CONFIG_BYPASS_PATTERNS: &[&str] = &[
     "getenv(",
 ];
 
-pub(super) const FILESYSTEM_BYPASS_PATTERNS: &[&str] = &[
+pub(in crate::detectors::drift) const FILESYSTEM_BYPASS_PATTERNS: &[&str] = &[
     "fs.readfile",
-    "fs.writfile",
     "fs.writefile",
     "std::fs::read",
     "std::fs::write",
@@ -31,7 +32,7 @@ pub(super) const FILESYSTEM_BYPASS_PATTERNS: &[&str] = &[
     "read_to_string",
 ];
 
-pub(super) const LOGGING_BYPASS_PATTERNS: &[&str] = &[
+pub(in crate::detectors::drift) const LOGGING_BYPASS_PATTERNS: &[&str] = &[
     "console.log(",
     "println!(",
     "dbg!(",
@@ -40,7 +41,7 @@ pub(super) const LOGGING_BYPASS_PATTERNS: &[&str] = &[
     "log.println(",
 ];
 
-pub(super) const BYPASS_RULES: &[BypassRule] = &[
+pub(in crate::detectors::drift) const BYPASS_RULES: &[BypassRule] = &[
     BypassRule {
         kind: BypassKind::Http,
         patterns: HTTP_BYPASS_PATTERNS,
@@ -63,7 +64,7 @@ pub(super) const BYPASS_RULES: &[BypassRule] = &[
     },
 ];
 
-pub(super) const PARALLEL_CAPABILITY_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const PARALLEL_CAPABILITY_WORDS: &[&str] = &[
     "adapt",
     "adapter",
     "build",
@@ -79,12 +80,12 @@ pub(super) const PARALLEL_CAPABILITY_WORDS: &[&str] = &[
     "validate",
 ];
 
-pub(super) const PARALLEL_STOP_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const PARALLEL_STOP_WORDS: &[&str] = &[
     "a", "and", "do", "for", "from", "get", "has", "is", "make", "new", "of", "set", "the", "to",
     "with",
 ];
 
-pub(super) const SHADOW_HELPER_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const SHADOW_HELPER_WORDS: &[&str] = &[
     "common",
     "helper",
     "helpers",
@@ -98,7 +99,7 @@ pub(super) const SHADOW_HELPER_WORDS: &[&str] = &[
     WORD_FACTORY,
 ];
 
-pub(super) const SHADOW_STOP_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const SHADOW_STOP_WORDS: &[&str] = &[
     "common",
     "helper",
     "helpers",
@@ -113,7 +114,7 @@ pub(super) const SHADOW_STOP_WORDS: &[&str] = &[
     "set",
 ];
 
-pub(super) const FIXTURE_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const FIXTURE_WORDS: &[&str] = &[
     "builder",
     "dummy",
     WORD_FACTORY,
@@ -125,11 +126,11 @@ pub(super) const FIXTURE_WORDS: &[&str] = &[
     "test",
 ];
 
-pub(super) const GENERIC_BUCKET_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const GENERIC_BUCKET_WORDS: &[&str] = &[
     "common", "helper", "helpers", "lib", "misc", "shared", "util", "utils",
 ];
 
-pub(super) const CONFIG_KEY_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const CONFIG_KEY_WORDS: &[&str] = &[
     "api",
     "auth",
     "base",
@@ -152,7 +153,7 @@ pub(super) const CONFIG_KEY_WORDS: &[&str] = &[
     "url",
 ];
 
-pub(super) const HTTP_BOUNDARY_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const HTTP_BOUNDARY_WORDS: &[&str] = &[
     "adapter",
     "adapters",
     "api",
@@ -164,10 +165,10 @@ pub(super) const HTTP_BOUNDARY_WORDS: &[&str] = &[
     "transport",
 ];
 
-pub(super) const CONFIG_BOUNDARY_WORDS: &[&str] =
+pub(in crate::detectors::drift) const CONFIG_BOUNDARY_WORDS: &[&str] =
     &[WORD_CONFIG, "configuration", "env", "setting", "settings"];
 
-pub(super) const FS_BOUNDARY_WORDS: &[&str] = &[
+pub(in crate::detectors::drift) const FS_BOUNDARY_WORDS: &[&str] = &[
     "dao",
     "filesystem",
     "persistence",
@@ -176,5 +177,5 @@ pub(super) const FS_BOUNDARY_WORDS: &[&str] = &[
     "store",
 ];
 
-pub(super) const LOG_BOUNDARY_WORDS: &[&str] =
+pub(in crate::detectors::drift) const LOG_BOUNDARY_WORDS: &[&str] =
     &["log", "logger", "logging", "telemetry", "trace", "tracing"];

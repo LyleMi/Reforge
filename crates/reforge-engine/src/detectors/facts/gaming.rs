@@ -4,9 +4,10 @@ use super::FileContext;
 
 mod js_catch;
 mod multi_lang;
+mod waivers;
 mod wrappers;
 
-use multi_lang::{is_substantive_comment, is_vacuous_word};
+use multi_lang::is_substantive_comment;
 pub(crate) use wrappers::extract_trivial_wrappers;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,11 +42,13 @@ pub(crate) struct GamingFinding {
 
 pub(crate) fn extract_file_gaming(ctx: &FileContext<'_>, out: &mut Vec<GamingFinding>) {
     let family = adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
-    let mut in_multiline_str = false;
+    let mut in_multiline_str: Option<char> = None;
 
     for (index, raw_line) in ctx.lines.iter().enumerate() {
         let trimmed = raw_line.trim();
-        if super::advance_triple_quote_line(trimmed, &mut in_multiline_str) || trimmed.is_empty() {
+        if super::advance_triple_quote_line(trimmed, family, &mut in_multiline_str)
+            || trimmed.is_empty()
+        {
             continue;
         }
         scan_gaming_line(ctx, family, index, trimmed, out);
@@ -60,7 +63,7 @@ fn scan_gaming_line(
     out: &mut Vec<GamingFinding>,
 ) {
     let line_no = index + 1;
-    if let Some(reason) = detect_unreasoned_waiver(trimmed) {
+    if let Some(reason) = waivers::detect_unreasoned_waiver(trimmed) {
         push_gaming(out, GamingKind::UnreasonedWaiver, ctx.path, line_no, reason);
     }
     let Some(lang) = family else {
@@ -109,89 +112,6 @@ fn push_gaming(
         symbol: None,
         message,
     });
-}
-
-const WAIVER_MARKERS: &[(&str, &str)] = &[
-    (
-        "# noqa",
-        "bare `# noqa` suppression lacks a rule code or reason",
-    ),
-    (
-        "# type: ignore",
-        "bare `# type: ignore` lacks an error code or justification",
-    ),
-    (
-        "# pylint: disable",
-        "bare `# pylint: disable` suppression lacks a rule code",
-    ),
-    (
-        "# mypy: ignore-errors",
-        "`# mypy: ignore-errors` disables type checking for the whole file without reason",
-    ),
-    (
-        "// eslint-disable-next-line",
-        "bare `eslint-disable-next-line` lacks a rule name",
-    ),
-    (
-        "// eslint-disable",
-        "bare `eslint-disable` lacks a rule name",
-    ),
-    (
-        "/* eslint-disable",
-        "bare `eslint-disable` block lacks a rule name",
-    ),
-    (
-        "// @ts-ignore",
-        "`@ts-ignore` lacks an explanation; prefer `@ts-expect-error` with reason",
-    ),
-    (
-        "// @ts-expect-error",
-        "`@ts-expect-error` lacks a substantive explanation",
-    ),
-    (
-        "// @ts-nocheck",
-        "`@ts-nocheck` disables type checking for the whole file without reason",
-    ),
-    (
-        "#[allow(clippy::all)]",
-        "blanket `#[allow(clippy::all)]` suppresses all lints without scoping or reason",
-    ),
-    (
-        "#[allow(warnings)]",
-        "blanket `#[allow(warnings)]` suppresses all compiler warnings without reason",
-    ),
-];
-
-fn detect_unreasoned_waiver(trimmed: &str) -> Option<String> {
-    if trimmed.starts_with(['"', '\'']) {
-        return None;
-    }
-    for (marker, label) in WAIVER_MARKERS {
-        let Some(pos) = trimmed.find(marker) else {
-            continue;
-        };
-        if !super::is_outside_quotes(trimmed, pos) {
-            continue;
-        }
-        let after = &trimmed[pos + marker.len()..];
-        if waiver_tail_is_unreasoned(after) {
-            return Some((*label).to_string());
-        }
-    }
-    None
-}
-
-fn waiver_tail_is_unreasoned(after: &str) -> bool {
-    let cleaned = after
-        .trim()
-        .trim_end_matches("*/")
-        .trim_start_matches([':', '=', '-', '#', '/'])
-        .trim();
-    if cleaned.is_empty() {
-        return true;
-    }
-    let words: Vec<&str> = cleaned.split_whitespace().collect();
-    words.len() == 1 && is_vacuous_word(words[0])
 }
 
 fn detect_python_line_golf(trimmed: &str) -> Option<String> {

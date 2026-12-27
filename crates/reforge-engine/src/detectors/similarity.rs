@@ -1,27 +1,35 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Language, Parser, Tree};
 
 use crate::evidence_analysis::DetectedEvidenceInput;
-use crate::lang::{
-    BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
-    GENERATOR_FUNCTION_DECLARATION, LanguageFamily, METHOD_DECLARATION, METHOD_DEFINITION,
-    NAME_FIELD, adapter_for_source, child_by_kind, has_ancestor_kind, has_rust_cfg_test_attribute,
-    is_identifier_like_kind,
-};
+use crate::lang::{LanguageFamily, adapter_for_source};
 use crate::model::{DetectedEvidence, DetectedMeasurement, RelatedLocation, Rule};
 
 mod comparison;
+mod extraction;
 mod index;
 
 use comparison::{LcsWorkspace, length_ratio, multiset_dice_upper_bound, token_similarity_reaches};
+use extraction::extract_candidates_from_parsed;
+use index::BucketIndex;
+#[cfg(test)]
 use index::CandidateIndex;
 pub use index::SimilarityComparisonStats;
 
 type TokenId = u32;
+
+const PARALLEL_LCS_MIN_CANDIDATES: usize = 32;
+const PARALLEL_BUCKET_MIN_TOTAL: usize = 64;
+
+thread_local! {
+    static THREAD_PARSER: RefCell<(Parser, Option<Language>)> =
+        RefCell::new((Parser::new(), None));
+}
 
 #[derive(Debug, Clone)]
 pub struct SimilarFunctionOptions {
@@ -200,12 +208,22 @@ pub(crate) fn parse_source_file(file: SourceFile) -> Result<Option<ParsedSourceF
         file.source = Arc::from(source);
     }
 
-    let mut parser = Parser::new();
-    parser
-        .set_language(&adapter.language())
-        .with_context(|| format!("failed to load parser for {}", file.display_path))?;
+    let language = adapter.language();
+    let tree = THREAD_PARSER.with(|cell| -> Result<Option<Tree>> {
+        let mut state = cell.borrow_mut();
+        let (parser, cached_language) = &mut *state;
+        if cached_language.as_ref() != Some(&language) {
+            parser
+                .set_language(&language)
+                .with_context(|| format!("failed to load parser for {}", file.display_path))?;
+            *cached_language = Some(language);
+        } else {
+            parser.reset();
+        }
+        Ok(parser.parse(file.source.as_ref(), None))
+    })?;
 
-    let Some(tree) = parser.parse(file.source.as_ref(), None) else {
+    let Some(tree) = tree else {
         return Ok(None);
     };
 
@@ -228,29 +246,71 @@ fn validate_options(options: &SimilarFunctionOptions) -> Result<()> {
     Ok(())
 }
 
-include!("similarity/extraction.rs");
-
 fn group_candidates(
     candidates: &[FunctionCandidate],
     options: &SimilarFunctionOptions,
     progress: &mut dyn SimilarFunctionProgress,
 ) -> (Vec<DetectedEvidence>, SimilarityComparisonStats) {
     let buckets = candidate_buckets(candidates);
-    let mut candidate_index = CandidateIndex::new(candidates, options.threshold);
-    let mut comparison_progress = ComparisonProgress::new(progress, total_comparisons(&buckets));
-    let mut detections = Vec::new();
+    let total_pairs = total_comparisons(&buckets);
+    let mut comparison_progress = ComparisonProgress::new(progress, total_pairs);
 
-    for indexes in buckets.values() {
-        detections.extend(group_candidate_bucket(
-            candidates,
-            indexes,
-            options,
-            &mut candidate_index,
-            &mut comparison_progress,
-        ));
+    let bucket_list: Vec<&Vec<usize>> = buckets.values().collect();
+    let max_threads = available_worker_threads();
+
+    let bucket_results: Vec<(Vec<DetectedEvidence>, SimilarityComparisonStats)> =
+        if bucket_list.len() > 1 && candidates.len() >= PARALLEL_BUCKET_MIN_TOTAL && max_threads > 1
+        {
+            let worker_count = max_threads.min(bucket_list.len());
+            let chunk_size = bucket_list.len().div_ceil(worker_count);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in bucket_list.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|indexes| group_candidate_bucket_indexed(candidates, indexes, options))
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().expect("similarity bucket worker panicked"))
+                    .collect()
+            })
+        } else {
+            bucket_list
+                .iter()
+                .map(|indexes| group_candidate_bucket_indexed(candidates, indexes, options))
+                .collect()
+        };
+
+    let mut detections = Vec::new();
+    let mut stats = SimilarityComparisonStats {
+        total_candidate_pairs: candidates
+            .len()
+            .saturating_mul(candidates.len().saturating_sub(1))
+            / 2,
+        ..SimilarityComparisonStats::default()
+    };
+
+    for (bucket_indexes, (bucket_detections, bucket_stats)) in
+        bucket_list.iter().zip(bucket_results)
+    {
+        detections.extend(bucket_detections);
+        stats.indexed_candidate_pairs += bucket_stats.indexed_candidate_pairs;
+        stats.multiset_pruned_pairs += bucket_stats.multiset_pruned_pairs;
+        stats.lcs_comparisons += bucket_stats.lcs_comparisons;
+        comparison_progress.advance_by(pair_count(bucket_indexes));
     }
 
-    (detections, candidate_index.stats)
+    (detections, stats)
+}
+
+fn available_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
 }
 
 fn candidate_buckets(
@@ -277,47 +337,57 @@ fn pair_count(indexes: &[usize]) -> usize {
         / 2
 }
 
-fn group_candidate_bucket(
+fn group_candidate_bucket_indexed(
     candidates: &[FunctionCandidate],
     indexes: &[usize],
     options: &SimilarFunctionOptions,
-    candidate_index: &mut CandidateIndex<'_>,
-    progress: &mut ComparisonProgress<'_>,
-) -> Vec<DetectedEvidence> {
+) -> (Vec<DetectedEvidence>, SimilarityComparisonStats) {
+    let mut bucket_index = BucketIndex::new(candidates, indexes, options.threshold);
     let mut detections = Vec::new();
-    let mut used = vec![false; candidates.len()];
-    let mut comparison = CandidateComparison {
-        index: candidate_index,
-        progress,
-        workspace: LcsWorkspace::default(),
-    };
-    let bucket = CandidateBucket {
-        candidates,
-        indexes,
-        threshold: options.threshold,
-    };
+    let mut used = vec![false; indexes.len()];
+    let mut workspace = LcsWorkspace::default();
+    let mut stats = SimilarityComparisonStats::default();
 
-    for (representative_position, &representative_index) in indexes.iter().enumerate() {
-        if used[representative_index] {
-            comparison
-                .progress
-                .advance_by(indexes.len().saturating_sub(representative_position + 1));
+    for representative_pos in 0..indexes.len() {
+        if used[representative_pos] {
             continue;
         }
+        let representative_index = indexes[representative_pos];
+        let representative_candidate = &candidates[representative_index];
 
-        let group = collect_similar_group(
-            &bucket,
-            &used,
-            Representative {
-                position: representative_position,
-                index: representative_index,
-            },
-            &mut comparison,
-        );
+        let query = bucket_index.query_candidates_after(representative_pos, &used);
+        stats.multiset_pruned_pairs += query.multiset_pruned;
+        stats.indexed_candidate_pairs += query.surviving_positions.len();
 
-        if group.len() >= options.min_group_size {
-            for &index in &group {
-                used[index] = true;
+        let mut group_positions = vec![representative_pos];
+        let mut lcs_positions = Vec::new();
+        for &candidate_pos in &query.surviving_positions {
+            let candidate_index = indexes[candidate_pos];
+            if representative_candidate.tokens == candidates[candidate_index].tokens {
+                group_positions.push(candidate_pos);
+            } else {
+                lcs_positions.push(candidate_pos);
+            }
+        }
+
+        if !lcs_positions.is_empty() {
+            stats.lcs_comparisons += lcs_positions.len();
+            let batch = LcsBatch {
+                representative: representative_candidate,
+                candidates,
+                indexes,
+                threshold: options.threshold,
+            };
+            let matched = verify_lcs_candidates(&batch, &lcs_positions, &mut workspace);
+            group_positions.extend(matched);
+            group_positions.sort_unstable();
+        }
+
+        if group_positions.len() >= options.min_group_size {
+            let mut group = Vec::with_capacity(group_positions.len());
+            for pos in group_positions {
+                used[pos] = true;
+                group.push(indexes[pos]);
             }
             detections.push(similar_function_detection(
                 candidates,
@@ -328,77 +398,63 @@ fn group_candidate_bucket(
         }
     }
 
-    detections
+    (detections, stats)
 }
 
-struct CandidateBucket<'a> {
+struct LcsBatch<'a> {
+    representative: &'a FunctionCandidate,
     candidates: &'a [FunctionCandidate],
     indexes: &'a [usize],
     threshold: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Representative {
-    position: usize,
-    index: usize,
-}
-
-fn collect_similar_group(
-    bucket: &CandidateBucket<'_>,
-    used: &[bool],
-    representative: Representative,
-    comparison: &mut CandidateComparison<'_, '_, '_>,
+fn verify_lcs_candidates(
+    batch: &LcsBatch<'_>,
+    lcs_positions: &[usize],
+    workspace: &mut LcsWorkspace,
 ) -> Vec<usize> {
-    let representative_candidate = &bucket.candidates[representative.index];
-    let mut group = vec![representative.index];
+    let max_threads = available_worker_threads();
+    if lcs_positions.len() >= PARALLEL_LCS_MIN_CANDIDATES && max_threads > 1 {
+        let workers = max_threads.min(lcs_positions.len() / 8).max(1);
+        let chunk_size = lcs_positions.len().div_ceil(workers);
+        return std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in lcs_positions.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut local_workspace = LcsWorkspace::default();
+                    chunk
+                        .iter()
+                        .copied()
+                        .filter(|&pos| {
+                            token_similarity_reaches(
+                                &batch.representative.tokens,
+                                &batch.candidates[batch.indexes[pos]].tokens,
+                                batch.threshold,
+                                &mut local_workspace,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("similarity LCS worker panicked"))
+                .collect()
+        });
+    }
 
-    for &candidate in bucket.indexes.iter().skip(representative.position + 1) {
-        if !used[candidate]
-            && comparison.are_similar(
-                representative.index,
-                candidate,
-                representative_candidate,
-                &bucket.candidates[candidate],
-                bucket.threshold,
+    lcs_positions
+        .iter()
+        .copied()
+        .filter(|&pos| {
+            token_similarity_reaches(
+                &batch.representative.tokens,
+                &batch.candidates[batch.indexes[pos]].tokens,
+                batch.threshold,
+                workspace,
             )
-        {
-            group.push(candidate);
-        }
-        comparison.progress.advance();
-    }
-
-    group
-}
-
-struct CandidateComparison<'index, 'progress, 'candidates> {
-    index: &'index mut CandidateIndex<'candidates>,
-    progress: &'index mut ComparisonProgress<'progress>,
-    workspace: LcsWorkspace,
-}
-
-impl CandidateComparison<'_, '_, '_> {
-    fn are_similar(
-        &mut self,
-        representative_index: usize,
-        candidate_index: usize,
-        representative: &FunctionCandidate,
-        candidate: &FunctionCandidate,
-        threshold: f64,
-    ) -> bool {
-        if !self.index.contains(representative_index, candidate_index) {
-            return false;
-        }
-        if representative.tokens == candidate.tokens {
-            return true;
-        }
-        self.index.stats.lcs_comparisons += 1;
-        token_similarity_reaches(
-            &representative.tokens,
-            &candidate.tokens,
-            threshold,
-            &mut self.workspace,
-        )
-    }
+        })
+        .collect()
 }
 
 struct ComparisonProgress<'a> {
@@ -418,16 +474,12 @@ impl<'a> ComparisonProgress<'a> {
         }
     }
 
-    fn advance(&mut self) {
-        self.advance_by(1);
-    }
-
     fn advance_by(&mut self, amount: usize) {
         if amount == 0 || self.total == 0 {
             return;
         }
 
-        self.completed += amount;
+        self.completed = (self.completed + amount).min(self.total);
         let percent = self.completed.saturating_mul(100) / self.total;
         if self.last_reported_percent != Some(percent) || self.completed == self.total {
             self.progress
@@ -482,6 +534,9 @@ fn similar_function_detection(
 #[cfg(test)]
 #[path = "../similar_functions_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod additional_tests;
 
 #[cfg(test)]
 #[path = "../script_similarity_tests.rs"]

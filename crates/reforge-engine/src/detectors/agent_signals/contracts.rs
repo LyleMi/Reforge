@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -8,9 +9,15 @@ use crate::detectors::facts::{
 };
 use crate::detectors::similarity::SourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
 use crate::scan::config::{ArchitectureConfig, EffectRuleConfig, LayerRuleConfig, OwnerRuleConfig};
 use crate::scan::paths::relative_path;
+
+use super::contracts_imports::{
+    contains_call_expression, extract_file_import_statements, import_matches, is_c_like_path,
+    is_comment_line, is_definition_line, single_line_definition_body,
+};
 
 struct ContractEmission<'a> {
     path: &'a str,
@@ -67,40 +74,45 @@ fn check_file_layer_violations(
     rule: &LayerRuleConfig,
     out: &mut Vec<DetectedEvidence>,
 ) {
-    for (index, line) in source.source.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with(['#', '/', '*']) {
-            continue;
-        }
-        check_line_import_violation(rel_path, index + 1, trimmed, rule, out);
-        check_line_call_violation(rel_path, index + 1, trimmed, rule, out);
+    let family = adapter_for_path(&source.path).map(|adapter| adapter.family);
+    let is_c_like = is_c_like_path(&source.path);
+    let (import_stmts, import_line_numbers) =
+        extract_file_import_statements(&source.source, family, is_c_like);
+
+    check_file_import_violations(rel_path, &import_stmts, rule, out);
+    if !rule.forbid_call.is_empty() {
+        check_file_call_violations(
+            &FileCallCheck {
+                rel_path,
+                source: &source.source,
+                family,
+                is_c_like,
+                import_line_numbers: &import_line_numbers,
+            },
+            rule,
+            out,
+        );
     }
 }
 
-fn check_line_import_violation(
+fn check_file_import_violations(
     rel_path: &str,
-    line_no: usize,
-    trimmed: &str,
+    import_stmts: &[(usize, String)],
     rule: &LayerRuleConfig,
     out: &mut Vec<DetectedEvidence>,
 ) {
-    if !is_import_line(trimmed) {
-        return;
-    }
-    let no_comment = trimmed
-        .split("//")
-        .next()
-        .unwrap_or(trimmed)
-        .split('#')
-        .next()
-        .unwrap_or(trimmed);
-    for forbidden in &rule.forbid_import {
-        if import_matches(no_comment, forbidden) {
+    let mut import_ordinals = BTreeMap::<&str, usize>::new();
+    for (line_no, stmt) in import_stmts {
+        for forbidden in &rule.forbid_import {
+            if !import_matches(stmt, forbidden) {
+                continue;
+            }
+            let ord = next_ordinal(&mut import_ordinals, forbidden.as_str());
             out.push(contract_detection(ContractEmission {
                 path: rel_path,
-                line: line_no,
+                line: *line_no,
                 rule_name: &rule.name,
-                discriminator: format!("import:{forbidden}:L{line_no}"),
+                discriminator: format_ordinal_key("import", forbidden, ord),
                 message: format!(
                     "architecture layer `{}` forbids importing `{forbidden}` in {rel_path}",
                     rule.name
@@ -112,28 +124,46 @@ fn check_line_import_violation(
     }
 }
 
-fn check_line_call_violation(
-    rel_path: &str,
-    line_no: usize,
-    trimmed: &str,
+struct FileCallCheck<'a> {
+    rel_path: &'a str,
+    source: &'a str,
+    family: Option<LanguageFamily>,
+    is_c_like: bool,
+    import_line_numbers: &'a BTreeSet<usize>,
+}
+
+fn check_file_call_violations(
+    ctx: &FileCallCheck<'_>,
     rule: &LayerRuleConfig,
     out: &mut Vec<DetectedEvidence>,
 ) {
-    if is_definition_line(trimmed) {
-        return;
-    }
-    let family = crate::lang::adapter_for_path(Path::new(rel_path)).map(|adapter| adapter.family);
-    let code_only = strip_code_line_literals_and_comments_for_family(trimmed, family);
-    for forbidden_call in &rule.forbid_call {
-        if contains_bounded_token(&code_only, forbidden_call, false) {
+    let mut call_ordinals = BTreeMap::<&str, usize>::new();
+    for (index, line) in ctx.source.lines().enumerate() {
+        let line_no = index + 1;
+        if ctx.import_line_numbers.contains(&line_no) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_comment_line(trimmed, ctx.family, ctx.is_c_like) {
+            continue;
+        }
+        let code_only = strip_code_line_literals_and_comments_for_family(trimmed, ctx.family);
+        let Some(call_region) = callable_region_for_line(trimmed, &code_only) else {
+            continue;
+        };
+        for forbidden_call in &rule.forbid_call {
+            if !contains_call_expression(call_region, forbidden_call) {
+                continue;
+            }
+            let ord = next_ordinal(&mut call_ordinals, forbidden_call.as_str());
             out.push(contract_detection(ContractEmission {
-                path: rel_path,
+                path: ctx.rel_path,
                 line: line_no,
                 rule_name: &rule.name,
-                discriminator: format!("call:{forbidden_call}:L{line_no}"),
+                discriminator: format_ordinal_key("call", forbidden_call, ord),
                 message: format!(
-                    "architecture layer `{}` forbids calling `{forbidden_call}` in {rel_path}",
-                    rule.name
+                    "architecture layer `{}` forbids calling `{forbidden_call}` in {}",
+                    rule.name, ctx.rel_path
                 ),
                 span_lines: None,
                 related: Vec::new(),
@@ -142,37 +172,26 @@ fn check_line_call_violation(
     }
 }
 
-fn is_definition_line(trimmed: &str) -> bool {
-    [
-        "fn ",
-        "pub fn ",
-        "pub(crate) fn ",
-        "pub(super) fn ",
-        "def ",
-        "async def ",
-        "function ",
-        "export function ",
-        "async function ",
-    ]
-    .iter()
-    .any(|prefix| trimmed.starts_with(prefix))
-}
-
-fn is_import_line(trimmed: &str) -> bool {
-    trimmed.starts_with("import ")
-        || trimmed.starts_with("from ")
-        || trimmed.starts_with("use ")
-        || trimmed.starts_with("const ") && trimmed.contains("require(")
-        || trimmed.starts_with("export ") && trimmed.contains(" from ")
-}
-
-fn import_matches(line: &str, forbidden: &str) -> bool {
-    let normalized = forbidden.trim_matches('*').trim_matches('/');
-    if normalized.is_empty() {
-        return false;
+fn callable_region_for_line<'a>(trimmed: &str, code_only: &'a str) -> Option<&'a str> {
+    if is_definition_line(trimmed) {
+        single_line_definition_body(code_only)
+    } else {
+        Some(code_only)
     }
-    let dotted = normalized.replace('/', ".");
-    contains_bounded_token(line, normalized, false) || contains_bounded_token(line, &dotted, false)
+}
+
+fn next_ordinal<K: Ord>(ordinals: &mut BTreeMap<K, usize>, key: K) -> usize {
+    let ord = ordinals.entry(key).or_insert(0);
+    *ord += 1;
+    *ord
+}
+
+fn format_ordinal_key(prefix: &str, item: &str, ordinal: usize) -> String {
+    if ordinal == 1 {
+        format!("{prefix}:{item}")
+    } else {
+        format!("{prefix}:{item}#{ordinal}")
+    }
 }
 
 fn evaluate_owner_rule(
@@ -191,19 +210,8 @@ fn evaluate_owner_rule(
     let check_write =
         rule.ops.is_empty() || rule.ops.iter().any(|op| op.eq_ignore_ascii_case("write"));
 
-    let allowed_locs = resources
-        .iter()
-        .filter(|access| {
-            resource_glob.is_match(access.canonical_id()) && allowed_set.is_match(&access.path)
-        })
-        .take(3)
-        .map(|access| RelatedLocation {
-            path: access.path.clone(),
-            line: access.line,
-            name: Some(access.canonical_id()),
-            entity_key: Some(format!("owner_allowed:{}:{}", rule.name, access.path)),
-        })
-        .collect::<Vec<_>>();
+    let allowed_locs = collect_allowed_owner_locations(resources, rule, &resource_glob, &allowed_set);
+    let mut ordinals = BTreeMap::<(&str, &str, String), usize>::new();
 
     for access in resources {
         let mode_matches = match access.access {
@@ -221,30 +229,82 @@ fn evaluate_owner_rule(
             AccessMode::Read => "read",
             AccessMode::Write => "write",
         };
-        let mut related = vec![RelatedLocation {
-            path: access.path.clone(),
-            line: access.line,
-            name: Some(resource_id.clone()),
-            entity_key: Some(format!(
-                "owner_violation:{}:{}:{}:{}",
-                rule.name, access.path, access.line, resource_id
-            )),
-        }];
-        related.extend(allowed_locs.clone());
-        out.push(contract_detection(ContractEmission {
-            path: &access.path,
-            line: access.line,
-            rule_name: &rule.name,
-            discriminator: format!("owner:{op_label}:{resource_id}:L{}", access.line),
-            message: format!(
-                "architecture owner `{}` forbids {op_label} of `{resource_id}` outside [{}]",
-                rule.name,
-                rule.allowed.join(", ")
-            ),
-            span_lines: None,
-            related,
+        let ordinal = next_ordinal(
+            &mut ordinals,
+            (access.path.as_str(), op_label, resource_id.clone()),
+        );
+        out.push(build_owner_violation(&OwnerViolationSpec {
+            access,
+            rule,
+            op_label,
+            resource_id: &resource_id,
+            ordinal,
+            allowed_locs: &allowed_locs,
         }));
     }
+}
+
+struct OwnerViolationSpec<'a> {
+    access: &'a ResourceAccess,
+    rule: &'a OwnerRuleConfig,
+    op_label: &'a str,
+    resource_id: &'a str,
+    ordinal: usize,
+    allowed_locs: &'a [RelatedLocation],
+}
+
+fn collect_allowed_owner_locations(
+    resources: &[ResourceAccess],
+    rule: &OwnerRuleConfig,
+    resource_glob: &GlobSet,
+    allowed_set: &GlobSet,
+) -> Vec<RelatedLocation> {
+    resources
+        .iter()
+        .filter(|access| {
+            resource_glob.is_match(access.canonical_id()) && allowed_set.is_match(&access.path)
+        })
+        .take(3)
+        .map(|access| RelatedLocation {
+            path: access.path.clone(),
+            line: access.line,
+            name: Some(access.canonical_id()),
+            entity_key: Some(format!("owner_allowed:{}:{}", rule.name, access.path)),
+        })
+        .collect()
+}
+
+fn build_owner_violation(spec: &OwnerViolationSpec<'_>) -> DetectedEvidence {
+    let discriminator = format_ordinal_key(
+        &format!("owner:{}", spec.op_label),
+        spec.resource_id,
+        spec.ordinal,
+    );
+    let mut related = vec![RelatedLocation {
+        path: spec.access.path.clone(),
+        line: spec.access.line,
+        name: Some(spec.resource_id.to_string()),
+        entity_key: Some(format!(
+            "owner_violation:{}:{}:{}#{}",
+            spec.rule.name, spec.access.path, spec.resource_id, spec.ordinal
+        )),
+    }];
+    related.extend_from_slice(spec.allowed_locs);
+    contract_detection(ContractEmission {
+        path: &spec.access.path,
+        line: spec.access.line,
+        rule_name: &spec.rule.name,
+        discriminator,
+        message: format!(
+            "architecture owner `{}` forbids {} of `{}` outside [{}]",
+            spec.rule.name,
+            spec.op_label,
+            spec.resource_id,
+            spec.rule.allowed.join(", ")
+        ),
+        span_lines: None,
+        related,
+    })
 }
 
 fn evaluate_effect_rule(
@@ -256,6 +316,9 @@ fn evaluate_effect_rule(
     let selector_glob = (!rule.entry.starts_with("http:"))
         .then(|| compile_globs(std::slice::from_ref(&rule.entry)))
         .flatten();
+    let mut forbid_ordinals = BTreeMap::<(&str, &str, &str, &str), usize>::new();
+    let mut guard_ordinals = BTreeMap::<(&str, &str, &str), usize>::new();
+
     for entry in boundaries {
         let exempted = exempt_set
             .as_ref()
@@ -263,14 +326,15 @@ fn evaluate_effect_rule(
         if exempted || !entry_matches_selector(entry, &rule.entry, selector_glob.as_ref()) {
             continue;
         }
-        check_forbidden_effects(entry, rule, out);
-        check_required_guards(entry, rule, out);
+        check_forbidden_effects(entry, rule, &mut forbid_ordinals, out);
+        check_required_guards(entry, rule, &mut guard_ordinals, out);
     }
 }
 
-fn check_forbidden_effects(
-    entry: &BoundaryEntry,
-    rule: &EffectRuleConfig,
+fn check_forbidden_effects<'a>(
+    entry: &'a BoundaryEntry,
+    rule: &'a EffectRuleConfig,
+    ordinals: &mut BTreeMap<(&'a str, &'a str, &'a str, &'a str), usize>,
     out: &mut Vec<DetectedEvidence>,
 ) {
     for forbidden in &rule.forbid {
@@ -280,46 +344,80 @@ fn check_forbidden_effects(
             "any_write" => entry.has_any_write() || entry.has_write_call,
             _ => false,
         };
-        if violated {
-            let mut related = vec![RelatedLocation {
-                path: entry.path.clone(),
-                line: entry.line,
-                name: Some(entry.handler_name.clone()),
-                entity_key: Some(format!(
-                    "effect_entry:{}:{}:{}",
-                    rule.name, entry.path, entry.line
-                )),
-            }];
-            for write_line in &entry.write_lines {
-                related.push(RelatedLocation {
-                    path: entry.path.clone(),
-                    line: *write_line,
-                    name: Some(forbidden.clone()),
-                    entity_key: Some(format!("effect_write:{}:{write_line}", entry.path)),
-                });
-            }
-            out.push(contract_detection(ContractEmission {
-                path: &entry.path,
-                line: entry.line,
-                rule_name: &rule.name,
-                discriminator: format!("forbid:{forbidden}:L{}", entry.line),
-                message: format!(
-                    "architecture effect `{}` forbids `{forbidden}` in {} `{}` (`{}`)",
-                    rule.name,
-                    entry.method.as_str(),
-                    entry.route_path,
-                    entry.handler_name
-                ),
-                span_lines: Some(entry.span_lines()),
-                related,
-            }));
+        if !violated {
+            continue;
         }
+        let ordinal = next_ordinal(
+            ordinals,
+            (
+                entry.path.as_str(),
+                entry.route_path.as_str(),
+                entry.handler_name.as_str(),
+                forbidden.as_str(),
+            ),
+        );
+        out.push(build_forbidden_effect_detection(
+            entry, rule, forbidden, ordinal,
+        ));
     }
 }
 
-fn check_required_guards(
+fn build_forbidden_effect_detection(
     entry: &BoundaryEntry,
     rule: &EffectRuleConfig,
+    forbidden: &str,
+    ordinal: usize,
+) -> DetectedEvidence {
+    let base = format!(
+        "{}:{}:{}",
+        entry.method.as_str(),
+        entry.route_path,
+        entry.handler_name
+    );
+    let discriminator = format_ordinal_key(&format!("forbid:{forbidden}"), &base, ordinal);
+    let mut related = vec![RelatedLocation {
+        path: entry.path.clone(),
+        line: entry.line,
+        name: Some(entry.handler_name.clone()),
+        entity_key: Some(format!(
+            "effect_entry:{}:{}:{}:{}",
+            rule.name, entry.path, entry.route_path, entry.handler_name
+        )),
+    }];
+    for (write_idx, write_line) in entry.write_lines.iter().enumerate() {
+        related.push(RelatedLocation {
+            path: entry.path.clone(),
+            line: *write_line,
+            name: Some(forbidden.to_string()),
+            entity_key: Some(format!(
+                "effect_write:{}:{}:#{}",
+                entry.path,
+                entry.handler_name,
+                write_idx + 1
+            )),
+        });
+    }
+    contract_detection(ContractEmission {
+        path: &entry.path,
+        line: entry.line,
+        rule_name: &rule.name,
+        discriminator,
+        message: format!(
+            "architecture effect `{}` forbids `{forbidden}` in {} `{}` (`{}`)",
+            rule.name,
+            entry.method.as_str(),
+            entry.route_path,
+            entry.handler_name
+        ),
+        span_lines: Some(entry.span_lines()),
+        related,
+    })
+}
+
+fn check_required_guards<'a>(
+    entry: &'a BoundaryEntry,
+    rule: &EffectRuleConfig,
+    ordinals: &mut BTreeMap<(&'a str, &'a str, &'a str), usize>,
     out: &mut Vec<DetectedEvidence>,
 ) {
     if rule.require_guard.is_empty() {
@@ -331,24 +429,39 @@ fn check_required_guards(
             .iter()
             .any(|guard| contains_bounded_token(guard, required, false))
     });
-    if !satisfied {
-        out.push(contract_detection(ContractEmission {
-            path: &entry.path,
-            line: entry.line,
-            rule_name: &rule.name,
-            discriminator: format!("require_guard:L{}", entry.line),
-            message: format!(
-                "architecture effect `{}` requires one of [{}] on {} `{}` (`{}`)",
-                rule.name,
-                rule.require_guard.join(", "),
-                entry.method.as_str(),
-                entry.route_path,
-                entry.handler_name
-            ),
-            span_lines: Some(entry.span_lines()),
-            related: Vec::new(),
-        }));
+    if satisfied {
+        return;
     }
+    let ordinal = next_ordinal(
+        ordinals,
+        (
+            entry.path.as_str(),
+            entry.route_path.as_str(),
+            entry.handler_name.as_str(),
+        ),
+    );
+    let base = format!(
+        "{}:{}:{}",
+        entry.method.as_str(),
+        entry.route_path,
+        entry.handler_name
+    );
+    out.push(contract_detection(ContractEmission {
+        path: &entry.path,
+        line: entry.line,
+        rule_name: &rule.name,
+        discriminator: format_ordinal_key("require_guard", &base, ordinal),
+        message: format!(
+            "architecture effect `{}` requires one of [{}] on {} `{}` (`{}`)",
+            rule.name,
+            rule.require_guard.join(", "),
+            entry.method.as_str(),
+            entry.route_path,
+            entry.handler_name
+        ),
+        span_lines: Some(entry.span_lines()),
+        related: Vec::new(),
+    }));
 }
 
 fn entry_matches_selector(

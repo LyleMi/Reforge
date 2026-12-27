@@ -1,0 +1,269 @@
+use super::*;
+
+fn options() -> StructureOptions {
+    StructureOptions {
+        max_function_lines: usize::MAX,
+        max_function_complexity: usize::MAX,
+        max_nesting_depth: usize::MAX,
+        max_function_parameters: usize::MAX,
+        max_type_lines: usize::MAX,
+        max_type_members: usize::MAX,
+        max_imports: usize::MAX,
+        max_public_items: usize::MAX,
+        max_functions_per_file: usize::MAX,
+        max_functions_per_100_lines: usize::MAX,
+        max_small_function_ratio: usize::MAX,
+        min_module_functions: usize::MAX,
+        min_clustered_function_percent: 100,
+        min_repeated_literal_occurrences: 2,
+        min_data_clump_occurrences: usize::MAX,
+        max_dir_files: usize::MAX,
+        include_test_structure: false,
+    }
+}
+
+#[test]
+fn ignores_rust_serde_attribute_metadata_literals() -> Result<()> {
+    let source = r#"
+#[derive(serde::Serialize)]
+struct Packet {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    second: Option<String>,
+}
+"#;
+
+    let detections = scan_structure(&[SourceFile::new("src/packet.rs", source)], &options())?;
+
+    assert!(
+        detections
+            .iter()
+            .all(|detection| detection.kind != Rule::RepeatedLiteral),
+        "{detections:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn detects_repeated_literals_in_rust_function_bodies() -> Result<()> {
+    let source = r#"
+fn first() -> &'static str { "shared protocol value" }
+fn second() -> &'static str { "shared protocol value" }
+"#;
+
+    let detections = scan_structure(&[SourceFile::new("src/packet.rs", source)], &options())?;
+
+    assert!(
+        detections
+            .iter()
+            .any(|detection| detection.kind == Rule::RepeatedLiteral),
+        "{detections:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn collects_bash_function_metrics() -> Result<()> {
+    let source = r#"
+deploy_app() {
+  for target in "$@"; do
+    if [ -n "$target" ]; then
+      case "$target" in
+        prod) echo "deploy prod" ;;
+        *) echo "deploy other" ;;
+      esac
+    fi
+  done
+}
+"#;
+    let parsed = parse_source_files(&[SourceFile::new("scripts/deploy.sh", source)])?;
+    let metrics = collect_raw_structure_metrics(&parsed);
+
+    assert_eq!(metrics.len(), 1);
+    let function = &metrics[0].functions[0];
+    assert_eq!(function.name, "deploy_app");
+    assert_eq!(function.parameter_count, 0);
+    assert!(function.complexity >= 5, "{function:?}");
+    assert!(function.nesting_depth >= 3, "{function:?}");
+    Ok(())
+}
+
+#[test]
+fn collects_powershell_signature_and_param_block_metrics() -> Result<()> {
+    let source = r#"
+function Invoke-Deploy($Path, [switch]$Force) {
+  if ($Force) {
+    foreach ($item in Get-ChildItem $Path) {
+      Write-Output $item
+    }
+  }
+}
+
+function Test-Release {
+  param([string]$Name, $Count = $DefaultCount)
+  while ($Count -gt 0) {
+    $Count--
+  }
+}
+"#;
+    let parsed = parse_source_files(&[SourceFile::new("scripts/deploy.ps1", source)])?;
+    let metrics = collect_raw_structure_metrics(&parsed);
+    let functions = &metrics[0].functions;
+
+    assert_eq!(functions.len(), 2, "{functions:?}");
+    assert_eq!(functions[0].name, "Invoke-Deploy");
+    assert_eq!(functions[0].parameter_count, 2);
+    assert!(functions[0].complexity >= 3, "{:?}", functions[0]);
+    assert!(functions[0].nesting_depth >= 2, "{:?}", functions[0]);
+    assert_eq!(functions[1].name, "Test-Release");
+    assert_eq!(functions[1].parameter_count, 2);
+    Ok(())
+}
+
+#[test]
+fn complexity_checks_direct_operator_and_nesting_avoids_double_counting() -> Result<()> {
+    let js_source = r#"
+function check(a, b, c, d) {
+  const x = (a + b) + (c && d);
+  const label = a === "foo && bar";
+  try {
+    doWork(x, label);
+  } catch (err) {
+    recover(err);
+  }
+  switch (a) {
+    case 1:
+      return 1;
+    case 2:
+      return 2;
+  }
+  return 0;
+}
+"#;
+    let py_source = r#"
+def classify(x):
+    if x == 1:
+        return "one"
+    elif x == 2:
+        return "two"
+    elif x == 3:
+        return "three"
+    return "other"
+"#;
+    let parsed = parse_source_files(&[
+        SourceFile::new("src/check.js", js_source),
+        SourceFile::new("src/classify.py", py_source),
+    ])?;
+    let metrics = collect_raw_structure_metrics(&parsed);
+
+    let js_fn = &metrics[0].functions[0];
+    assert_eq!(js_fn.complexity, 6, "{js_fn:?}");
+    assert_eq!(js_fn.nesting_depth, 1, "{js_fn:?}");
+
+    let py_fn = &metrics[1].functions[0];
+    assert_eq!(py_fn.nesting_depth, 1, "if/elif chain should have depth 1: {py_fn:?}");
+    assert_eq!(py_fn.complexity, 4, "base + if + 2 elifs: {py_fn:?}");
+    Ok(())
+}
+
+#[test]
+fn type_metrics_imports_and_public_items_are_accurate_across_languages() -> Result<()> {
+    let py_source = r#"
+class Service:
+    shared = 1
+    def run(self):
+        local_a = 1
+        local_b = 2
+        local_c = 3
+        return local_a + local_b + local_c
+"#;
+    let rs_source = r#"
+pub struct PublicStruct {
+    pub field: i32,
+}
+pub(crate) struct InternalStruct;
+pub(super) fn helper() {}
+pub fn exported() {}
+impl PublicStruct {
+    pub fn first(&self) {}
+    fn second(&self) {
+        const LOCAL: usize = 1;
+        let _ = LOCAL;
+    }
+}
+"#;
+    let js_source = r#"
+const fs = require("fs");
+const path = require("path");
+import util from "./util";
+function lazy() { return require("dynamic"); }
+"#;
+    let rb_source = r#"
+require "json"
+require_relative "helper"
+class Worker
+  def run; end
+end
+"#;
+    let java_source = r#"
+public class OrderService {
+    public int timeout;
+    public void createOrder() {}
+    public void cancelOrder() {}
+    private void internalHelper() {}
+}
+"#;
+
+    let parsed = parse_source_files(&[
+        SourceFile::new("src/service.py", py_source),
+        SourceFile::new("src/lib.rs", rs_source),
+        SourceFile::new("src/app.js", js_source),
+        SourceFile::new("src/worker.rb", rb_source),
+        SourceFile::new("src/OrderService.java", java_source),
+    ])?;
+    let metrics = collect_raw_structure_metrics(&parsed);
+
+    assert_eq!(metrics[0].types.len(), 1);
+    assert_eq!(metrics[0].types[0].name, "Service");
+    assert_eq!(metrics[0].types[0].member_count, 2, "{:?}", metrics[0].types[0]);
+
+    let impl_metric = metrics[1]
+        .types
+        .iter()
+        .find(|t| t.name == "PublicStruct" && t.member_count == 2);
+    assert!(
+        impl_metric.is_some(),
+        "expected impl_item TypeMetric for PublicStruct: {:?}",
+        metrics[1].types
+    );
+    assert_eq!(metrics[1].public_items, 2, "{:?}", metrics[1]);
+    assert_eq!(metrics[2].imports, 3, "{:?}", metrics[2]);
+    assert_eq!(metrics[3].imports, 2, "{:?}", metrics[3]);
+    assert_eq!(metrics[4].public_items, 4, "{:?}", metrics[4]);
+    Ok(())
+}
+
+#[test]
+fn repeated_literal_filters_structural_tags_and_match_arms_without_hardcoded_allowlist()
+-> Result<()> {
+    let source = r#"
+fn inspect(kind: &str) -> &'static str {
+    match kind {
+        "custom_ast_node" => "custom_ast_node",
+        _ => "other_ast_node",
+    }
+}
+fn repeat_tags() -> (&'static str, &'static str, usize, usize) {
+    ("custom_ast_node", "custom_ast_node", 0usize, 0usize)
+}
+"#;
+    let detections = scan_structure(&[SourceFile::new("src/ast.rs", source)], &options())?;
+    assert!(
+        detections
+            .iter()
+            .all(|d| d.kind != Rule::RepeatedLiteral),
+        "plain snake_case structural tags, match arms, and small typed integers must not fire RepeatedLiteral: {detections:#?}"
+    );
+    Ok(())
+}

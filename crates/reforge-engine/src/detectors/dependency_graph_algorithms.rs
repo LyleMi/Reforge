@@ -1,4 +1,8 @@
-fn internal_edge_count(graph: &DependencyGraph, paths: &[String]) -> usize {
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{DependencyGraph, HUB_OUTLIER_MULTIPLIER, MIN_HUB_DEGREE};
+
+pub(super) fn internal_edge_count(graph: &DependencyGraph, paths: &[String]) -> usize {
     let members = paths.iter().map(String::as_str).collect::<BTreeSet<_>>();
     paths
         .iter()
@@ -12,7 +16,7 @@ fn internal_edge_count(graph: &DependencyGraph, paths: &[String]) -> usize {
         .sum()
 }
 
-fn edge_density_percent(edge_count: usize, node_count: usize) -> usize {
+pub(super) fn edge_density_percent(edge_count: usize, node_count: usize) -> usize {
     let possible_edges = node_count.saturating_mul(node_count.saturating_sub(1));
     if possible_edges == 0 {
         return 0;
@@ -21,7 +25,7 @@ fn edge_density_percent(edge_count: usize, node_count: usize) -> usize {
     ((edge_count * 100) + (possible_edges / 2)) / possible_edges
 }
 
-fn fan_in_counts(graph: &DependencyGraph) -> BTreeMap<String, usize> {
+pub(super) fn fan_in_counts(graph: &DependencyGraph) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::<String, usize>::new();
     for node in graph.nodes.values() {
         for target in &node.edges {
@@ -31,7 +35,7 @@ fn fan_in_counts(graph: &DependencyGraph) -> BTreeMap<String, usize> {
     counts
 }
 
-fn reverse_edges(graph: &DependencyGraph) -> BTreeMap<String, BTreeSet<String>> {
+pub(super) fn reverse_edges(graph: &DependencyGraph) -> BTreeMap<String, BTreeSet<String>> {
     let mut reverse = graph
         .nodes
         .keys()
@@ -50,7 +54,7 @@ fn reverse_edges(graph: &DependencyGraph) -> BTreeMap<String, BTreeSet<String>> 
     reverse
 }
 
-fn reachable_count(graph: &DependencyGraph, start: &str) -> usize {
+pub(super) fn reachable_count(graph: &DependencyGraph, start: &str) -> usize {
     reachable_paths(start, |path| {
         graph
             .nodes
@@ -60,7 +64,7 @@ fn reachable_count(graph: &DependencyGraph, start: &str) -> usize {
     })
 }
 
-fn reverse_reachable_count(
+pub(super) fn reverse_reachable_count(
     reverse_edges: &BTreeMap<String, BTreeSet<String>>,
     start: &str,
 ) -> usize {
@@ -92,7 +96,7 @@ fn reachable_paths(start: &str, mut edges_for: impl FnMut(&str) -> Vec<String>) 
     seen.len()
 }
 
-fn dependency_depths(graph: &DependencyGraph) -> BTreeMap<String, usize> {
+pub(super) fn dependency_depths(graph: &DependencyGraph) -> BTreeMap<String, usize> {
     let components = strongly_connected_components(graph);
     let mut component_by_path = BTreeMap::<String, usize>::new();
     for (component_index, component) in components.iter().enumerate() {
@@ -145,7 +149,7 @@ fn component_dependency_depth(
     depth
 }
 
-fn instability_percent(fan_in: usize, fan_out: usize) -> usize {
+pub(super) fn instability_percent(fan_in: usize, fan_out: usize) -> usize {
     let total = fan_in + fan_out;
     if total == 0 {
         return 0;
@@ -154,11 +158,11 @@ fn instability_percent(fan_in: usize, fan_out: usize) -> usize {
     ((fan_out * 100) + (total / 2)) / total
 }
 
-fn is_hub_degree(degree: usize, baseline: usize) -> bool {
+pub(super) fn is_hub_degree(degree: usize, baseline: usize) -> bool {
     degree >= MIN_HUB_DEGREE && degree >= baseline.saturating_mul(HUB_OUTLIER_MULTIPLIER).max(1)
 }
 
-fn percentile(values: &[usize], percentile: f64) -> usize {
+pub(super) fn percentile(values: &[usize], percentile: f64) -> usize {
     if values.is_empty() {
         return 0;
     }
@@ -169,7 +173,7 @@ fn percentile(values: &[usize], percentile: f64) -> usize {
     sorted[index.min(sorted.len() - 1)]
 }
 
-fn strongly_connected_components(graph: &DependencyGraph) -> Vec<Vec<String>> {
+pub(super) fn strongly_connected_components(graph: &DependencyGraph) -> Vec<Vec<String>> {
     Tarjan::new(graph).components()
 }
 

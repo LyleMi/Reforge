@@ -1,4 +1,9 @@
-pub(super) fn function_or_class_name(line: &str) -> Option<String> {
+use crate::detectors::concepts::normalize_word;
+
+use super::constants::CONFIG_KEY_WORDS;
+use super::naming::{contains_any, strip_line_comment};
+
+pub(in crate::detectors::drift) fn function_or_class_name(line: &str) -> Option<String> {
     let line = strip_line_comment(line)
         .trim()
         .trim_start_matches("export ");
@@ -46,7 +51,7 @@ fn callable_binding_name(line: &str) -> Option<String> {
     None
 }
 
-pub(super) fn type_start(line: &str) -> Option<(String, bool)> {
+pub(in crate::detectors::drift) fn type_start(line: &str) -> Option<(String, bool)> {
     let trimmed = strip_line_comment(line)
         .trim()
         .trim_start_matches("export ");
@@ -76,14 +81,21 @@ pub(super) fn type_start(line: &str) -> Option<(String, bool)> {
     None
 }
 
-pub(super) fn field_names_from_line(line: &str) -> Vec<String> {
+pub(in crate::detectors::drift) fn field_names_from_line(line: &str) -> Vec<String> {
     strip_line_comment(line)
         .split([',', ';'])
         .filter_map(field_name_from_segment)
         .collect()
 }
 
-pub(super) fn code_without_quoted_literals(line: &str) -> String {
+pub(in crate::detectors::drift) fn self_field_names_from_line(line: &str) -> Vec<String> {
+    strip_line_comment(line)
+        .split([',', ';'])
+        .filter_map(|segment| self_field_name(normalized_field_segment(segment)))
+        .collect()
+}
+
+pub(in crate::detectors::drift) fn code_without_quoted_literals(line: &str) -> String {
     let mut output = String::with_capacity(line.len());
     let mut state = QuoteMaskState::default();
     for character in line.chars() {
@@ -123,7 +135,7 @@ impl QuoteMaskState {
     }
 }
 
-pub(super) fn field_name_from_segment(segment: &str) -> Option<String> {
+pub(in crate::detectors::drift) fn field_name_from_segment(segment: &str) -> Option<String> {
     let segment = normalized_field_segment(segment);
     if is_non_field_segment(segment) {
         return None;
@@ -162,6 +174,7 @@ fn is_non_field_segment(segment: &str) -> bool {
     segment.is_empty()
         || segment.starts_with("fn ")
         || segment.starts_with("def ")
+        || segment.starts_with("async def ")
         || segment.starts_with("func ")
         || segment.starts_with("constructor")
         || segment.starts_with("return ")
@@ -178,20 +191,49 @@ fn typed_field_name(cleaned: &str) -> Option<String> {
     (is_valid_field_name(&name) && cleaned.contains(':')).then_some(name)
 }
 
+/// Match Go-style `FieldName TypeName` struct field declarations (optionally
+/// followed by a Go backtick struct tag) while rejecting arbitrary 2-word
+/// statements such as `raise ValueError`, `await foo()`, or `yield item`.
 fn declaration_field_name(cleaned: &str) -> Option<String> {
-    let mut parts = cleaned.split_whitespace();
+    // Strip optional Go struct tag `` `json:"..."` `` before inspecting tokens.
+    let without_tag = cleaned
+        .split_once('`')
+        .map_or(cleaned, |(before, _)| before)
+        .trim();
+    if without_tag.contains(['(', ')', '=', '{', '}', ';', '"', '\'']) {
+        return None;
+    }
+    let mut parts = without_tag.split_whitespace();
     let first = parts.next()?;
-    if is_valid_field_name(first) && parts.next().is_some() && !first.contains('(') {
+    let second = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if is_valid_field_name(first) && looks_like_type_token(second) {
         return Some(first.to_string());
     }
     None
 }
 
-pub(super) fn identifier_before(rest: &str, delimiter: char) -> Option<String> {
+fn looks_like_type_token(token: &str) -> bool {
+    let stripped = token.trim_start_matches(['*', '[', ']']);
+    stripped
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && stripped.chars().all(|ch| {
+            ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '[' | ']' | '<' | '>' | '*')
+        })
+}
+
+pub(in crate::detectors::drift) fn identifier_before(rest: &str, delimiter: char) -> Option<String> {
     identifier_before_any(rest, &[delimiter])
 }
 
-pub(super) fn identifier_before_any(rest: &str, delimiters: &[char]) -> Option<String> {
+pub(in crate::detectors::drift) fn identifier_before_any(
+    rest: &str,
+    delimiters: &[char],
+) -> Option<String> {
     let position = rest
         .char_indices()
         .find_map(|(index, character)| delimiters.contains(&character).then_some(index))
@@ -200,7 +242,7 @@ pub(super) fn identifier_before_any(rest: &str, delimiters: &[char]) -> Option<S
     is_valid_identifier(name).then(|| name.to_string())
 }
 
-pub(super) fn is_valid_identifier(name: &str) -> bool {
+pub(in crate::detectors::drift) fn is_valid_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     chars
         .next()
@@ -208,11 +250,11 @@ pub(super) fn is_valid_identifier(name: &str) -> bool {
         && chars.all(is_identifier_char)
 }
 
-pub(super) fn is_identifier_char(character: char) -> bool {
+pub(in crate::detectors::drift) fn is_identifier_char(character: char) -> bool {
     character == '_' || character == '-' || character.is_ascii_alphanumeric()
 }
 
-pub(super) fn is_valid_field_name(name: &str) -> bool {
+pub(in crate::detectors::drift) fn is_valid_field_name(name: &str) -> bool {
     is_valid_identifier(name)
         && !matches!(
             name,
@@ -229,10 +271,68 @@ pub(super) fn is_valid_field_name(name: &str) -> bool {
                 | "interface"
                 | "class"
                 | "struct"
+                | "raise"
+                | "await"
+                | "async"
+                | "yield"
+                | "throw"
+                | "try"
+                | "catch"
+                | "except"
+                | "finally"
+                | "else"
+                | "elif"
+                | "with"
+                | "as"
+                | "import"
+                | "from"
+                | "pass"
+                | "break"
+                | "continue"
+                | "assert"
+                | "del"
+                | "global"
+                | "nonlocal"
+                | "lambda"
+                | "new"
+                | "delete"
+                | "typeof"
+                | "void"
+                | "in"
+                | "of"
+                | "is"
+                | "not"
+                | "and"
+                | "or"
+                | "do"
+                | "goto"
+                | "defer"
+                | "go"
+                | "select"
+                | "chan"
+                | "package"
+                | "enum"
+                | "trait"
+                | "impl"
+                | "mod"
+                | "use"
+                | "pub"
+                | "fn"
+                | "def"
+                | "func"
+                | "where"
+                | "super"
+                | "this"
+                | "self"
+                | "true"
+                | "false"
+                | "null"
+                | "none"
+                | "nil"
         )
 }
 
-pub(super) fn string_literals(line: &str) -> Vec<String> {
+pub(in crate::detectors::drift) fn string_literals(line: &str) -> Vec<String> {
     let mut literals = Vec::new();
     let mut chars = line.char_indices().peekable();
 
@@ -269,7 +369,7 @@ pub(super) fn string_literals(line: &str) -> Vec<String> {
     literals
 }
 
-pub(super) fn constant_keys(line: &str) -> Vec<String> {
+pub(in crate::detectors::drift) fn constant_keys(line: &str) -> Vec<String> {
     let trimmed = strip_line_comment(line).trim();
     let lowered = trimmed.to_ascii_lowercase();
     if !contains_any(&lowered, &["const ", "static ", "const_", "public const"]) {
@@ -283,7 +383,7 @@ pub(super) fn constant_keys(line: &str) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn is_config_key(value: &str) -> bool {
+pub(in crate::detectors::drift) fn is_config_key(value: &str) -> bool {
     if value.len() < 4 {
         return false;
     }

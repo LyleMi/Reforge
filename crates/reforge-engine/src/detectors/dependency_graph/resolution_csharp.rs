@@ -1,14 +1,26 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::detectors::similarity::SourceFile;
+
 #[derive(Default)]
-struct CSharpTypeIndex {
+pub(super) struct CSharpTypeIndex {
     by_namespace: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     by_qualified_name: BTreeMap<String, Vec<String>>,
 }
 
-fn csharp_type_index(sources: &[SourceFile]) -> CSharpTypeIndex {
+pub(super) fn is_csharp_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("cs" | "csx")
+    )
+}
+
+pub(super) fn csharp_type_index(sources: &[SourceFile]) -> CSharpTypeIndex {
     let mut index = CSharpTypeIndex::default();
     for source in sources
         .iter()
-        .filter(|source| Language::for_path(&source.path) == Language::CSharp)
+        .filter(|source| is_csharp_path(&source.path))
     {
         let code = csharp_code_only(&source.source);
         let namespaces = csharp_declared_namespaces(&code);
@@ -23,14 +35,12 @@ fn csharp_type_index(sources: &[SourceFile]) -> CSharpTypeIndex {
             if !paths.contains(&source.display_path) {
                 paths.push(source.display_path.clone());
             }
-            let qualified = if namespace.is_empty() {
-                type_name
-            } else {
-                format!("{namespace}.{type_name}")
-            };
-            let paths = index.by_qualified_name.entry(qualified).or_default();
-            if !paths.contains(&source.display_path) {
-                paths.push(source.display_path.clone());
+            if !namespace.is_empty() {
+                let qualified = format!("{namespace}.{type_name}");
+                let paths = index.by_qualified_name.entry(qualified).or_default();
+                if !paths.contains(&source.display_path) {
+                    paths.push(source.display_path.clone());
+                }
             }
         }
     }
@@ -54,82 +64,147 @@ fn csharp_declared_types(source: &str) -> Vec<String> {
 fn csharp_identifiers(source: &str) -> Vec<String> {
     source
         .split(|character: char| !(character == '_' || character.is_ascii_alphanumeric()))
-        .filter(|value| {
-            !value.is_empty()
-                && value
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        })
+        .filter(|value| is_csharp_identifier(value))
         .map(str::to_string)
         .collect()
 }
 
-fn resolve_csharp_dependencies(source: &SourceFile, index: &CSharpTypeIndex) -> Vec<String> {
+fn is_csharp_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && value
+            .chars()
+            .all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+pub(super) fn resolve_csharp_dependencies(
+    source: &SourceFile,
+    index: &CSharpTypeIndex,
+) -> Vec<String> {
     let code = csharp_code_only(&source.source);
     let declared_namespaces = csharp_declared_namespaces(&code);
     let identifiers = csharp_identifiers(&code)
         .into_iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    let (imported_namespaces, aliases) = csharp_imports(&code);
-    let mut targets = std::collections::BTreeSet::new();
+        .collect::<BTreeSet<_>>();
+    let (imported_namespaces, static_imports, aliases) = csharp_imports(&code);
+    let mut targets = BTreeSet::new();
+
     add_namespace_targets(
-        declared_namespaces.iter().chain(imported_namespaces.iter()),
+        declared_namespaces
+            .iter()
+            .map(String::as_str)
+            .chain(imported_namespaces.iter().map(String::as_str))
+            .chain(std::iter::once("")),
         &identifiers,
         index,
         &mut targets,
     );
+    add_static_targets(&static_imports, index, &mut targets);
     add_alias_targets(aliases, &identifiers, index, &mut targets);
-    for (qualified, paths) in &index.by_qualified_name {
-        if code.contains(qualified) {
-            targets.extend(paths.iter().cloned());
-        }
-    }
+    add_qualified_reference_targets(&code, index, &mut targets);
     targets.into_iter().collect()
 }
 
-fn csharp_imports(code: &str) -> (Vec<String>, Vec<(String, String)>) {
+fn csharp_imports(code: &str) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let mut namespaces = Vec::new();
+    let mut static_imports = Vec::new();
     let mut aliases = Vec::new();
     for line in code.lines() {
         let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("global using ")
+            .or_else(|| trimmed.strip_prefix("using "))
+        else {
+            continue;
+        };
+        let is_static = rest.starts_with("static ");
+        let body = rest.strip_prefix("static ").unwrap_or(rest);
         let Some(specifier) = csharp_import_specifier(trimmed) else {
             continue;
         };
-        match trimmed
-            .strip_prefix("using ")
-            .and_then(|value| value.split_once('='))
-        {
-            Some((left, _)) => aliases.push((left.trim().to_string(), specifier)),
-            None => namespaces.push(specifier),
+        if let Some((left, _)) = body.split_once('=') {
+            aliases.push((left.trim().to_string(), specifier));
+        } else if is_static {
+            static_imports.push(specifier);
+        } else {
+            namespaces.push(specifier);
         }
     }
-    (namespaces, aliases)
+    (namespaces, static_imports, aliases)
+}
+
+fn csharp_import_specifier(line: &str) -> Option<String> {
+    let rest = line
+        .strip_prefix("global using ")
+        .or_else(|| line.strip_prefix("using "))?;
+    let rest = rest.strip_prefix("static ").unwrap_or(rest);
+    let imported = rest.split_once('=').map_or(rest, |(_, target)| target);
+    let imported = imported
+        .split_once("//")
+        .map_or(imported, |(target, _)| target)
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    namespace_like(imported).then(|| imported.to_string())
+}
+
+fn namespace_like(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('.').all(is_csharp_identifier)
+        && !value.starts_with('.')
+        && !value.ends_with('.')
 }
 
 fn add_namespace_targets<'a>(
-    namespaces: impl Iterator<Item = &'a String>,
-    identifiers: &std::collections::BTreeSet<String>,
+    namespaces: impl Iterator<Item = &'a str>,
+    identifiers: &BTreeSet<String>,
     index: &CSharpTypeIndex,
-    targets: &mut std::collections::BTreeSet<String>,
+    targets: &mut BTreeSet<String>,
 ) {
+    let mut seen_namespaces = BTreeSet::new();
     for namespace in namespaces {
+        if !seen_namespaces.insert(namespace) {
+            continue;
+        }
         let Some(types) = index.by_namespace.get(namespace) else {
             continue;
         };
-        for (type_name, paths) in types {
-            if identifiers.contains(type_name) {
-                targets.extend(paths.iter().cloned());
+        if identifiers.len() < types.len() {
+            for ident in identifiers {
+                if let Some(paths) = types.get(ident) {
+                    targets.extend(paths.iter().cloned());
+                }
             }
+        } else {
+            for (type_name, paths) in types {
+                if identifiers.contains(type_name) {
+                    targets.extend(paths.iter().cloned());
+                }
+            }
+        }
+    }
+}
+
+fn add_static_targets(
+    static_imports: &[String],
+    index: &CSharpTypeIndex,
+    targets: &mut BTreeSet<String>,
+) {
+    for qualified in static_imports {
+        if let Some(paths) = index.by_qualified_name.get(qualified) {
+            targets.extend(paths.iter().cloned());
         }
     }
 }
 
 fn add_alias_targets(
     aliases: Vec<(String, String)>,
-    identifiers: &std::collections::BTreeSet<String>,
+    identifiers: &BTreeSet<String>,
     index: &CSharpTypeIndex,
-    targets: &mut std::collections::BTreeSet<String>,
+    targets: &mut BTreeSet<String>,
 ) {
     for (alias, qualified) in aliases {
         if !identifiers.contains(&alias) {
@@ -141,12 +216,82 @@ fn add_alias_targets(
     }
 }
 
+/// Extract dotted identifier chains (`A.B.C`) in a single O(FileLen) scan and
+/// probe exact qualified prefixes in `index.by_qualified_name` in O(log Types)
+/// instead of scanning the entire source string per type with `code.contains`.
+fn add_qualified_reference_targets(
+    code: &str,
+    index: &CSharpTypeIndex,
+    targets: &mut BTreeSet<String>,
+) {
+    if index.by_qualified_name.is_empty() {
+        return;
+    }
+
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut cursor = 0;
+
+    while cursor < len {
+        if !is_ident_start(bytes[cursor]) {
+            cursor += 1;
+            continue;
+        }
+
+        let mut chain_end = scan_ident(bytes, cursor);
+        let mut dot_positions = Vec::new();
+        while chain_end < len && bytes[chain_end] == b'.' {
+            let next_start = chain_end + 1;
+            if next_start < len && is_ident_start(bytes[next_start]) {
+                dot_positions.push(chain_end);
+                chain_end = scan_ident(bytes, next_start);
+            } else {
+                break;
+            }
+        }
+
+        if !dot_positions.is_empty() {
+            let chain = &code[cursor..chain_end];
+            // Probe every dotted prefix of length >= 2 segments (e.g. `A.B`, `A.B.C`).
+            for &dot_pos in dot_positions.iter().skip(1) {
+                let prefix = &code[cursor..dot_pos];
+                if let Some(paths) = index.by_qualified_name.get(prefix) {
+                    targets.extend(paths.iter().cloned());
+                }
+            }
+            if let Some(paths) = index.by_qualified_name.get(chain) {
+                targets.extend(paths.iter().cloned());
+            }
+        }
+
+        cursor = chain_end;
+    }
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphabetic()
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    byte == b'_' || byte.is_ascii_alphanumeric()
+}
+
+fn scan_ident(bytes: &[u8], start: usize) -> usize {
+    let mut end = start + 1;
+    while end < bytes.len() && is_ident_continue(bytes[end]) {
+        end += 1;
+    }
+    end
+}
+
 #[derive(Clone, Copy)]
 enum CSharpLexState {
     Code,
     LineComment,
     BlockComment,
     String,
+    VerbatimString,
+    RawString(usize),
     Character,
 }
 
@@ -171,6 +316,10 @@ fn mask_csharp_character(
         CSharpLexState::LineComment => mask_csharp_line_comment(character, output),
         CSharpLexState::BlockComment => mask_csharp_block_comment(character, chars, output),
         CSharpLexState::String => mask_csharp_quoted(character, '"', chars, output),
+        CSharpLexState::VerbatimString => mask_csharp_verbatim_string(character, chars, output),
+        CSharpLexState::RawString(delimiter_len) => {
+            mask_csharp_raw_string(character, delimiter_len, chars, output)
+        }
         CSharpLexState::Character => mask_csharp_quoted(character, '\'', chars, output),
     }
 }
@@ -180,26 +329,62 @@ fn mask_csharp_code(
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
     output: &mut String,
 ) -> CSharpLexState {
-    let next_state = match (character, chars.peek()) {
-        ('/', Some('/')) => Some(CSharpLexState::LineComment),
-        ('/', Some('*')) => Some(CSharpLexState::BlockComment),
-        ('"', _) => Some(CSharpLexState::String),
-        ('\'', _) => Some(CSharpLexState::Character),
-        _ => None,
-    };
-    if let Some(next_state) = next_state {
-        output.push(' ');
-        if matches!(
-            next_state,
-            CSharpLexState::LineComment | CSharpLexState::BlockComment
-        ) {
-            output.push(' ');
+    match (character, chars.peek().copied()) {
+        ('/', Some('/')) => {
+            output.push_str("  ");
             chars.next();
+            CSharpLexState::LineComment
         }
-        next_state
-    } else {
-        output.push(character);
-        CSharpLexState::Code
+        ('/', Some('*')) => {
+            output.push_str("  ");
+            chars.next();
+            CSharpLexState::BlockComment
+        }
+        ('@', Some('"')) => {
+            output.push_str("  ");
+            chars.next();
+            CSharpLexState::VerbatimString
+        }
+        ('@', Some('$')) => {
+            // Handle `@$"..."` interpolated verbatim strings.
+            chars.next();
+            if chars.peek() == Some(&'"') {
+                chars.next();
+                output.push_str("   ");
+                CSharpLexState::VerbatimString
+            } else {
+                output.push_str("@$");
+                CSharpLexState::Code
+            }
+        }
+        ('"', _) => mask_csharp_double_quote_start(chars, output),
+        ('\'', _) => {
+            output.push(' ');
+            CSharpLexState::Character
+        }
+        _ => {
+            output.push(character);
+            CSharpLexState::Code
+        }
+    }
+}
+
+fn mask_csharp_double_quote_start(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    output: &mut String,
+) -> CSharpLexState {
+    let mut quote_count = 1usize;
+    while chars.peek() == Some(&'"') {
+        chars.next();
+        quote_count += 1;
+    }
+    for _ in 0..quote_count {
+        output.push(' ');
+    }
+    match quote_count {
+        1 => CSharpLexState::String,
+        2 => CSharpLexState::Code,
+        n => CSharpLexState::RawString(n),
     }
 }
 
@@ -226,6 +411,47 @@ fn mask_csharp_block_comment(
         output.push(if character == '\n' { '\n' } else { ' ' });
         CSharpLexState::BlockComment
     }
+}
+
+fn mask_csharp_verbatim_string(
+    character: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    output: &mut String,
+) -> CSharpLexState {
+    if character == '"' {
+        output.push(' ');
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            output.push(' ');
+            return CSharpLexState::VerbatimString;
+        }
+        return CSharpLexState::Code;
+    }
+    output.push(if character == '\n' { '\n' } else { ' ' });
+    CSharpLexState::VerbatimString
+}
+
+fn mask_csharp_raw_string(
+    character: char,
+    delimiter_len: usize,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    output: &mut String,
+) -> CSharpLexState {
+    if character == '"' {
+        let mut run = 1usize;
+        output.push(' ');
+        while chars.peek() == Some(&'"') {
+            chars.next();
+            output.push(' ');
+            run += 1;
+        }
+        if run >= delimiter_len {
+            return CSharpLexState::Code;
+        }
+        return CSharpLexState::RawString(delimiter_len);
+    }
+    output.push(if character == '\n' { '\n' } else { ' ' });
+    CSharpLexState::RawString(delimiter_len)
 }
 
 fn mask_csharp_quoted(

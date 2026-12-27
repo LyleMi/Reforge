@@ -506,3 +506,64 @@ export function mapLegacyUserFixture(payload: LegacyUser) {
         "{detections:#?}"
     );
 }
+
+#[test]
+fn expires_at_identifier_does_not_suppress_stale_compatibility_path() {
+    let files = vec![SourceFile::new(
+        "src/api/token_legacy.ts",
+        r#"
+export function mapLegacyToken(payload: LegacyToken) {
+  const expires_at = payload.expires_at;
+  if (payload.v1) {
+    return fallbackTokenMapper(payload, expires_at);
+  }
+  if (payload.v2) {
+    return legacyTokenMapper(payload, expires_at);
+  }
+  return mapCurrentToken(payload, expires_at);
+}
+"#,
+    )];
+
+    let detections = scan_concept_drift(&files, &options());
+    assert!(
+        detections
+            .iter()
+            .any(|detection| detection.kind == Rule::StaleCompatibilityPath),
+        "expires_at code identifier must not suppress StaleCompatibilityPath: {detections:#?}"
+    );
+}
+
+#[test]
+fn two_word_statements_in_methods_are_not_extracted_as_type_shape_fields() {
+    let files = vec![
+        SourceFile::new(
+            "src/a.py",
+            r#"
+class AlphaService:
+    async def run(self):
+        await fetch_data()
+        raise ValueError("alpha")
+        yield result
+"#,
+        ),
+        SourceFile::new(
+            "src/b.py",
+            r#"
+class BetaService:
+    async def run(self):
+        await load_data()
+        raise ValueError("beta")
+        yield result
+"#,
+        ),
+    ];
+
+    let detections = scan_concept_drift(&files, &options());
+    assert!(
+        detections
+            .iter()
+            .all(|detection| detection.kind != Rule::DuplicateTypeShape),
+        "raise/await/yield statements must not be treated as type fields: {detections:#?}"
+    );
+}

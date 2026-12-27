@@ -1,20 +1,22 @@
-use super::*;
+use tree_sitter::Node;
 
-mod aggregation;
-mod public_items;
+use crate::lang::{
+    ARROW_FUNCTION, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
+    GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
+    METHOD_DEFINITION, has_rust_cfg_test_attribute,
+};
 
-pub(super) use aggregation::*;
-pub(super) use public_items::count_public_items;
+use super::aggregation::{count_named_descendants, node_line_span};
+use super::{StructureTraversal, TypeMetric};
 
-pub(super) fn type_metric(node: Node<'_>, traversal: StructureTraversal<'_>) -> Option<TypeMetric> {
+pub(in crate::detectors::structure) fn type_metric(
+    node: Node<'_>,
+    traversal: StructureTraversal<'_>,
+) -> Option<TypeMetric> {
     let kind = node.kind();
     let name_node = match traversal.family {
-        LanguageFamily::Rust
-            if matches!(
-                kind,
-                "struct_item" | "enum_item" | "trait_item" | "impl_item"
-            ) =>
-        {
+        LanguageFamily::Rust if kind == "impl_item" => node.child_by_field_name("type"),
+        LanguageFamily::Rust if matches!(kind, "struct_item" | "enum_item" | "trait_item") => {
             node.child_by_field_name("name")
         }
         LanguageFamily::JavaScriptTypeScript
@@ -83,19 +85,73 @@ fn added_language_type_name_node<'tree>(
     is_type.then(|| node.child_by_field_name("name")).flatten()
 }
 
-pub(super) fn count_type_members(node: Node<'_>, family: LanguageFamily) -> usize {
+/// Count direct type members without recursing into method/function bodies or
+/// nested type declarations (preventing Python local assignments `x = 1` inside
+/// methods from inflating class member counts).
+pub(in crate::detectors::structure) fn count_type_members(
+    node: Node<'_>,
+    family: LanguageFamily,
+) -> usize {
     let mut count = 0;
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if is_type_member(child, family) {
             count += 1;
+            continue;
+        }
+        if is_nested_type_declaration(child, family) {
+            continue;
         }
         count += count_type_members(child, family);
     }
     count
 }
 
-pub(super) fn is_type_member(node: Node<'_>, family: LanguageFamily) -> bool {
+fn is_nested_type_declaration(node: Node<'_>, family: LanguageFamily) -> bool {
+    let kind = node.kind();
+    match family {
+        LanguageFamily::Rust => matches!(
+            kind,
+            "struct_item" | "enum_item" | "trait_item" | "impl_item"
+        ),
+        LanguageFamily::JavaScriptTypeScript => matches!(
+            kind,
+            "class_declaration" | "interface_declaration" | "type_alias_declaration"
+        ),
+        LanguageFamily::Python => kind == "class_definition",
+        LanguageFamily::Go => kind == "type_spec",
+        LanguageFamily::Java => matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "annotation_type_declaration"
+        ),
+        LanguageFamily::CSharp => matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "struct_declaration"
+                | "record_declaration"
+                | "enum_declaration"
+        ),
+        LanguageFamily::Kotlin => matches!(kind, "class_declaration" | "object_declaration"),
+        LanguageFamily::Php => matches!(
+            kind,
+            "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration"
+        ),
+        LanguageFamily::Ruby => matches!(kind, "class" | "module"),
+        LanguageFamily::Bash | LanguageFamily::PowerShell => false,
+    }
+}
+
+pub(in crate::detectors::structure) fn is_type_member(
+    node: Node<'_>,
+    family: LanguageFamily,
+) -> bool {
     let kind = node.kind();
     match family {
         LanguageFamily::Rust => matches!(
@@ -147,14 +203,22 @@ fn added_language_type_member(kind: &str, family: LanguageFamily) -> bool {
     }
 }
 
-pub(super) fn count_imports(root: Node<'_>, family: LanguageFamily) -> usize {
+pub(in crate::detectors::structure) fn count_imports(
+    root: Node<'_>,
+    family: LanguageFamily,
+    source: &str,
+) -> usize {
     let mut count = 0;
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         match family {
             LanguageFamily::Rust if child.kind() == "use_declaration" => count += 1,
-            LanguageFamily::JavaScriptTypeScript if child.kind() == "import_statement" => {
-                count += 1
+            LanguageFamily::JavaScriptTypeScript => {
+                if child.kind() == "import_statement" {
+                    count += 1;
+                } else {
+                    count += count_commonjs_requires(child, source);
+                }
             }
             LanguageFamily::Python
                 if matches!(child.kind(), "import_statement" | "import_from_statement") =>
@@ -163,6 +227,9 @@ pub(super) fn count_imports(root: Node<'_>, family: LanguageFamily) -> usize {
             }
             LanguageFamily::Go if child.kind() == "import_declaration" => {
                 count += count_named_descendants(child, "import_spec").max(1);
+            }
+            LanguageFamily::Ruby if is_ruby_require_call(child, source) => {
+                count += 1;
             }
             LanguageFamily::Java
             | LanguageFamily::CSharp
@@ -178,6 +245,43 @@ pub(super) fn count_imports(root: Node<'_>, family: LanguageFamily) -> usize {
     count
 }
 
+fn count_commonjs_requires(node: Node<'_>, source: &str) -> usize {
+    let kind = node.kind();
+    // Do not descend into function/class bodies when counting module-level imports.
+    if matches!(
+        kind,
+        FUNCTION_DECLARATION
+            | GENERATOR_FUNCTION_DECLARATION
+            | ARROW_FUNCTION
+            | "function_expression"
+            | METHOD_DEFINITION
+            | "class_declaration"
+    ) {
+        return 0;
+    }
+    let mut count = 0;
+    if kind == "call_expression"
+        && let Some(callee) = node.child_by_field_name("function")
+        && callee.kind() == IDENTIFIER_KIND
+        && callee.utf8_text(source.as_bytes()).ok() == Some("require")
+    {
+        count += 1;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        count += count_commonjs_requires(child, source);
+    }
+    count
+}
+
+fn is_ruby_require_call(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "call"
+        && node
+            .child_by_field_name("method")
+            .and_then(|method| method.utf8_text(source.as_bytes()).ok())
+            .is_some_and(|name| matches!(name, "require" | "require_relative"))
+}
+
 fn added_language_import(kind: &str, family: LanguageFamily) -> bool {
     matches!(
         (family, kind),
@@ -188,7 +292,7 @@ fn added_language_import(kind: &str, family: LanguageFamily) -> bool {
     )
 }
 
-pub(super) fn should_skip_rust_test_module(
+pub(in crate::detectors::structure) fn should_skip_rust_test_module(
     node: Node<'_>,
     traversal: StructureTraversal<'_>,
 ) -> bool {
@@ -196,110 +300,4 @@ pub(super) fn should_skip_rust_test_module(
         && !traversal.include_test_structure
         && node.kind() == "mod_item"
         && has_rust_cfg_test_attribute(node, traversal.source)
-}
-
-pub(super) fn python_public_item(node: Node<'_>, source: &str) -> bool {
-    if !matches!(node.kind(), FUNCTION_DEFINITION | "class_definition") {
-        return false;
-    }
-
-    node.child_by_field_name("name")
-        .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-        .is_some_and(|name| !name.starts_with('_'))
-}
-
-pub(super) fn go_public_item(node: Node<'_>, source: &str) -> bool {
-    if !matches!(
-        node.kind(),
-        FUNCTION_DECLARATION | METHOD_DECLARATION | "type_declaration"
-    ) {
-        return false;
-    }
-
-    node.child_by_field_name("name")
-        .or_else(|| {
-            let mut cursor = node.walk();
-            node.named_children(&mut cursor)
-                .find(|child| child.kind() == "type_spec")
-                .and_then(|spec| spec.child_by_field_name("name"))
-        })
-        .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-        .is_some_and(is_exported_go_identifier)
-}
-
-pub(super) fn is_exported_go_identifier(name: &str) -> bool {
-    name.chars()
-        .next()
-        .is_some_and(|character| character.is_uppercase())
-}
-
-fn has_public_modifier(node: Node<'_>, source: &str) -> bool {
-    child_by_kind(node, "modifiers")
-        .or_else(|| child_by_kind(node, "modifier"))
-        .and_then(|modifiers| modifiers.utf8_text(source.as_bytes()).ok())
-        .is_some_and(|text| text.split_whitespace().any(|token| token == "public"))
-}
-
-fn kotlin_public_item(node: Node<'_>, source: &str) -> bool {
-    if !matches!(
-        node.kind(),
-        FUNCTION_DECLARATION | "class_declaration" | "object_declaration"
-    ) {
-        return false;
-    }
-
-    child_by_kind(node, "modifiers")
-        .and_then(|modifiers| modifiers.utf8_text(source.as_bytes()).ok())
-        .is_none_or(|text| {
-            !text
-                .split_whitespace()
-                .any(|token| matches!(token, "private" | "internal" | "protected"))
-        })
-}
-
-fn php_public_item(node: Node<'_>, source: &str) -> bool {
-    match node.kind() {
-        FUNCTION_DEFINITION
-        | "class_declaration"
-        | "interface_declaration"
-        | "trait_declaration"
-        | "enum_declaration" => true,
-        METHOD_DECLARATION => node
-            .utf8_text(source.as_bytes())
-            .ok()
-            .is_none_or(|text| !text.split_whitespace().any(|token| token == "private")),
-        _ => false,
-    }
-}
-
-fn ruby_public_item(node: Node<'_>) -> bool {
-    matches!(
-        node.kind(),
-        "class" | "module" | "method" | "singleton_method"
-    )
-}
-
-impl StructureSignalCollector<'_, '_> {
-    pub(super) fn collect_literal_occurrence(&mut self, node: Node<'_>) {
-        if is_literal_node(node)
-            && !has_literal_ancestor(node)
-            && !has_repeated_literal_noise_ancestor(node, self.traversal)
-            && let Ok(text) = node.utf8_text(self.traversal.source.as_bytes())
-            && let Some(literal) = normalize_literal(text)
-        {
-            self.signals
-                .literals
-                .push((literal, occurrence(self.file, node, None)));
-        }
-    }
-
-    pub(super) fn collect_error_occurrence(&mut self, node: Node<'_>) {
-        if is_error_pattern_node(node, self.traversal)
-            && let Ok(text) = node.utf8_text(self.traversal.source.as_bytes())
-        {
-            self.signals
-                .error_patterns
-                .push((normalize_pattern(text), occurrence(self.file, node, None)));
-        }
-    }
 }

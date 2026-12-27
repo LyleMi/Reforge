@@ -3,9 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::detectors::concepts::{is_useful_concept_word, split_identifier_words};
 use crate::detectors::similarity::SourceFile;
-use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{LanguageFamily, adapter_for_path};
-use crate::model::{DetectedEvidence, DetectedMeasurement, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, RelatedLocation, Rule};
 use crate::scan::is_test_source;
 
 #[derive(Debug, Clone)]
@@ -350,7 +349,10 @@ fn braced_type_fields(lines: &[&str], index: usize) -> (BTreeSet<String>, usize)
     let mut depth = brace_delta(lines[index]);
     let mut scan_index = index + 1;
     while scan_index < lines.len() {
-        fields.extend(field_names_from_line(lines[scan_index]));
+        let started_at_top = depth == 1;
+        if started_at_top {
+            fields.extend(field_names_from_line(lines[scan_index]));
+        }
         depth += brace_delta(lines[scan_index]);
         scan_index += 1;
         if depth <= 0 {
@@ -364,10 +366,32 @@ fn indented_type_fields(lines: &[&str], index: usize) -> (BTreeSet<String>, usiz
     let class_indent = leading_spaces(lines[index]);
     let mut fields = BTreeSet::new();
     let mut scan_index = index + 1;
+    let mut method_indent: Option<usize> = None;
     while scan_index < lines.len() {
         let line = lines[scan_index];
-        if !line.trim().is_empty() && leading_spaces(line) <= class_indent {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            scan_index += 1;
+            continue;
+        }
+        let indent = leading_spaces(line);
+        if indent <= class_indent {
             break;
+        }
+        if let Some(m_indent) = method_indent {
+            if indent <= m_indent {
+                method_indent = None;
+            } else {
+                // Inside a method body: only collect explicit `self.<field> = ...` assignments.
+                fields.extend(self_field_names_from_line(line));
+                scan_index += 1;
+                continue;
+            }
+        }
+        if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+            method_indent = Some(indent);
+            scan_index += 1;
+            continue;
         }
         fields.extend(field_names_from_line(line));
         scan_index += 1;
@@ -533,13 +557,13 @@ fn push_bypass(
     });
 }
 
-include!("detections.rs");
-
 mod analysis;
 mod compatibility;
+mod detections;
 
 use analysis::*;
 use compatibility::*;
+use detections::*;
 
 #[cfg(test)]
 #[path = "../../concept_drift_tests.rs"]

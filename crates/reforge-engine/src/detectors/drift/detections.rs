@@ -1,4 +1,21 @@
-fn parallel_implementation_detections(
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::lang::LanguageFamily;
+use crate::model::{DetectedEvidence, DetectedMeasurement, RelatedLocation, Rule};
+
+use super::analysis::{
+    PARALLEL_CAPABILITY_WORDS, PARALLEL_STOP_WORDS, SHADOW_HELPER_WORDS, SHADOW_STOP_WORDS,
+    concept_key, field_overlap, parallel_implementation_message, related_location,
+    shadowed_abstraction_message, shared_fields,
+};
+use super::{
+    BypassKind, ConceptDriftOptions, FunctionSignal, GenericDirectory, Occurrence,
+    OccurrenceGroupSpec, TypeShape,
+};
+
+pub(super) fn parallel_implementation_detections(
     functions: &[FunctionSignal],
     _options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
@@ -37,7 +54,7 @@ fn parallel_implementation_detections(
     )
 }
 
-fn shadowed_abstraction_detections(
+pub(super) fn shadowed_abstraction_detections(
     functions: &[FunctionSignal],
     _options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
@@ -76,7 +93,7 @@ fn shadowed_abstraction_detections(
     )
 }
 
-fn duplicate_type_shape_detections(
+pub(super) fn duplicate_type_shape_detections(
     shapes: &[TypeShape],
     options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
@@ -159,7 +176,7 @@ fn duplicate_shape_detection(group: &[&TypeShape], threshold: usize) -> Detected
     )
 }
 
-fn generic_bucket_detections(
+pub(super) fn generic_bucket_detections(
     directories: &BTreeMap<PathBuf, GenericDirectory>,
     generic_files: &[(String, Occurrence)],
     options: &ConceptDriftOptions,
@@ -232,7 +249,7 @@ fn generic_bucket_detections(
 
     detections
 }
-fn adapter_boundary_bypass_detections(
+pub(super) fn adapter_boundary_bypass_detections(
     bypasses: &BTreeMap<BypassKind, Vec<Occurrence>>,
 ) -> Vec<DetectedEvidence> {
     groups_to_detections(
@@ -252,7 +269,7 @@ fn adapter_boundary_bypass_detections(
     )
 }
 
-fn stale_compatibility_path_detections(
+pub(super) fn stale_compatibility_path_detections(
     paths: &BTreeMap<String, Vec<Occurrence>>,
 ) -> Vec<DetectedEvidence> {
     groups_to_detections(
@@ -274,7 +291,7 @@ fn stale_compatibility_path_detections(
     )
 }
 
-fn group_occurrences(
+pub(super) fn group_occurrences(
     occurrences: Vec<(String, Occurrence)>,
     spec: OccurrenceGroupSpec,
 ) -> Vec<DetectedEvidence> {

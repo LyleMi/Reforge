@@ -1,20 +1,49 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[cfg(test)]
 use anyhow::Result;
 use tree_sitter::Node;
 
 #[cfg(test)]
-use crate::detectors::similarity::parse_source_files;
-use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
+use crate::detectors::similarity::{SourceFile, parse_source_files};
+use crate::detectors::similarity::ParsedSourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, GENERATOR_FUNCTION_DECLARATION,
-    IDENTIFIER_KIND, LanguageFamily, NAME_FIELD, has_ancestor_kind, has_rust_cfg_test_attribute,
-    rust_attributes_before,
+    IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION, NAME_FIELD, has_ancestor_kind,
+    has_rust_cfg_test_attribute, rust_attributes_before,
 };
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule};
 use crate::scan::is_test_source;
+
+const UNITY_LIFECYCLE_METHODS: &[&str] = &[
+    "Awake",
+    "Start",
+    "Update",
+    "FixedUpdate",
+    "LateUpdate",
+    "OnEnable",
+    "OnDisable",
+    "OnDestroy",
+    "OnValidate",
+    "Reset",
+    "OnGUI",
+    "OnApplicationQuit",
+    "OnApplicationPause",
+    "OnApplicationFocus",
+    "OnTriggerEnter",
+    "OnTriggerExit",
+    "OnTriggerStay",
+    "OnTriggerEnter2D",
+    "OnTriggerExit2D",
+    "OnTriggerStay2D",
+    "OnCollisionEnter",
+    "OnCollisionExit",
+    "OnCollisionStay",
+    "OnCollisionEnter2D",
+    "OnCollisionExit2D",
+    "OnCollisionStay2D",
+];
 
 #[derive(Debug, Clone)]
 pub struct UnusedFunctionOptions {
@@ -23,23 +52,24 @@ pub struct UnusedFunctionOptions {
 
 #[derive(Debug, Clone)]
 struct FunctionDefinition {
+    family: LanguageFamily,
     name: String,
-    path: String,
+    file_index: usize,
     line: usize,
     start_byte: usize,
     end_byte: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct IdentifierReference {
-    path: String,
+    file_index: usize,
     byte: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct UnusedFunctionContext<'a> {
     source: &'a str,
-    file: &'a SourceFile,
+    file_index: usize,
     family: LanguageFamily,
     collect_candidates: bool,
 }
@@ -58,12 +88,12 @@ pub(crate) fn scan_parsed_unused_functions(
     options: &UnusedFunctionOptions,
 ) -> Vec<DetectedEvidence> {
     let mut definitions = Vec::new();
-    let mut references = BTreeMap::<String, Vec<IdentifierReference>>::new();
+    let mut references = BTreeMap::<LanguageFamily, HashMap<String, Vec<IdentifierReference>>>::new();
 
-    for file in files {
+    for (file_index, file) in files.iter().enumerate() {
         let context = UnusedFunctionContext {
             source: &file.file.source,
-            file: &file.file,
+            file_index,
             family: file.family,
             collect_candidates: options.include_tests || !is_test_source(&file.file.path),
         };
@@ -78,7 +108,10 @@ pub(crate) fn scan_parsed_unused_functions(
     definitions
         .into_iter()
         .filter(|definition| !has_external_reference(definition, &references))
-        .map(unused_function_detection)
+        .map(|definition| {
+            let path = files[definition.file_index].file.display_path.clone();
+            unused_function_detection(definition, path)
+        })
         .collect()
 }
 
@@ -86,25 +119,29 @@ fn collect_unused_function_inputs(
     node: Node<'_>,
     context: UnusedFunctionContext<'_>,
     definitions: &mut Vec<FunctionDefinition>,
-    references: &mut BTreeMap<String, Vec<IdentifierReference>>,
+    references: &mut BTreeMap<LanguageFamily, HashMap<String, Vec<IdentifierReference>>>,
 ) {
     if context.family == LanguageFamily::Rust && node.kind() == "attribute_item" {
         for name in rust_serde_callback_names(node, context.source) {
             references
+                .entry(context.family)
+                .or_default()
                 .entry(name)
                 .or_default()
                 .push(IdentifierReference {
-                    path: context.file.display_path.clone(),
+                    file_index: context.file_index,
                     byte: node.start_byte(),
                 });
         }
     }
     if let Some(name) = identifier_text(node, context.source) {
         references
+            .entry(context.family)
+            .or_default()
             .entry(name)
             .or_default()
             .push(IdentifierReference {
-                path: context.file.display_path.clone(),
+                file_index: context.file_index,
                 byte: node.start_byte(),
             });
     }
@@ -188,13 +225,16 @@ fn function_definition(
 ) -> Option<FunctionDefinition> {
     let name_node = candidate_name_node(node, context)?;
     let name = name_node.utf8_text(context.source.as_bytes()).ok()?;
-    if should_skip_function_name(name) || is_public_or_exported_function(node, name, context) {
+    if should_skip_function_name(name, context.family)
+        || is_public_or_exported_function(node, name, context)
+    {
         return None;
     }
 
     Some(FunctionDefinition {
+        family: context.family,
         name: name.to_string(),
-        path: context.file.display_path.clone(),
+        file_index: context.file_index,
         line: node.start_position().row + 1,
         start_byte: node.start_byte(),
         end_byte: node.end_byte(),
@@ -210,7 +250,7 @@ fn candidate_name_node<'tree>(
             if node.kind() == FUNCTION_ITEM
                 && !has_ancestor_kind(node, "impl_item")
                 && !has_ancestor_kind(node, "trait_item")
-                && !has_rust_test_attribute(node, context.source) =>
+                && !has_rust_exempt_attribute(node, context.source) =>
         {
             node.child_by_field_name(NAME_FIELD)
         }
@@ -234,6 +274,12 @@ fn candidate_name_node<'tree>(
         LanguageFamily::CSharp if node.kind() == "local_function_statement" => {
             node.child_by_field_name(NAME_FIELD)
         }
+        LanguageFamily::CSharp
+            if node.kind() == METHOD_DECLARATION
+                && is_csharp_explicit_private_method(node, context.source) =>
+        {
+            node.child_by_field_name(NAME_FIELD)
+        }
         LanguageFamily::Java
         | LanguageFamily::Kotlin
         | LanguageFamily::Php
@@ -244,7 +290,34 @@ fn candidate_name_node<'tree>(
     }
 }
 
-fn should_skip_function_name(name: &str) -> bool {
+fn is_csharp_explicit_private_method(node: Node<'_>, source: &str) -> bool {
+    let mut has_private = false;
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "attribute_list" => return false,
+            "modifier" => {
+                let Ok(text) = child.utf8_text(source.as_bytes()) else {
+                    continue;
+                };
+                match text.trim() {
+                    "private" => has_private = true,
+                    "public" | "protected" | "internal" | "override" | "extern" | "virtual" => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    has_private
+}
+
+fn should_skip_function_name(name: &str, family: LanguageFamily) -> bool {
+    if family == LanguageFamily::CSharp && UNITY_LIFECYCLE_METHODS.contains(&name) {
+        return true;
+    }
     name == "main"
         || name == "init"
         || name == "new"
@@ -288,23 +361,26 @@ fn rust_function_is_public(node: Node<'_>, source: &str) -> bool {
 
 fn has_external_reference(
     definition: &FunctionDefinition,
-    references: &BTreeMap<String, Vec<IdentifierReference>>,
+    references: &BTreeMap<LanguageFamily, HashMap<String, Vec<IdentifierReference>>>,
 ) -> bool {
-    references.get(&definition.name).is_some_and(|references| {
-        references.iter().any(|reference| {
-            reference.path != definition.path
-                || reference.byte < definition.start_byte
-                || reference.byte >= definition.end_byte
+    references
+        .get(&definition.family)
+        .and_then(|by_name| by_name.get(&definition.name))
+        .is_some_and(|references| {
+            references.iter().any(|reference| {
+                reference.file_index != definition.file_index
+                    || reference.byte < definition.start_byte
+                    || reference.byte >= definition.end_byte
+            })
         })
-    })
 }
 
-fn unused_function_detection(definition: FunctionDefinition) -> DetectedEvidence {
+fn unused_function_detection(definition: FunctionDefinition, path: String) -> DetectedEvidence {
     let symbol = definition.name.clone();
     crate::model::DetectedEvidence::from(
         DetectedEvidenceInput::new(
             Rule::UnusedFunction,
-            definition.path,
+            path,
             Some(definition.line),
             format!(
                 "function `{}` has no references outside its own body",
@@ -337,17 +413,48 @@ fn is_inside_rust_test_module(node: Node<'_>, context: UnusedFunctionContext<'_>
     false
 }
 
-fn has_rust_test_attribute(node: Node<'_>, source: &str) -> bool {
-    has_prefixed_attribute(node, source, "#[test]")
-        || has_prefixed_attribute(node, source, "#[tokio::test")
-        || has_prefixed_attribute(node, source, "#[async_std::test")
-        || has_rust_cfg_test_attribute(node, source)
-}
-
-fn has_prefixed_attribute(node: Node<'_>, source: &str, prefix: &str) -> bool {
+fn has_rust_exempt_attribute(node: Node<'_>, source: &str) -> bool {
+    if has_rust_cfg_test_attribute(node, source) {
+        return true;
+    }
     rust_attributes_before(node, source)
         .into_iter()
-        .any(|attribute| attribute.starts_with(prefix))
+        .any(|attribute| is_rust_exempt_attribute(&attribute))
+}
+
+fn is_rust_exempt_attribute(attribute: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "test",
+        "no_mangle",
+        "unsafe(no_mangle)",
+        "rstest",
+        "rstest::rstest",
+        "proptest",
+        "proptest::proptest",
+        "bench",
+    ];
+    const PREFIXES: &[&str] = &[
+        "export_name=",
+        "unsafe(export_name=",
+        "rstest(",
+        "rstest::rstest(",
+        "proptest(",
+        "proptest::proptest(",
+        "tokio::test",
+        "async_std::test",
+        "actix_rt::test",
+    ];
+    let compact: String = attribute
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let Some(inner) = compact
+        .strip_prefix("#[")
+        .and_then(|value| value.strip_suffix(']'))
+    else {
+        return false;
+    };
+    EXACT.contains(&inner) || PREFIXES.iter().any(|prefix| inner.starts_with(prefix))
 }
 
 #[cfg(test)]
