@@ -64,6 +64,7 @@ pub(super) fn fan_out_detection(
     observation: FanOutObservation,
     graph: &FlowGraph,
     config: &DataFlowConfig,
+    truncated_paths: usize,
 ) -> DetectedEvidence {
     let witness_path = &observation.witness;
     let paths = &observation.paths;
@@ -85,13 +86,15 @@ pub(super) fn fan_out_detection(
         ),
         metrics,
         related,
-        witness: graph.exact_witness(
-            "observe:flow_fan_out".into(),
-            witness_path.source,
-            witness_path.sink,
-            &witness_path.edges,
-            None,
-        ),
+        witness: graph.build_witness(WitnessInput {
+            policy: "observe:flow_fan_out".into(),
+            source: witness_path.source,
+            sink: witness_path.sink,
+            edges: &witness_path.edges,
+            conforming_path: None,
+            truncated: truncated_paths > 0,
+            limitations: truncation_limitations(truncated_paths),
+        }),
     })
 }
 

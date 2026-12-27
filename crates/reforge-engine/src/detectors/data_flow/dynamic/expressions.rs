@@ -3,10 +3,9 @@ use super::*;
 impl DynamicAnalyzer<'_> {
     pub(super) fn eval_expr(&mut self, node: Node<'_>) -> Vec<NodeId> {
         match node.kind() {
-            "identifier" => node_text(node, self.file)
-                .and_then(|name| self.bindings.get(&name).copied())
-                .into_iter()
-                .collect(),
+            NODE_IDENTIFIER => node_text(node, self.file)
+                .map(|name| self.resolve_binding(&name))
+                .unwrap_or_default(),
             "call_expression" | "call" => self.eval_call(node),
             "parenthesized_expression" => node
                 .named_child(0)
@@ -102,13 +101,10 @@ impl DynamicAnalyzer<'_> {
         };
         let parameters = self.graph.functions[target_index].parameter_nodes.clone();
         if parameters.len() != argument_values.len() {
-            self.graph.unresolved(
-                language(self.file),
-                format!(
-                    "argument arity mismatch for {} {target_name}",
-                    language(self.file)
-                ),
-            );
+            self.unresolved(format!(
+                "argument arity mismatch for {} {target_name}",
+                language(self.file)
+            ));
             return Vec::new();
         }
         let line = node.start_position().row + 1;
@@ -126,11 +122,11 @@ impl DynamicAnalyzer<'_> {
         let function = node
             .child_by_field_name("function")
             .or_else(|| node.child_by_field_name("name"))?;
-        if function.kind() != "identifier" {
-            self.graph.unresolved(
-                language(self.file),
-                format!("unsupported {} method or dynamic call", language(self.file)),
-            );
+        if function.kind() != NODE_IDENTIFIER {
+            self.unresolved(format!(
+                "unsupported {} method or dynamic call",
+                language(self.file)
+            ));
             self.eval_named_children(node);
             return None;
         }
@@ -151,54 +147,49 @@ impl DynamicAnalyzer<'_> {
     }
 
     fn resolve_call_target(&mut self, target_name: &str) -> Option<usize> {
+        let lang = language(self.file);
         let imported = self.imports.get(target_name);
-        let mut matches = self
-            .graph
-            .functions
-            .iter()
-            .enumerate()
-            .filter(|(_, function)| {
-                function.crate_key == language(self.file)
-                    && function.symbol.rsplit("::").next()
-                        == Some(
-                            imported
-                                .map(|target| target.exported_name.as_str())
-                                .unwrap_or(target_name),
-                        )
-                    && imported
-                        .is_none_or(|target| module_matches(&function.module, &target.module_hint))
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>();
-        if imported.is_some() {
-            matches.retain(|index| self.graph.functions[*index].public);
+        let matches = if let Some(target) = imported {
+            self.lookup
+                .by_name(lang, &target.exported_name)
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    let function = &self.graph.functions[index];
+                    function.public && module_matches(&function.module, &target.module_hint)
+                })
+                .collect::<Vec<_>>()
         } else {
-            matches = self.closest_lexical_matches(matches);
-        }
+            let current_module = self.graph.functions[self.function_index].module.clone();
+            let local_candidates = self
+                .lookup
+                .by_module_and_name(lang, &current_module, target_name);
+            let local = self.closest_lexical_matches(local_candidates);
+            if !local.is_empty() {
+                local
+            } else {
+                self.lookup.by_name(lang, target_name).to_vec()
+            }
+        };
         if matches.len() != 1 {
-            self.graph.unresolved(
-                language(self.file),
-                format!(
-                    "{} {} call target {target_name}",
-                    if matches.is_empty() {
-                        "unresolved"
-                    } else {
-                        "ambiguous"
-                    },
-                    language(self.file)
-                ),
-            );
+            self.unresolved(format!(
+                "{} {} call target {target_name}",
+                if matches.is_empty() {
+                    "unresolved"
+                } else {
+                    "ambiguous"
+                },
+                lang
+            ));
             return None;
         }
         Some(matches[0])
     }
 
-    fn closest_lexical_matches(&self, matches: Vec<usize>) -> Vec<usize> {
-        let current_module = &self.graph.functions[self.function_index].module;
-        let mut local = matches
+    fn closest_lexical_matches(&self, candidates: &[usize]) -> Vec<usize> {
+        let mut local = candidates
             .iter()
             .copied()
-            .filter(|index| self.graph.functions[*index].module == *current_module)
             .filter_map(|index| {
                 self.lexical_distance(index)
                     .map(|distance| (index, distance))
@@ -206,7 +197,7 @@ impl DynamicAnalyzer<'_> {
             .collect::<Vec<_>>();
         local.sort_by_key(|(_, distance)| *distance);
         let Some(closest) = local.first().map(|(_, distance)| *distance) else {
-            return matches;
+            return Vec::new();
         };
         local
             .into_iter()

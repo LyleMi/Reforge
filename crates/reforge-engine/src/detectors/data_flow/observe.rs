@@ -6,7 +6,7 @@ use crate::model::{
 };
 use crate::scan::config::DataFlowConfig;
 
-use super::model::{CallTransition, FlowDetection, FlowGraph, NodeId};
+use super::model::{CallTransition, FlowDetection, FlowGraph, NodeId, WitnessInput};
 
 mod fan_out;
 use fan_out::{fan_out_detection, fan_out_observation};
@@ -45,6 +45,7 @@ pub(super) fn evaluate(graph: &FlowGraph, config: &DataFlowConfig) -> ObserveRes
         .enumerate()
         .filter_map(|(index, node)| {
             (node.kind == crate::model::FlowNodeKind::Parameter
+                && node.name != "self"
                 && incoming.get(&index).copied().unwrap_or_default() == 0)
                 .then_some(node)
                 .filter(|node| !crate::scan::is_test_source(std::path::Path::new(&node.path)))
@@ -97,28 +98,27 @@ fn evaluate_source(
         budget: remaining_budget,
     };
     let observed = enumerate_paths(&mut search);
-    if observed.truncated > 0 {
-        return SourceEvaluation {
-            detections: Vec::new(),
-            truncated: observed.truncated,
-        };
-    }
     let mut detections = observed
         .paths
         .iter()
         .filter(|path| excessive_relay(path, graph, config))
         .max_by(|left, right| relay_key(left, graph).cmp(&relay_key(right, graph)))
-        .map(|path| relay_detection(path, graph, config))
+        .map(|path| relay_detection(path, graph, config, observed.truncated))
         .into_iter()
         .collect::<Vec<_>>();
     if let Some(fan_out) =
         fan_out_observation(&observed, graph, config.min_sinks, config.min_modules)
     {
-        detections.push(fan_out_detection(fan_out, graph, config));
+        detections.push(fan_out_detection(
+            fan_out,
+            graph,
+            config,
+            observed.truncated,
+        ));
     }
     SourceEvaluation {
         detections,
-        truncated: 0,
+        truncated: observed.truncated,
     }
 }
 
@@ -144,9 +144,10 @@ struct PathSearch<'a> {
     budget: &'a mut usize,
 }
 
-struct PathAccumulator {
+struct PathAccumulator<'a> {
     queue: VecDeque<(SearchState, Vec<usize>)>,
     paths: Vec<ObservedPath>,
+    seen_sink_functions: BTreeSet<&'a str>,
     branch_nodes: BTreeSet<NodeId>,
     truncated: usize,
 }
@@ -159,6 +160,7 @@ fn enumerate_paths(search: &mut PathSearch<'_>) -> SourcePaths {
     let mut accumulator = PathAccumulator {
         queue: VecDeque::from([(start, Vec::new())]),
         paths: Vec::new(),
+        seen_sink_functions: BTreeSet::new(),
         branch_nodes: BTreeSet::new(),
         truncated: 0,
     };
@@ -174,9 +176,9 @@ fn enumerate_paths(search: &mut PathSearch<'_>) -> SourcePaths {
     }
 }
 
-fn visit_search_state(
-    search: &mut PathSearch<'_>,
-    accumulator: &mut PathAccumulator,
+fn visit_search_state<'a>(
+    search: &mut PathSearch<'a>,
+    accumulator: &mut PathAccumulator<'a>,
     state: SearchState,
     path: Vec<usize>,
 ) -> bool {
@@ -191,7 +193,7 @@ fn visit_search_state(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     if edges.is_empty() {
-        let full = record_terminal(search, state.node, path, &mut accumulator.paths);
+        let full = record_terminal(search, state.node, path, accumulator);
         accumulator.truncated += usize::from(full) * accumulator.queue.len();
         return !full;
     }
@@ -208,9 +210,9 @@ fn visit_search_state(
     true
 }
 
-fn enqueue_edge(
-    search: &PathSearch<'_>,
-    accumulator: &mut PathAccumulator,
+fn enqueue_edge<'a>(
+    search: &PathSearch<'a>,
+    accumulator: &mut PathAccumulator<'a>,
     state: &SearchState,
     path: &[usize],
     edge_index: usize,
@@ -229,27 +231,25 @@ fn enqueue_edge(
     }
 }
 
-fn record_terminal(
-    search: &PathSearch<'_>,
+fn record_terminal<'a>(
+    search: &PathSearch<'a>,
     sink: NodeId,
     edges: Vec<usize>,
-    paths: &mut Vec<ObservedPath>,
+    accumulator: &mut PathAccumulator<'a>,
 ) -> bool {
     if sink == search.source {
         return false;
     }
-    paths.push(ObservedPath {
+    accumulator.paths.push(ObservedPath {
         source: search.source,
         sink,
         edges,
     });
-    paths.len() >= search.max_paths
-        || paths
-            .iter()
-            .map(|path| search.graph.nodes[path.sink].function.as_str())
-            .collect::<BTreeSet<_>>()
-            .len()
-            >= search.max_sinks
+    accumulator
+        .seen_sink_functions
+        .insert(search.graph.nodes[sink].function.as_str());
+    accumulator.paths.len() >= search.max_paths
+        || accumulator.seen_sink_functions.len() >= search.max_sinks
 }
 
 fn advance_path(
@@ -297,10 +297,21 @@ fn relay_key(path: &ObservedPath, graph: &FlowGraph) -> (usize, usize, usize, St
     )
 }
 
+fn truncation_limitations(truncated_paths: usize) -> Vec<String> {
+    if truncated_paths == 0 {
+        Vec::new()
+    } else {
+        vec![format!(
+            "{truncated_paths} additional path(s) from this source were truncated by search limits"
+        )]
+    }
+}
+
 fn relay_detection(
     path: &ObservedPath,
     graph: &FlowGraph,
     config: &DataFlowConfig,
+    truncated_paths: usize,
 ) -> DetectedEvidence {
     let function_hops = function_hops(path, graph);
     let module_hops = module_hops(path, graph);
@@ -342,13 +353,15 @@ fn relay_detection(
         ),
         metrics,
         related: related_locations(path, graph),
-        witness: graph.exact_witness(
-            "observe:excessive_relay".into(),
-            path.source,
-            path.sink,
-            &path.edges,
-            None,
-        ),
+        witness: graph.build_witness(WitnessInput {
+            policy: "observe:excessive_relay".into(),
+            source: path.source,
+            sink: path.sink,
+            edges: &path.edges,
+            conforming_path: None,
+            truncated: truncated_paths > 0,
+            limitations: truncation_limitations(truncated_paths),
+        }),
     })
 }
 

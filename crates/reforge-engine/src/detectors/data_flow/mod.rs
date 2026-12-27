@@ -7,6 +7,8 @@ mod observe;
 mod policy;
 mod rust;
 
+const NODE_IDENTIFIER: &str = "identifier";
+
 use std::path::Path;
 
 use anyhow::Result;
@@ -50,7 +52,13 @@ pub(crate) fn scan_data_flow_with_ir(
     graph.finish();
     let observe_result = observe::evaluate(&graph, config);
     let policy_result = if !config.boundaries.is_empty() {
-        policy::evaluate_policies(root, &graph, &config.boundaries, config.max_function_hops)?
+        policy::evaluate_policies(
+            root,
+            &graph,
+            &config.boundaries,
+            config.max_function_hops,
+            config.work_budget,
+        )?
     } else {
         policy::PolicyResult {
             detections: Vec::new(),

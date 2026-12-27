@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -8,8 +9,8 @@ use crate::model::{
 };
 use crate::scan::config::DataFlowBoundaryConfig;
 
-use super::compose::{ExactPath, shortest_exact_path};
-use super::model::FlowGraph;
+use super::compose::{ExactPath, PathQuery, shortest_bypass_path, shortest_conforming_path};
+use super::model::{FlowGraph, NodeId, WitnessInput};
 
 pub(super) struct PolicyResult {
     pub detections: Vec<DetectedEvidence>,
@@ -25,9 +26,10 @@ struct EffectiveBoundary<'a> {
     sinks: Vec<usize>,
 }
 
-struct CandidatePath {
-    path: ExactPath,
-    conforming: bool,
+struct BoundarySearchResult {
+    bypasses: Vec<ExactPath>,
+    conforming_path: Option<ExactPath>,
+    truncated_paths: usize,
 }
 
 pub(super) fn evaluate_policies(
@@ -35,6 +37,7 @@ pub(super) fn evaluate_policies(
     graph: &FlowGraph,
     policies: &[DataFlowBoundaryConfig],
     max_hops: usize,
+    work_budget: usize,
 ) -> Result<PolicyResult> {
     let policies = policies
         .iter()
@@ -43,10 +46,11 @@ pub(super) fn evaluate_policies(
     let mut detections = Vec::new();
     let mut truncated_paths = 0;
     let mut protected_sources = 0;
+    let mut remaining_budget = work_budget;
 
     for policy in policies {
         let (mut policy_detections, truncated, sources) =
-            evaluate_boundary(&policy, graph, max_hops);
+            evaluate_boundary(&policy, graph, max_hops, &mut remaining_budget);
         detections.append(&mut policy_detections);
         truncated_paths += truncated;
         protected_sources += sources;
@@ -59,32 +63,59 @@ pub(super) fn evaluate_policies(
     })
 }
 
+struct BoundarySearchContext<'a> {
+    policy: &'a EffectiveBoundary<'a>,
+    graph: &'a FlowGraph,
+    outgoing: &'a BTreeMap<NodeId, Vec<usize>>,
+    max_hops: usize,
+}
+
+struct BypassReportContext<'a> {
+    graph: &'a FlowGraph,
+    policy: &'a DataFlowBoundaryConfig,
+    conforming_path: Option<Vec<RelatedLocation>>,
+    bypass_count: usize,
+}
+
+struct PathMetricValues {
+    module_hops: usize,
+    call_edges: usize,
+    path_steps: usize,
+    unresolved_edges: usize,
+    has_conforming_path: bool,
+    bypass_count: usize,
+}
+
 fn evaluate_boundary(
     policy: &EffectiveBoundary<'_>,
     graph: &FlowGraph,
     max_hops: usize,
+    remaining_budget: &mut usize,
 ) -> (Vec<DetectedEvidence>, usize, usize) {
     let sources = policy_sources(policy, graph);
     let source_count = sources.len();
     let sinks = policy_sinks(policy, graph);
-    let (mut candidates, truncated) = candidate_paths(policy, graph, sources, &sinks, max_hops);
-    candidates.sort_by(|left, right| {
-        graph.nodes[left.path.source]
+    let outgoing = graph.outgoing_edges(false);
+    let ctx = BoundarySearchContext {
+        policy,
+        graph,
+        outgoing: &outgoing,
+        max_hops,
+    };
+    let mut search = search_boundary_paths(&ctx, &sources, &sinks, remaining_budget);
+    search.bypasses.sort_by(|left, right| {
+        graph.nodes[left.source]
             .id
-            .cmp(&graph.nodes[right.path.source].id)
-            .then_with(|| {
-                graph.nodes[left.path.sink]
-                    .id
-                    .cmp(&graph.nodes[right.path.sink].id)
-            })
-            .then_with(|| left.path.edges.len().cmp(&right.path.edges.len()))
+            .cmp(&graph.nodes[right.source].id)
+            .then_with(|| graph.nodes[left.sink].id.cmp(&graph.nodes[right.sink].id))
+            .then_with(|| left.edges.len().cmp(&right.edges.len()))
     });
-    candidates.dedup_by(|left, right| {
-        left.path.source == right.path.source && left.path.sink == right.path.sink
-    });
+    search
+        .bypasses
+        .dedup_by(|left, right| left.source == right.source && left.sink == right.sink);
     (
-        detections_for_candidates(policy, graph, &candidates),
-        truncated,
+        detections_for_bypasses(&ctx, &search.bypasses, search.conforming_path.as_ref()),
+        search.truncated_paths,
         source_count,
     )
 }
@@ -112,56 +143,114 @@ fn policy_sinks(policy: &EffectiveBoundary<'_>, graph: &FlowGraph) -> Vec<usize>
     sinks
 }
 
-fn candidate_paths(
-    policy: &EffectiveBoundary<'_>,
-    graph: &FlowGraph,
-    sources: Vec<usize>,
+fn search_boundary_paths(
+    ctx: &BoundarySearchContext<'_>,
+    sources: &[usize],
     sinks: &[usize],
-    max_hops: usize,
-) -> (Vec<CandidatePath>, usize) {
-    let outgoing = graph.outgoing_edges(false);
-    let mut candidates = Vec::new();
+    remaining_budget: &mut usize,
+) -> BoundarySearchResult {
+    let (bypasses, mut truncated_paths) = find_bypass_paths(ctx, sources, sinks, remaining_budget);
+    let conforming_path = if !bypasses.is_empty() && *remaining_budget > 0 {
+        let (conforming, truncated) = find_conforming_path(ctx, sources, sinks, remaining_budget);
+        truncated_paths += truncated;
+        conforming
+    } else {
+        None
+    };
+    BoundarySearchResult {
+        bypasses,
+        conforming_path,
+        truncated_paths,
+    }
+}
+
+fn find_bypass_paths(
+    ctx: &BoundarySearchContext<'_>,
+    sources: &[usize],
+    sinks: &[usize],
+    remaining_budget: &mut usize,
+) -> (Vec<ExactPath>, usize) {
+    let is_adapter = |node: NodeId| ctx.policy.adapters.matches(&ctx.graph.nodes[node].path);
+    let mut bypasses = Vec::new();
     let mut truncated_paths = 0;
-    for source in sources {
-        for sink in sinks.iter().copied() {
-            let (path, truncated) = shortest_exact_path(graph, &outgoing, source, sink, max_hops);
+    for (source_pos, &source) in sources.iter().enumerate() {
+        for (sink_pos, &sink) in sinks.iter().enumerate() {
+            if *remaining_budget == 0 {
+                let remaining_sinks = sinks.len() - sink_pos;
+                let remaining_sources = sources.len() - source_pos - 1;
+                truncated_paths += remaining_sinks + remaining_sources * sinks.len();
+                return (bypasses, truncated_paths);
+            }
+            let query = PathQuery {
+                graph: ctx.graph,
+                outgoing: ctx.outgoing,
+                source,
+                sink,
+                max_hops: ctx.max_hops,
+            };
+            let (path, truncated) = shortest_bypass_path(&query, remaining_budget, is_adapter);
             truncated_paths += truncated;
             if let Some(path) = path {
-                candidates.push(CandidatePath {
-                    conforming: path_visits(&path, graph, &policy.adapters),
-                    path,
-                });
+                bypasses.push(path);
             }
         }
     }
-    (candidates, truncated_paths)
+    (bypasses, truncated_paths)
 }
 
-fn detections_for_candidates(
-    policy: &EffectiveBoundary<'_>,
-    graph: &FlowGraph,
-    candidates: &[CandidatePath],
+fn find_conforming_path(
+    ctx: &BoundarySearchContext<'_>,
+    sources: &[usize],
+    sinks: &[usize],
+    remaining_budget: &mut usize,
+) -> (Option<ExactPath>, usize) {
+    let is_adapter = |node: NodeId| ctx.policy.adapters.matches(&ctx.graph.nodes[node].path);
+    let mut best: Option<ExactPath> = None;
+    let mut truncated_paths = 0;
+    for &source in sources {
+        for &sink in sinks {
+            if *remaining_budget == 0 {
+                return (best, truncated_paths + 1);
+            }
+            let query = PathQuery {
+                graph: ctx.graph,
+                outgoing: ctx.outgoing,
+                source,
+                sink,
+                max_hops: ctx.max_hops,
+            };
+            let (path, truncated) = shortest_conforming_path(&query, remaining_budget, is_adapter);
+            truncated_paths += truncated;
+            if let Some(path) = path
+                && best
+                    .as_ref()
+                    .is_none_or(|current| path.edges.len() < current.edges.len())
+            {
+                best = Some(path);
+            }
+        }
+    }
+    (best, truncated_paths)
+}
+
+fn detections_for_bypasses(
+    ctx: &BoundarySearchContext<'_>,
+    bypasses: &[ExactPath],
+    conforming: Option<&ExactPath>,
 ) -> Vec<DetectedEvidence> {
-    let conforming_path = candidates
+    let report = BypassReportContext {
+        graph: ctx.graph,
+        policy: ctx.policy.config,
+        conforming_path: conforming.map(|path| related_locations(path, ctx.graph)),
+        bypass_count: bypasses.len(),
+    };
+    bypasses
         .iter()
-        .filter(|candidate| candidate.conforming)
-        .min_by_key(|candidate| candidate.path.edges.len())
-        .map(|candidate| related_locations(&candidate.path, graph));
-    let bypass_count = candidates
-        .iter()
-        .filter(|candidate| !candidate.conforming)
-        .count();
-    candidates
-        .iter()
-        .filter(|candidate| !candidate.conforming)
-        .map(|candidate| {
-            detection_for_path(
-                candidate,
-                graph,
-                policy.config,
-                conforming_path.clone(),
-                bypass_count,
-            )
+        .map(|path| {
+            let unresolved = ctx
+                .graph
+                .unresolved_edges_for_source(path.source, ctx.outgoing);
+            detection_for_path(path, &report, unresolved)
         })
         .collect()
 }
@@ -259,74 +348,67 @@ impl PathSet {
     }
 }
 
-fn path_visits(path: &ExactPath, graph: &FlowGraph, adapters: &PathSet) -> bool {
-    adapters.matches(&graph.nodes[path.source].path)
-        || adapters.matches(&graph.nodes[path.sink].path)
-        || path.edges.iter().any(|index| {
-            let edge = &graph.edges[*index];
-            adapters.matches(&graph.nodes[edge.from].path)
-                || adapters.matches(&graph.nodes[edge.to].path)
-        })
-}
-
 fn detection_for_path(
-    candidate: &CandidatePath,
-    graph: &FlowGraph,
-    policy: &DataFlowBoundaryConfig,
-    conforming_path: Option<Vec<RelatedLocation>>,
-    bypass_count: usize,
+    path: &ExactPath,
+    report: &BypassReportContext<'_>,
+    unresolved_edges: usize,
 ) -> DetectedEvidence {
-    let source = &graph.nodes[candidate.path.source];
-    let sink = &graph.nodes[candidate.path.sink];
-    let witness = graph.exact_witness(
-        policy.name.clone(),
-        candidate.path.source,
-        candidate.path.sink,
-        &candidate.path.edges,
-        conforming_path,
-    );
-    let metrics = path_measurements(
-        &candidate.path,
-        witness.module_hops,
-        witness.call_edges,
-        witness.conforming_path.is_some(),
-        bypass_count,
-    );
-    graph.build_detection(super::model::FlowDetection {
+    let source = &report.graph.nodes[path.source];
+    let sink = &report.graph.nodes[path.sink];
+    let witness = report.graph.build_witness(WitnessInput {
+        policy: report.policy.name.clone(),
+        source: path.source,
+        sink: path.sink,
+        edges: &path.edges,
+        conforming_path: report.conforming_path.clone(),
+        truncated: false,
+        limitations: Vec::new(),
+    });
+    let metrics = path_measurements(&PathMetricValues {
+        module_hops: witness.module_hops,
+        call_edges: witness.call_edges,
+        path_steps: path.edges.len(),
+        unresolved_edges,
+        has_conforming_path: witness.conforming_path.is_some(),
+        bypass_count: report.bypass_count,
+    });
+    report.graph.build_detection(super::model::FlowDetection {
         rule: Rule::AdapterFlowBypass,
-        source: candidate.path.source,
+        source: path.source,
         message: format!(
             "value {} reaches {} without crossing adapter policy {:?}",
-            source.name, sink.function, policy.name
+            source.name, sink.function, report.policy.name
         ),
         metrics,
-        related: related_locations(&candidate.path, graph),
+        related: related_locations(path, report.graph),
         witness,
     })
 }
 
-fn path_measurements(
-    path: &ExactPath,
-    module_hops: usize,
-    call_edges: usize,
-    has_conforming_path: bool,
-    bypass_count: usize,
-) -> Vec<DetectedMeasurement> {
+fn path_measurements(values: &PathMetricValues) -> Vec<DetectedMeasurement> {
     vec![
         DetectedMeasurement::measurement(
             MetricId::FlowModuleHops,
-            module_hops,
+            values.module_hops,
             "module transitions",
         ),
-        DetectedMeasurement::measurement(MetricId::FlowCallEdges, call_edges, "call edges"),
-        DetectedMeasurement::measurement(MetricId::FlowPathSteps, path.edges.len(), "steps"),
-        DetectedMeasurement::measurement(MetricId::FlowUnresolvedEdges, 0, "edges"),
+        DetectedMeasurement::measurement(MetricId::FlowCallEdges, values.call_edges, "call edges"),
+        DetectedMeasurement::measurement(MetricId::FlowPathSteps, values.path_steps, "steps"),
+        DetectedMeasurement::measurement(
+            MetricId::FlowUnresolvedEdges,
+            values.unresolved_edges,
+            "edges",
+        ),
         DetectedMeasurement::measurement(
             MetricId::FlowPolicyConformingPaths,
-            usize::from(has_conforming_path),
+            usize::from(values.has_conforming_path),
             "paths",
         ),
-        DetectedMeasurement::measurement(MetricId::FlowPolicyBypassPaths, bypass_count, "paths"),
+        DetectedMeasurement::measurement(
+            MetricId::FlowPolicyBypassPaths,
+            values.bypass_count,
+            "paths",
+        ),
     ]
 }
 

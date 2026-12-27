@@ -1,22 +1,27 @@
 use super::*;
 
 pub(super) fn binding_name(node: Node<'_>, file: &ParsedSourceFile) -> Option<String> {
-    if node.kind() == "identifier" {
+    if node.kind() == NODE_IDENTIFIER {
         node_text(node, file)
     } else {
         None
     }
 }
 
-pub(super) fn find_node(root: Node<'_>, start: usize) -> Option<Node<'_>> {
-    if root.start_byte() == start {
+pub(super) fn find_node<'tree>(
+    root: Node<'tree>,
+    start: usize,
+    end: usize,
+    kind: &str,
+) -> Option<Node<'tree>> {
+    if root.start_byte() == start && root.end_byte() == end && root.kind() == kind {
         return Some(root);
     }
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if child.start_byte() <= start
-            && child.end_byte() >= start
-            && let Some(found) = find_node(child, start)
+            && child.end_byte() >= end
+            && let Some(found) = find_node(child, start, end, kind)
         {
             return Some(found);
         }
