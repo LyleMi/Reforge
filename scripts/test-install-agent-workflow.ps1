@@ -4,6 +4,8 @@ $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 $workflowInstaller = Join-Path $scriptDir "install-agent-workflow.ps1"
 $canonicalInstaller = Join-Path $scriptDir "install-reforge.ps1"
 $testRoot = Join-Path ([IO.Path]::GetTempPath()) "reforge-agent-workflow-test-$PID"
+$analyzeSkillRel = "skills\reforge-analyze\SKILL.md"
+$agentsDocName = "AGENTS.md"
 
 function Assert-File([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -85,28 +87,31 @@ try {
     $plugin = Join-Path $testRoot "plugin"
     & $workflowInstaller -Mode plugin -PluginDir $plugin -SkipAgent -SkipCli
     Assert-File (Join-Path $plugin ".codex-plugin\plugin.json")
-    Assert-File (Join-Path $plugin "skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $plugin $analyzeSkillRel)
     Assert-Missing (Join-Path $plugin ".codex\agents\reforge-investigator.toml")
     Assert-Contains (Join-Path $plugin ".codex-plugin\bundle.json") '"report_schema": 27'
     Assert-Contains (Join-Path $plugin ".codex-plugin\bundle.json") '"cli_version": "0\.4\.0"'
-    Assert-Contains (Join-Path $plugin "skills\reforge-analyze\SKILL.md") 'report schema `27`'
+    Assert-Contains (Join-Path $plugin $analyzeSkillRel) 'report schema `27`'
 
     # Claude Code optional plugin staging
     $claudePluginDir = Join-Path $testRoot "claude-plugin"
     & $workflowInstaller -Agent claude -PluginDir $claudePluginDir -SkipCli
     $null = Assert-ValidJson (Join-Path $claudePluginDir ".claude-plugin\plugin.json")
     $null = Assert-ValidJson (Join-Path $claudePluginDir "hooks\hooks.json")
+    Assert-File (Join-Path $claudePluginDir "hooks\stop-common.sh")
+    Assert-File (Join-Path $claudePluginDir "hooks\json-top-field.awk")
     Assert-File (Join-Path $claudePluginDir "hooks\reforge-claude-stop.sh")
-    Assert-File (Join-Path $claudePluginDir "skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $claudePluginDir $analyzeSkillRel)
 
     # Antigravity (agy) global plugin, guard, skills-only, and project-local
     $agyGlobal = Join-Path $testRoot "agy-global"
     & $workflowInstaller -Agent agy -RootDir $agyGlobal -SkipCli
     $null = Assert-ValidJson (Join-Path $agyGlobal "plugins\reforge\plugin.json")
     $null = Assert-ValidJson (Join-Path $agyGlobal "plugins\reforge\hooks.json")
+    Assert-File (Join-Path $agyGlobal "plugins\reforge\hooks\stop-common.sh")
     Assert-File (Join-Path $agyGlobal "plugins\reforge\hooks\reforge-agy-stop.sh")
-    Assert-File (Join-Path $agyGlobal "plugins\reforge\rules\AGENTS.md")
-    Assert-File (Join-Path $agyGlobal "plugins\reforge\skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $agyGlobal "plugins\reforge\rules\$agentsDocName")
+    Assert-File (Join-Path $agyGlobal "plugins\reforge\$analyzeSkillRel")
     Assert-Missing (Join-Path $agyGlobal "plugins\reforge\skills\reforge-plan")
 
     $agyGlobalGuard = Join-Path $testRoot "agy-global-guard"
@@ -117,21 +122,22 @@ try {
 
     $agySkillsOnly = Join-Path $testRoot "agy-skills-only"
     & $workflowInstaller -Agent agy -Mode skills-only -RootDir $agySkillsOnly -SkipCli
-    Assert-File (Join-Path $agySkillsOnly "skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $agySkillsOnly $analyzeSkillRel)
     Assert-Missing (Join-Path $agySkillsOnly "plugins")
 
     $agyProject = Join-Path $testRoot "agy-project"
     & $workflowInstaller -Agent agy -ProjectDir $agyProject -SkipCli
     $null = Assert-ValidJson (Join-Path $agyProject ".agents\plugins\reforge\plugin.json")
     $null = Assert-ValidJson (Join-Path $agyProject ".agents\plugins\reforge\hooks.json")
+    Assert-File (Join-Path $agyProject ".agents\plugins\reforge\hooks\stop-common.sh")
     Assert-File (Join-Path $agyProject ".agents\plugins\reforge\hooks\reforge-agy-stop.sh")
-    Assert-File (Join-Path $agyProject ".agents\plugins\reforge\rules\AGENTS.md")
-    Assert-File (Join-Path $agyProject ".agents\plugins\reforge\skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $agyProject ".agents\plugins\reforge\rules\$agentsDocName")
+    Assert-File (Join-Path $agyProject ".agents\plugins\reforge\$analyzeSkillRel")
 
     $agyProjectSkills = Join-Path $testRoot "agy-project-skills"
     & $workflowInstaller -Agent agy -Mode skills-only -ProjectDir $agyProjectSkills -SkipCli
-    Assert-File (Join-Path $agyProjectSkills "AGENTS.md")
-    Assert-File (Join-Path $agyProjectSkills ".agents\skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $agyProjectSkills $agentsDocName)
+    Assert-File (Join-Path $agyProjectSkills ".agents\$analyzeSkillRel")
     Assert-Missing (Join-Path $agyProjectSkills ".agents\plugins")
 
     # DeepSeek Harness (dsh) global + project-local without clobbering cordis.patch.yml
@@ -139,8 +145,8 @@ try {
     New-Item -ItemType Directory -Force -Path $dshGlobal | Out-Null
     Set-Content -Path (Join-Path $dshGlobal "cordis.patch.yml") -Value "# existing user patch"
     & $workflowInstaller -Agent dsh -RootDir $dshGlobal -SkipCli
-    Assert-File (Join-Path $dshGlobal "AGENTS.md")
-    Assert-File (Join-Path $dshGlobal "skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $dshGlobal $agentsDocName)
+    Assert-File (Join-Path $dshGlobal $analyzeSkillRel)
     Assert-File (Join-Path $dshGlobal "cordis.patch.reforge.yml")
     Assert-Contains (Join-Path $dshGlobal "cordis.patch.yml") "# existing user patch"
 
@@ -148,8 +154,8 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $dshProject ".dsh") | Out-Null
     Set-Content -Path (Join-Path $dshProject ".dsh\cordis.patch.yml") -Value "# existing project patch"
     & $workflowInstaller -Agent dsh -ProjectDir $dshProject -SkipCli
-    Assert-File (Join-Path $dshProject "AGENTS.md")
-    Assert-File (Join-Path $dshProject ".dsh\skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $dshProject $agentsDocName)
+    Assert-File (Join-Path $dshProject ".dsh\$analyzeSkillRel")
     Assert-File (Join-Path $dshProject ".dsh\cordis.patch.reforge.yml")
     Assert-Contains (Join-Path $dshProject ".dsh\cordis.patch.yml") "# existing project patch"
 
@@ -157,30 +163,30 @@ try {
     & $workflowInstaller -Agent all -ProjectDir $projectRoot -SkipCli
     Assert-File (Join-Path $projectRoot "CLAUDE.md")
     Assert-File (Join-Path $projectRoot "GEMINI.md")
-    Assert-File (Join-Path $projectRoot "AGENTS.md")
+    Assert-File (Join-Path $projectRoot $agentsDocName)
     Assert-File (Join-Path $projectRoot "CODEBUDDY.md")
     Assert-File (Join-Path $projectRoot ".cursor\rules\reforge.mdc")
-    Assert-File (Join-Path $projectRoot ".claude\skills\reforge-analyze\SKILL.md")
-    Assert-File (Join-Path $projectRoot ".dsh\skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $projectRoot ".claude\$analyzeSkillRel")
+    Assert-File (Join-Path $projectRoot ".dsh\$analyzeSkillRel")
     Assert-File (Join-Path $projectRoot ".dsh\cordis.patch.reforge.yml")
     Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\plugin.json")
     Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\hooks.json")
     Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\hooks\reforge-agy-stop.sh")
-    Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\rules\AGENTS.md")
-    Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\skills\reforge-analyze\SKILL.md")
-    Assert-File (Join-Path $projectRoot ".opencode\skills\reforge-analyze\SKILL.md")
-    Assert-File (Join-Path $projectRoot ".codebuddy\skills\reforge-analyze\SKILL.md")
-    Assert-File (Join-Path $projectRoot ".agents\skills\reforge-analyze\SKILL.md")
+    Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\rules\$agentsDocName")
+    Assert-File (Join-Path $projectRoot ".agents\plugins\reforge\$analyzeSkillRel")
+    Assert-File (Join-Path $projectRoot ".opencode\$analyzeSkillRel")
+    Assert-File (Join-Path $projectRoot ".codebuddy\$analyzeSkillRel")
+    Assert-File (Join-Path $projectRoot ".agents\$analyzeSkillRel")
     & $workflowInstaller -Agent all -ProjectDir $projectRoot -Force -SkipCli
 
     $globalCases = @(
-        [pscustomobject]@{ Agent = "claude"; Instruction = "CLAUDE.md"; Skills = "skills\reforge-analyze\SKILL.md" },
-        [pscustomobject]@{ Agent = "dsh"; Instruction = "AGENTS.md"; Skills = "skills\reforge-analyze\SKILL.md" },
+        [pscustomobject]@{ Agent = "claude"; Instruction = "CLAUDE.md"; Skills = $analyzeSkillRel },
+        [pscustomobject]@{ Agent = "dsh"; Instruction = $agentsDocName; Skills = $analyzeSkillRel },
         [pscustomobject]@{ Agent = "gemini"; Instruction = "GEMINI.md"; Skills = $null },
-        [pscustomobject]@{ Agent = "opencode"; Instruction = "AGENTS.md"; Skills = "skills\reforge-analyze\SKILL.md" },
-        [pscustomobject]@{ Agent = "codebuddy"; Instruction = "CODEBUDDY.md"; Skills = "skills\reforge-analyze\SKILL.md" },
+        [pscustomobject]@{ Agent = "opencode"; Instruction = $agentsDocName; Skills = $analyzeSkillRel },
+        [pscustomobject]@{ Agent = "codebuddy"; Instruction = "CODEBUDDY.md"; Skills = $analyzeSkillRel },
         [pscustomobject]@{ Agent = "cursor"; Instruction = "rules\reforge.mdc"; Skills = $null },
-        [pscustomobject]@{ Agent = "generic"; Instruction = "AGENTS.md"; Skills = "skills\reforge-analyze\SKILL.md" }
+        [pscustomobject]@{ Agent = "generic"; Instruction = $agentsDocName; Skills = $analyzeSkillRel }
     )
     foreach ($case in $globalCases) {
         $root = Join-Path $testRoot "$($case.Agent)-global-case"

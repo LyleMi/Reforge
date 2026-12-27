@@ -76,6 +76,9 @@ for required in \
     "$repo_root/.antigravity-plugin/plugin.json" \
     "$repo_root/hooks.json" \
     "$repo_root/hooks/hooks.json" \
+    "$repo_root/hooks/stop-common.sh" \
+    "$repo_root/hooks/json-top-field.awk" \
+    "$repo_root/hooks/json-escape.awk" \
     "$repo_root/hooks/reforge-agy-stop.sh" \
     "$repo_root/hooks/reforge-claude-stop.sh" \
     "$repo_root/integrations/dsh/cordis.patch.yml" \
@@ -186,7 +189,7 @@ install_skill_set() {
 
 install_instruction_file() {
     instructions=$1
-    target_agent=$2
+    agent_label=$2
     if [ -e "$instructions" ] && [ "$force" -ne 1 ]; then
         if grep -Eq "Reforge (Agent Workflow|Analysis)" "$instructions" 2>/dev/null; then
             printf 'Instructions already installed at %s\n' "$instructions"
@@ -197,10 +200,10 @@ install_instruction_file() {
     fi
     mkdir -p "$(dirname "$instructions")"
     instruction_tmp="$(dirname "$instructions")/.$(basename "$instructions").stage.$$"
-    if [ "$target_agent" = cursor ]; then
+    if [ "$agent_label" = cursor ]; then
         write_cursor_rule "$instruction_tmp"
     else
-        write_agent_instructions "$instruction_tmp" "$target_agent"
+        write_agent_instructions "$instruction_tmp" "$agent_label"
     fi
     mv "$instruction_tmp" "$instructions"
     printf 'Installed %s\n' "$instructions"
@@ -223,12 +226,21 @@ install_dsh_hook_example() {
     printf 'Installed %s\n' "$target_file"
 }
 
+copy_stop_hook_helpers() {
+    dest_hooks=$1
+    cp "$repo_root/hooks/stop-common.sh" "$dest_hooks/stop-common.sh"
+    cp "$repo_root/hooks/json-top-field.awk" "$dest_hooks/json-top-field.awk"
+    cp "$repo_root/hooks/json-escape.awk" "$dest_hooks/json-escape.awk"
+    chmod +x "$dest_hooks/stop-common.sh"
+}
+
 install_agy_plugin() {
     target_plugin_dir=$1
     stage_source=$(mktemp -d)
     mkdir -p "$stage_source/hooks" "$stage_source/rules" "$stage_source/skills"
     cp "$repo_root/.antigravity-plugin/plugin.json" "$stage_source/plugin.json"
     cp "$repo_root/hooks.json" "$stage_source/hooks.json"
+    copy_stop_hook_helpers "$stage_source/hooks"
     cp "$repo_root/hooks/reforge-agy-stop.sh" "$stage_source/hooks/reforge-agy-stop.sh"
     chmod +x "$stage_source/hooks/reforge-agy-stop.sh"
     write_agent_instructions "$stage_source/rules/AGENTS.md" agy
@@ -245,6 +257,7 @@ install_claude_plugin() {
     mkdir -p "$stage_source/.claude-plugin" "$stage_source/hooks" "$stage_source/skills"
     cp "$repo_root/.claude-plugin/plugin.json" "$stage_source/.claude-plugin/plugin.json"
     cp "$repo_root/hooks/hooks.json" "$stage_source/hooks/hooks.json"
+    copy_stop_hook_helpers "$stage_source/hooks"
     cp "$repo_root/hooks/reforge-claude-stop.sh" "$stage_source/hooks/reforge-claude-stop.sh"
     chmod +x "$stage_source/hooks/reforge-claude-stop.sh"
     for skill in $(selected_skills); do
@@ -254,8 +267,22 @@ install_claude_plugin() {
     rm -rf "$stage_source"
 }
 
+default_global_agent_base() {
+    home_dir=${HOME:?HOME is required}
+    case "$1" in
+        claude) printf '%s\n' "${CLAUDE_HOME:-$home_dir/.claude}" ;;
+        agy) printf '%s\n' "${AGY_CONFIG_HOME:-$home_dir/.gemini/config}" ;;
+        dsh) printf '%s\n' "${DSH_HOME:-$home_dir/.dsh}" ;;
+        gemini) printf '%s\n' "$home_dir/.gemini" ;;
+        opencode) printf '%s\n' "${XDG_CONFIG_HOME:-$home_dir/.config}/opencode" ;;
+        codebuddy) printf '%s\n' "$home_dir/.codebuddy" ;;
+        cursor) printf '%s\n' "$home_dir/.cursor" ;;
+        generic) printf '%s\n' "$home_dir/.agents" ;;
+        codex) printf '%s\n' "$codex_root" ;;
+    esac
+}
+
 portable_agent_base() {
-    target_agent=$1
     if [ -n "$project_dir" ]; then
         printf '%s\n' "$project_dir"
         return
@@ -264,24 +291,12 @@ portable_agent_base() {
         printf '%s\n' "$root_dir"
         return
     fi
-
-    case "$target_agent" in
-        claude) printf '%s\n' "${CLAUDE_HOME:-${HOME:?HOME is required}/.claude}" ;;
-        agy) printf '%s\n' "${AGY_CONFIG_HOME:-${HOME:?HOME is required}/.gemini/config}" ;;
-        dsh) printf '%s\n' "${DSH_HOME:-${HOME:?HOME is required}/.dsh}" ;;
-        gemini) printf '%s\n' "${HOME:?HOME is required}/.gemini" ;;
-        opencode) printf '%s\n' "${XDG_CONFIG_HOME:-${HOME:?HOME is required}/.config}/opencode" ;;
-        codebuddy) printf '%s\n' "${HOME:?HOME is required}/.codebuddy" ;;
-        cursor) printf '%s\n' "${HOME:?HOME is required}/.cursor" ;;
-        generic) printf '%s\n' "${HOME:?HOME is required}/.agents" ;;
-        codex) printf '%s\n' "$codex_root" ;;
-    esac
+    default_global_agent_base "$1"
 }
 
 portable_agent_instruction_path() {
-    target_agent=$1
     base=$2
-    case "$target_agent" in
+    case "$1" in
         claude) printf '%s\n' "$base/CLAUDE.md" ;;
         gemini) printf '%s\n' "$base/GEMINI.md" ;;
         dsh|opencode|generic|codex) printf '%s\n' "$base/AGENTS.md" ;;
@@ -340,27 +355,27 @@ install_agy_agent() {
 }
 
 install_portable_agent() {
-    target_agent=$1
+    selected=$1
     allow_explicit=${2:-0}
 
-    if [ "$target_agent" = agy ]; then
+    if [ "$selected" = agy ]; then
         install_agy_agent "$allow_explicit"
         return
     fi
 
-    if [ "$target_agent" = claude ] && [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_plugin_dir" ] && [ -z "$project_dir" ] && [ "$mode" = plugin ]; then
+    if [ "$selected" = claude ] && [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_plugin_dir" ] && [ -z "$project_dir" ] && [ "$mode" = plugin ]; then
         install_claude_plugin "$explicit_plugin_dir"
         return
     fi
 
-    base=$(portable_agent_base "$target_agent")
-    instructions=$(portable_agent_instruction_path "$target_agent" "$base")
-    skills=$(portable_agent_skills_path "$target_agent" "$base")
+    base=$(portable_agent_base "$selected")
+    instructions=$(portable_agent_instruction_path "$selected" "$base")
+    skills=$(portable_agent_skills_path "$selected" "$base")
 
-    install_instruction_file "$instructions" "$target_agent"
+    install_instruction_file "$instructions" "$selected"
     [ -z "$skills" ] || install_skill_set "$skills"
 
-    if [ "$target_agent" = dsh ]; then
+    if [ "$selected" = dsh ]; then
         if [ -n "$project_dir" ]; then
             install_dsh_hook_example "$project_dir/.dsh/cordis.patch.reforge.yml"
         else

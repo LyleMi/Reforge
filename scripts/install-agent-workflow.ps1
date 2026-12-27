@@ -48,10 +48,13 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 $explicitPluginDir = $PluginDir
 $explicitSkillsDir = $SkillsDir
+$skillsDirName = "skills"
+$agentsDocName = "AGENTS.md"
+$analyzeSkillRel = Join-Path $skillsDirName "reforge-analyze\SKILL.md"
 $codexRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } elseif ($HOME) { Join-Path $HOME ".codex" } else { throw "Cannot infer Codex home" }
 if ($RootDir) { $codexRoot = $RootDir }
 if (-not $PluginDir) { $PluginDir = Join-Path $codexRoot "plugins\reforge" }
-if (-not $SkillsDir) { $SkillsDir = Join-Path $codexRoot "skills" }
+if (-not $SkillsDir) { $SkillsDir = Join-Path $codexRoot $skillsDirName }
 if (-not $AgentDir) { $AgentDir = Join-Path $codexRoot "agents" }
 
 foreach ($required in @(
@@ -61,10 +64,13 @@ foreach ($required in @(
     ".antigravity-plugin\plugin.json",
     "hooks.json",
     "hooks\hooks.json",
+    "hooks\stop-common.sh",
+    "hooks\json-top-field.awk",
+    "hooks\json-escape.awk",
     "hooks\reforge-agy-stop.sh",
     "hooks\reforge-claude-stop.sh",
     "integrations\dsh\cordis.patch.yml",
-    "skills\reforge-analyze\SKILL.md"
+    $analyzeSkillRel
 )) {
     if (-not (Test-Path (Join-Path $repoRoot $required))) {
         throw "Missing workflow source: $required"
@@ -189,15 +195,22 @@ function Install-DshHookExample([string]$TargetFile) {
     Write-Host "Installed $TargetFile"
 }
 
+function Copy-StopHookHelpers([string]$HooksDestDir) {
+    foreach ($helper in @("stop-common.sh", "json-top-field.awk", "json-escape.awk")) {
+        Copy-Item (Join-Path $repoRoot "hooks\$helper") (Join-Path $HooksDestDir $helper)
+    }
+}
+
 function Install-AgyPlugin([string]$TargetPluginDir) {
     $stageSource = Join-Path ([IO.Path]::GetTempPath()) ("reforge-agy-plugin-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource "hooks"), (Join-Path $stageSource "rules"), (Join-Path $stageSource "skills") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource "hooks"), (Join-Path $stageSource "rules"), (Join-Path $stageSource $skillsDirName) | Out-Null
     Copy-Item (Join-Path $repoRoot ".antigravity-plugin\plugin.json") (Join-Path $stageSource "plugin.json")
     Copy-Item (Join-Path $repoRoot "hooks.json") (Join-Path $stageSource "hooks.json")
+    Copy-StopHookHelpers (Join-Path $stageSource "hooks")
     Copy-Item (Join-Path $repoRoot "hooks\reforge-agy-stop.sh") (Join-Path $stageSource "hooks\reforge-agy-stop.sh")
-    Write-AgentInstructions (Join-Path $stageSource "rules\AGENTS.md") "agy"
+    Write-AgentInstructions (Join-Path $stageSource "rules\$agentsDocName") "agy"
     foreach ($name in (Get-SelectedSkills)) {
-        Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "skills\$name") -Recurse
+        Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "$skillsDirName\$name") -Recurse
     }
     try {
         Install-DirectoryAtomic $stageSource $TargetPluginDir
@@ -208,12 +221,13 @@ function Install-AgyPlugin([string]$TargetPluginDir) {
 
 function Install-ClaudePlugin([string]$TargetPluginDir) {
     $stageSource = Join-Path ([IO.Path]::GetTempPath()) ("reforge-claude-plugin-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".claude-plugin"), (Join-Path $stageSource "hooks"), (Join-Path $stageSource "skills") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".claude-plugin"), (Join-Path $stageSource "hooks"), (Join-Path $stageSource $skillsDirName) | Out-Null
     Copy-Item (Join-Path $repoRoot ".claude-plugin\plugin.json") (Join-Path $stageSource ".claude-plugin\plugin.json")
     Copy-Item (Join-Path $repoRoot "hooks\hooks.json") (Join-Path $stageSource "hooks\hooks.json")
+    Copy-StopHookHelpers (Join-Path $stageSource "hooks")
     Copy-Item (Join-Path $repoRoot "hooks\reforge-claude-stop.sh") (Join-Path $stageSource "hooks\reforge-claude-stop.sh")
     foreach ($name in (Get-SelectedSkills)) {
-        Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "skills\$name") -Recurse
+        Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "$skillsDirName\$name") -Recurse
     }
     try {
         Install-DirectoryAtomic $stageSource $TargetPluginDir
@@ -223,52 +237,59 @@ function Install-ClaudePlugin([string]$TargetPluginDir) {
 }
 
 function Get-PortableAgentBase([string]$TargetAgent, [bool]$UseRootOverride = $true) {
-    if ($ProjectDir) {
-        return $ProjectDir
-    }
-    if ($UseRootOverride -and $RootDir) {
-        return $RootDir
-    }
+    if ($ProjectDir) { return $ProjectDir }
+    if ($UseRootOverride -and $RootDir) { return $RootDir }
 
-    switch ($TargetAgent) {
-        "claude" { if ($env:CLAUDE_HOME) { $env:CLAUDE_HOME } else { Join-Path $HOME ".claude" } }
-        "agy" { if ($env:AGY_CONFIG_HOME) { $env:AGY_CONFIG_HOME } else { Join-Path $HOME ".gemini\config" } }
-        "dsh" { if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $HOME ".dsh" } }
-        "gemini" { Join-Path $HOME ".gemini" }
-        "opencode" { if ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME "opencode" } else { Join-Path $HOME ".config\opencode" } }
-        "codebuddy" { Join-Path $HOME ".codebuddy" }
-        "cursor" { Join-Path $HOME ".cursor" }
-        "generic" { Join-Path $HOME ".agents" }
-        "codex" { if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME ".codex" } }
+    $envOverrides = @{
+        claude = $env:CLAUDE_HOME
+        agy    = $env:AGY_CONFIG_HOME
+        dsh    = $env:DSH_HOME
+        codex  = $env:CODEX_HOME
     }
+    if ($envOverrides[$TargetAgent]) { return $envOverrides[$TargetAgent] }
+    if ($TargetAgent -eq "opencode" -and $env:XDG_CONFIG_HOME) {
+        return (Join-Path $env:XDG_CONFIG_HOME "opencode")
+    }
+    $defaultSubdirs = @{
+        claude    = ".claude"
+        agy       = ".gemini\config"
+        dsh       = ".dsh"
+        gemini    = ".gemini"
+        opencode  = ".config\opencode"
+        codebuddy = ".codebuddy"
+        cursor    = ".cursor"
+        generic   = ".agents"
+        codex     = ".codex"
+    }
+    return (Join-Path $HOME $defaultSubdirs[$TargetAgent])
 }
 
 function Get-PortableAgentLayout([string]$TargetAgent, [string]$Base) {
     $scope = if ($ProjectDir) { "project" } else { "global" }
     $instructionPaths = @{
-        "claude" = "CLAUDE.md"
-        "dsh" = "AGENTS.md"
-        "gemini" = "GEMINI.md"
-        "opencode" = "AGENTS.md"
-        "codebuddy" = "CODEBUDDY.md"
-        "cursor|global" = "rules\reforge.mdc"
+        "claude"         = "CLAUDE.md"
+        "dsh"            = $agentsDocName
+        "gemini"         = "GEMINI.md"
+        "opencode"       = $agentsDocName
+        "codebuddy"      = "CODEBUDDY.md"
+        "cursor|global"  = "rules\reforge.mdc"
         "cursor|project" = ".cursor\rules\reforge.mdc"
-        "generic" = "AGENTS.md"
-        "codex" = "AGENTS.md"
+        "generic"        = $agentsDocName
+        "codex"          = $agentsDocName
     }
     $skillPaths = @{
-        "claude|global" = "skills"
-        "claude|project" = ".claude\skills"
-        "dsh|global" = "skills"
-        "dsh|project" = ".dsh\skills"
-        "opencode|global" = "skills"
-        "opencode|project" = ".opencode\skills"
-        "codebuddy|global" = "skills"
-        "codebuddy|project" = ".codebuddy\skills"
-        "generic|global" = "skills"
-        "generic|project" = ".agents\skills"
-        "codex|global" = "skills"
-        "codex|project" = ".agents\skills"
+        "claude|global"     = $skillsDirName
+        "claude|project"    = ".claude\$skillsDirName"
+        "dsh|global"        = $skillsDirName
+        "dsh|project"       = ".dsh\$skillsDirName"
+        "opencode|global"   = $skillsDirName
+        "opencode|project"  = ".opencode\$skillsDirName"
+        "codebuddy|global"  = $skillsDirName
+        "codebuddy|project" = ".codebuddy\$skillsDirName"
+        "generic|global"    = $skillsDirName
+        "generic|project"   = ".agents\$skillsDirName"
+        "codex|global"      = $skillsDirName
+        "codex|project"     = ".agents\$skillsDirName"
     }
     $instructionKey = if ($TargetAgent -eq "cursor") { "$TargetAgent|$scope" } else { $TargetAgent }
     $skillKey = "$TargetAgent|$scope"
@@ -284,8 +305,8 @@ function Install-AgyAgent([bool]$AllowExplicit) {
         if ($Mode -eq "plugin") {
             Install-AgyPlugin (Join-Path $ProjectDir ".agents\plugins\reforge")
         } else {
-            Install-InstructionFile (Join-Path $ProjectDir "AGENTS.md") "agy"
-            Install-SkillSet (Join-Path $ProjectDir ".agents\skills")
+            Install-InstructionFile (Join-Path $ProjectDir $agentsDocName) "agy"
+            Install-SkillSet (Join-Path $ProjectDir ".agents\$skillsDirName")
         }
         return
     }
@@ -294,7 +315,7 @@ function Install-AgyAgent([bool]$AllowExplicit) {
         $targetPlugin = if ($AllowExplicit -and $explicitPluginDir) { $explicitPluginDir } else { Join-Path $base "plugins\reforge" }
         Install-AgyPlugin $targetPlugin
     } else {
-        $targetSkills = if ($AllowExplicit -and $explicitSkillsDir) { $explicitSkillsDir } else { Join-Path $base "skills" }
+        $targetSkills = if ($AllowExplicit -and $explicitSkillsDir) { $explicitSkillsDir } else { Join-Path $base $skillsDirName }
         Install-SkillSet $targetSkills
     }
 }
@@ -333,10 +354,10 @@ if ($Agent -eq "all") {
 } else {
 if ($Mode -eq "plugin") {
     $stageSource = Join-Path ([IO.Path]::GetTempPath()) "reforge-plugin-source-$PID"
-    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".codex-plugin"),(Join-Path $stageSource "skills"),(Join-Path $stageSource ".codex\agents") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".codex-plugin"),(Join-Path $stageSource $skillsDirName),(Join-Path $stageSource ".codex\agents") | Out-Null
     Copy-Item (Join-Path $repoRoot ".codex-plugin\plugin.json") (Join-Path $stageSource ".codex-plugin\plugin.json")
     Copy-Item (Join-Path $repoRoot ".codex-plugin\bundle.json") (Join-Path $stageSource ".codex-plugin\bundle.json")
-    foreach ($name in (Get-SelectedSkills)) { Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "skills\$name") -Recurse }
+    foreach ($name in (Get-SelectedSkills)) { Copy-Item (Get-SkillSource $name) (Join-Path $stageSource "$skillsDirName\$name") -Recurse }
     if (-not $SkipAgent) { Copy-Item (Join-Path $repoRoot "tools\reforge-workflow\agents\reforge-investigator.toml") (Join-Path $stageSource ".codex\agents\") }
     try { Install-DirectoryAtomic $stageSource $PluginDir } finally { if (Test-Path $stageSource) { Remove-Item $stageSource -Recurse -Force } }
 } else {

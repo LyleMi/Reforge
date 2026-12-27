@@ -92,5 +92,5 @@ try {
         Write-Output ('[Environment]::SetEnvironmentVariable("Path", "{0};" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")' -f $BinDir)
     }
 } finally {
-    if (Test-Path $tempRoot) { Remove-Item -Recurse -Force $tempRoot }
+    if (Test-Path $tempRoot) { Remove-Item -Recurse -Force $tempRoot -ErrorAction SilentlyContinue }
 }

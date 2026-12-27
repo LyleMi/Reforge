@@ -3,6 +3,11 @@ set -euo pipefail
 
 repo_root="$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)"
 action_script="${repo_root}/scripts/action-run.sh"
+MODE_CHECK="check"
+MODE_ANALYZE="analyze"
+ANALYSIS_CODEBASE="codebase"
+BOOL_TRUE="true"
+BOOL_FALSE="false"
 
 find_reforge_binary() {
     if [ -n "${REFORGE_TEST_BINARY:-}" ] && [ -x "$REFORGE_TEST_BINARY" ]; then
@@ -10,9 +15,7 @@ find_reforge_binary() {
         return 0
     fi
     local candidate
-    for candidate in \
-        "${repo_root}/target/debug/reforge" \
-        "${repo_root}/target/release/reforge"; do
+    for candidate in "${repo_root}/target/debug/reforge" "${repo_root}/target/release/reforge"; do
         if [ -x "$candidate" ]; then
             printf '%s' "$candidate"
             return 0
@@ -72,13 +75,53 @@ run_action_case() {
         export RUNNER_TEMP="${case_dir}/runner-temp"
         export GITHUB_OUTPUT="$LAST_OUTPUT_FILE"
         export GITHUB_STEP_SUMMARY="$LAST_SUMMARY_FILE"
-        for kv in "$@"; do
-            export "$kv"
-        done
+        for kv in "$@"; do export "$kv"; done
         "${BASH:-bash}" "$action_script"
     ) >"$LAST_LOG_FILE" 2>&1
     LAST_EXIT_CODE=$?
     set -e
+}
+
+run_local_case() {
+    local case_name="$1"
+    shift
+    run_action_case "$case_name" INPUT_BINARY_PATH="$reforge_bin" INPUT_STEP_SUMMARY="true" "$@"
+}
+
+run_check_case() {
+    local case_name="$1"
+    shift
+    run_local_case "$case_name" INPUT_MODE="check" INPUT_PATH="$git_repo" "$@"
+}
+
+run_analyze_case() {
+    local case_name="$1"
+    shift
+    run_local_case "$case_name" INPUT_MODE="analyze" INPUT_PATH="$analyze_repo" "$@"
+}
+
+assert_exit_zero() {
+    [ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "$1. Log: $(cat "$LAST_LOG_FILE")"
+}
+
+assert_exit_nonzero() {
+    [ "$LAST_EXIT_CODE" -ne 0 ] || fail_assert "$1"
+}
+
+assert_summary_has() {
+    grep -Fq "$1" "$LAST_SUMMARY_FILE" || fail_assert "$2"
+}
+
+assert_output_eq() {
+    [ "$(read_output_key "$LAST_OUTPUT_FILE" "$1")" = "$2" ] || fail_assert "$3"
+}
+
+assert_raw_exit_nonzero() {
+    [ "$(read_output_key "$LAST_OUTPUT_FILE" "exit-code")" != "0" ] || fail_assert "$1"
+}
+
+git_in_fixture() {
+    git -C "$git_repo" "$@"
 }
 
 # ---------- Fixture 1: analyze workspace with deterministic large_file finding ----------
@@ -123,197 +166,141 @@ PY
 out_json="${test_root}/out/report.json"
 out_sarif="${test_root}/out/report.sarif"
 out_html="${test_root}/out/report.html"
-run_action_case "analyze-full" \
-    INPUT_MODE="analyze" \
-    INPUT_PATH="$analyze_repo" \
-    INPUT_ANALYSIS="codebase" \
+run_analyze_case "analyze-full" \
+    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
     INPUT_JSON_FILE="$out_json" \
     INPUT_SARIF_FILE="$out_sarif" \
     INPUT_HTML_FILE="$out_html" \
-    INPUT_EXTRA_ARGS="--ignore-path 'nonexistent dir/*' --ignore-path \"\$(echo_not_eval)\"" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
+    INPUT_EXTRA_ARGS="--ignore-path 'nonexistent dir/*' --ignore-path \"\$(echo_not_eval)\""
 
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "analyze-full should exit 0. Log: $(cat "$LAST_LOG_FILE")"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "exit-code")" = "0" ] || fail_assert "analyze-full exit-code mismatch"
+assert_exit_zero "analyze-full should exit 0"
+assert_output_eq "exit-code" "0" "analyze-full exit-code mismatch"
 findings_cnt="$(read_output_key "$LAST_OUTPUT_FILE" "findings-count")"
 [ "${findings_cnt:-0}" -ge 1 ] || fail_assert "analyze-full should report >= 1 finding, got '${findings_cnt}'"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "json-file")" = "$out_json" ] || fail_assert "analyze-full json-file output mismatch"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "sarif-file")" = "$out_sarif" ] || fail_assert "analyze-full sarif-file output mismatch"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "html-file")" = "$out_html" ] || fail_assert "analyze-full html-file output mismatch"
+assert_output_eq "json-file" "$out_json" "analyze-full json-file output mismatch"
+assert_output_eq "sarif-file" "$out_sarif" "analyze-full sarif-file output mismatch"
+assert_output_eq "html-file" "$out_html" "analyze-full html-file output mismatch"
 [ -s "$out_json" ] && [ -s "$out_sarif" ] && [ -s "$out_html" ] || fail_assert "analyze-full missing output files"
 grep -q '"schema_version": 27' "$out_json" || fail_assert "JSON report must be schema 27"
 grep -q '"version": "2.1.0"' "$out_sarif" || fail_assert "SARIF report must be 2.1.0"
 grep -q 'reforge-report-data' "$out_html" || fail_assert "HTML report must embed payload"
-grep -Fq '## Reforge (`analyze`)' "$LAST_SUMMARY_FILE" || fail_assert "Step summary missing analyze heading"
-grep -Fq '### Coverage receipts' "$LAST_SUMMARY_FILE" || fail_assert "Step summary missing coverage receipts"
-grep -Fq 'reforge.codebase.large_file' "$LAST_SUMMARY_FILE" || fail_assert "Step summary missing large_file finding"
+assert_summary_has '## Reforge (`analyze`)' "Step summary missing analyze heading"
+assert_summary_has '### Coverage receipts' "Step summary missing coverage receipts"
+assert_summary_has 'reforge.codebase.large_file' "Step summary missing large_file finding"
 printf '%s\n' '[PASS] Case 1: analyze mode with JSON, SARIF, HTML, step summary, and safe quoting'
 
 # Case 2: analyze mode with failing gate (blocking vs advisory)
 gate_sarif="${test_root}/out/gate.sarif"
-run_action_case "analyze-gate-fail" \
-    INPUT_MODE="analyze" \
-    INPUT_PATH="$analyze_repo" \
-    INPUT_ANALYSIS="codebase" \
+run_analyze_case "analyze-gate-fail" \
+    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
     INPUT_GATE="all" \
     INPUT_GATE_RULES="reforge.codebase.large_file" \
     INPUT_SARIF_FILE="$gate_sarif" \
-    INPUT_ADVISORY="false" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
+    INPUT_ADVISORY="$BOOL_FALSE"
 
-[ "$LAST_EXIT_CODE" -ne 0 ] || fail_assert "analyze-gate-fail should exit non-zero"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "exit-code")" != "0" ] || fail_assert "analyze-gate-fail output exit-code should be non-zero"
+assert_exit_nonzero "analyze-gate-fail should exit non-zero"
+assert_raw_exit_nonzero "analyze-gate-fail output exit-code should be non-zero"
 [ -s "$gate_sarif" ] || fail_assert "SARIF should still be emitted on gate failure"
-grep -Fq '`FAIL`' "$LAST_SUMMARY_FILE" || fail_assert "Step summary should report FAIL"
+assert_summary_has '`FAIL`' "Step summary should report FAIL"
 
-run_action_case "analyze-gate-advisory" \
-    INPUT_MODE="analyze" \
-    INPUT_PATH="$analyze_repo" \
-    INPUT_ANALYSIS="codebase" \
+run_analyze_case "analyze-gate-advisory" \
+    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
     INPUT_GATE="all" \
     INPUT_GATE_RULES="reforge.codebase.large_file" \
-    INPUT_ADVISORY="true" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
+    INPUT_ADVISORY="true"
 
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "analyze-gate-advisory should exit 0. Log: $(cat "$LAST_LOG_FILE")"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "exit-code")" != "0" ] || fail_assert "analyze-gate-advisory should preserve raw non-zero exit-code"
-grep -Fq 'FAIL (advisory)' "$LAST_SUMMARY_FILE" || fail_assert "Step summary should report FAIL (advisory)"
+assert_exit_zero "analyze-gate-advisory should exit 0"
+assert_raw_exit_nonzero "analyze-gate-advisory should preserve raw non-zero exit-code"
+assert_summary_has 'FAIL (advisory)' "Step summary should report FAIL (advisory)"
 printf '%s\n' '[PASS] Case 2: analyze gate failure and advisory mode'
 
 # Case 3: analyze mode with analysis=both and default temp JSON
-run_action_case "analyze-both" \
-    INPUT_MODE="analyze" \
-    INPUT_PATH="$analyze_repo" \
-    INPUT_ANALYSIS="both" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
+run_analyze_case "analyze-both" INPUT_ANALYSIS="both"
 
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "analyze-both should exit 0. Log: $(cat "$LAST_LOG_FILE")"
+assert_exit_zero "analyze-both should exit 0"
 default_json="$(read_output_key "$LAST_OUTPUT_FILE" "json-file")"
 [ -s "$default_json" ] || fail_assert "Default temp json-file should exist"
-grep -Fq '`codebase`' "$LAST_SUMMARY_FILE" && grep -Fq '`dataflow`' "$LAST_SUMMARY_FILE" \
-    || fail_assert "Step summary should list both codebase and dataflow coverage receipts"
+assert_summary_has '`codebase`' "Step summary missing codebase coverage"
+assert_summary_has '`dataflow`' "Step summary missing dataflow coverage"
 printf '%s\n' '[PASS] Case 3: analyze both (codebase + dataflow) with default temp JSON'
 
 # ---------- Fixture 2: temp git repo for check mode ----------
 git_repo="${test_root}/check-git-repo"
 mkdir -p "${git_repo}/src"
-git -C "$git_repo" init -q
-git -C "$git_repo" config user.email "ci@example.com"
-git -C "$git_repo" config user.name "Reforge CI"
+git_in_fixture init -q
+git_in_fixture config user.email "ci@example.com"
+git_in_fixture config user.name "Reforge CI"
 cp "${analyze_repo}/reforge.toml" "${git_repo}/reforge.toml"
 printf 'def ok(x):\n    return x + 1\n' > "${git_repo}/src/clean.py"
-git -C "$git_repo" add .
-git -C "$git_repo" commit -q -m "initial clean commit"
-base_sha="$(git -C "$git_repo" rev-parse HEAD)"
+git_in_fixture add .
+git_in_fixture commit -q -m "initial clean commit"
+base_sha="$(git_in_fixture show -s --format=%H HEAD)"
 
 # Case 4: check mode on clean git repo
-run_action_case "check-clean" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
-
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "check-clean should exit 0. Log: $(cat "$LAST_LOG_FILE")"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "findings-count")" = "0" ] || fail_assert "check-clean should have 0 findings"
-grep -Fq '`PASS`' "$LAST_SUMMARY_FILE" || fail_assert "check-clean summary should report PASS"
+run_check_case "check-clean"
+assert_exit_zero "check-clean should exit 0"
+assert_output_eq "findings-count" "0" "check-clean should have 0 findings"
+assert_summary_has '`PASS`' "check-clean summary should report PASS"
 printf '%s\n' '[PASS] Case 4: check mode on clean git repo'
 
 # Case 5: check mode on dirty working-tree change (blocking + advisory)
 cp "${analyze_repo}/src/big.py" "${git_repo}/src/dirty.py"
-run_action_case "check-dirty-fail" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
-    INPUT_ADVISORY="false" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
-
-[ "$LAST_EXIT_CODE" -ne 0 ] || fail_assert "check-dirty-fail should fail on dirty oversized file"
+run_check_case "check-dirty-fail" INPUT_ADVISORY="$BOOL_FALSE"
+assert_exit_nonzero "check-dirty-fail should fail on dirty oversized file"
 [ "$(read_output_key "$LAST_OUTPUT_FILE" "findings-count")" -ge 1 ] || fail_assert "check-dirty-fail should report >= 1 finding"
-grep -Fq 'reforge.codebase.large_file' "$LAST_SUMMARY_FILE" || fail_assert "check-dirty-fail summary missing rule"
-grep -Fq 'src/dirty.py' "$LAST_SUMMARY_FILE" || fail_assert "check-dirty-fail summary missing file location"
+assert_summary_has 'reforge.codebase.large_file' "check-dirty-fail summary missing rule"
+assert_summary_has 'src/dirty.py' "check-dirty-fail summary missing file location"
 
-run_action_case "check-dirty-advisory" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
-    INPUT_ADVISORY="true" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
-
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "check-dirty-advisory should exit 0. Log: $(cat "$LAST_LOG_FILE")"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "exit-code")" != "0" ] || fail_assert "check-dirty-advisory should preserve raw non-zero exit-code"
-grep -Fq 'FAIL (advisory)' "$LAST_SUMMARY_FILE" || fail_assert "check-dirty-advisory summary missing FAIL (advisory)"
+run_check_case "check-dirty-advisory" INPUT_ADVISORY="true"
+assert_exit_zero "check-dirty-advisory should exit 0"
+assert_raw_exit_nonzero "check-dirty-advisory should preserve raw non-zero exit-code"
+assert_summary_has 'FAIL (advisory)' "check-dirty-advisory summary missing FAIL (advisory)"
 rm -f "${git_repo}/src/dirty.py"
 printf '%s\n' '[PASS] Case 5: check mode on dirty working-tree change (blocking + advisory)'
 
 # Case 6: check mode anti-gaming config_tampering guard + allow-config-changes
 sed 's/max-file-lines = 10/max-file-lines = 999/' "${analyze_repo}/reforge.toml" > "${git_repo}/reforge.toml"
-run_action_case "check-config-tamper" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
-    INPUT_ALLOW_CONFIG_CHANGES="false" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
+run_check_case "check-config-tamper" INPUT_ALLOW_CONFIG_CHANGES="$BOOL_FALSE"
+assert_exit_nonzero "check-config-tamper should block weakening reforge.toml"
+assert_summary_has 'reforge.anti_gaming.config_tampering' "check-config-tamper should report config_tampering"
 
-[ "$LAST_EXIT_CODE" -ne 0 ] || fail_assert "check-config-tamper should block weakening reforge.toml"
-grep -Fq 'reforge.anti_gaming.config_tampering' "$LAST_SUMMARY_FILE" || fail_assert "check-config-tamper should report config_tampering"
-
-run_action_case "check-config-allow" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
-    INPUT_ALLOW_CONFIG_CHANGES="true" \
-    INPUT_BINARY_PATH="$reforge_bin" \
-    INPUT_STEP_SUMMARY="true"
-
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "check-config-allow should pass. Log: $(cat "$LAST_LOG_FILE")"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "findings-count")" = "0" ] || fail_assert "check-config-allow should report 0 findings"
+run_check_case "check-config-allow" INPUT_ALLOW_CONFIG_CHANGES="true"
+assert_exit_zero "check-config-allow should pass"
+assert_output_eq "findings-count" "0" "check-config-allow should report 0 findings"
 cp "${analyze_repo}/reforge.toml" "${git_repo}/reforge.toml"
 printf '%s\n' '[PASS] Case 6: check mode anti-gaming config_tampering guard and allow-config-changes'
 
 # Case 7: check mode PR auto-diff (<base_sha>...HEAD) and shallow-clone graceful fallback
 cp "${analyze_repo}/src/big.py" "${git_repo}/src/pr_change.py"
-git -C "$git_repo" add src/pr_change.py
-git -C "$git_repo" commit -q -m "add oversized pr file"
+git_in_fixture add src/pr_change.py
+git_in_fixture commit -q -m "add oversized pr file"
 
-run_action_case "check-pr-autodiff" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
+run_check_case "check-pr-autodiff" \
     INPUT_ADVISORY="true" \
-    INPUT_BINARY_PATH="$reforge_bin" \
     GITHUB_EVENT_NAME="pull_request" \
-    REFORGE_PR_BASE_SHA="$base_sha" \
-    INPUT_STEP_SUMMARY="true"
+    REFORGE_PR_BASE_SHA="$base_sha"
 
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "check-pr-autodiff (advisory) should exit 0. Log: $(cat "$LAST_LOG_FILE")"
-[ "$(read_output_key "$LAST_OUTPUT_FILE" "exit-code")" != "0" ] || fail_assert "check-pr-autodiff should detect finding in PR diff"
+assert_exit_zero "check-pr-autodiff (advisory) should exit 0"
+assert_raw_exit_nonzero "check-pr-autodiff should detect finding in PR diff"
 pr_json_file="$(read_output_key "$LAST_OUTPUT_FILE" "json-file")"
 grep -Fq "\"diff:${base_sha}...HEAD\"" "$pr_json_file" || fail_assert "PR auto-diff scope mismatch"
 
-run_action_case "check-pr-shallow-fallback" \
-    INPUT_MODE="check" \
-    INPUT_PATH="$git_repo" \
-    INPUT_BINARY_PATH="$reforge_bin" \
+run_check_case "check-pr-shallow-fallback" \
     GITHUB_EVENT_NAME="pull_request" \
-    REFORGE_PR_BASE_SHA="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" \
-    INPUT_STEP_SUMMARY="true"
+    REFORGE_PR_BASE_SHA="deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 
-[ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "check-pr-shallow-fallback should gracefully fall back on clean tree. Log: $(cat "$LAST_LOG_FILE")"
+assert_exit_zero "check-pr-shallow-fallback should gracefully fall back on clean tree"
 grep -Fq '::warning::' "$LAST_LOG_FILE" || fail_assert "check-pr-shallow-fallback should emit warning"
 printf '%s\n' '[PASS] Case 7: check mode PR auto-diff and shallow-clone fallback'
 
 # Case 8: verified offline release download + tampered SHA256SUMS rejection
-os_name="$(uname -s)"
-arch_name="$(uname -m)"
 platform=""
 architecture=""
-case "$os_name" in
+case "$(uname -s)" in
     Linux) platform="linux" ;;
     Darwin) platform="macos" ;;
 esac
-case "$arch_name" in
+case "$(uname -m)" in
     x86_64|amd64) architecture="x86_64" ;;
     arm64|aarch64) architecture="aarch64" ;;
 esac
@@ -334,25 +321,25 @@ if [ -n "$platform" ] && [ -n "$architecture" ]; then
     printf '%s  %s\n' "$checksum" "$asset" > "${release_dir}/SHA256SUMS"
 
     run_action_case "download-verified" \
-        INPUT_MODE="check" \
+        INPUT_MODE="$MODE_CHECK" \
         INPUT_PATH="$git_repo" \
         INPUT_VERSION="$release_tag" \
         INPUT_RELEASE_BASE_URL="file://${test_root}/releases" \
-        INPUT_STEP_SUMMARY="false"
+        INPUT_STEP_SUMMARY="$BOOL_FALSE"
 
-    [ "$LAST_EXIT_CODE" -eq 0 ] || fail_assert "download-verified should pass. Log: $(cat "$LAST_LOG_FILE")"
+    assert_exit_zero "download-verified should pass"
     dl_bin="$(read_output_key "$LAST_OUTPUT_FILE" "binary-path")"
     [ -x "$dl_bin" ] || fail_assert "download-verified should emit executable binary-path"
 
     printf '%s  %s\n' '0000000000000000000000000000000000000000000000000000000000000000' "$asset" > "${release_dir}/SHA256SUMS"
     run_action_case "download-tampered" \
-        INPUT_MODE="check" \
+        INPUT_MODE="$MODE_CHECK" \
         INPUT_PATH="$git_repo" \
         INPUT_VERSION="$release_tag" \
         INPUT_RELEASE_BASE_URL="file://${test_root}/releases" \
-        INPUT_STEP_SUMMARY="false"
+        INPUT_STEP_SUMMARY="$BOOL_FALSE"
 
-    [ "$LAST_EXIT_CODE" -ne 0 ] || fail_assert "download-tampered must fail on SHA-256 mismatch"
+    assert_exit_nonzero "download-tampered must fail on SHA-256 mismatch"
     grep -Fq 'SHA-256 verification failed' "$LAST_LOG_FILE" || fail_assert "download-tampered should report SHA-256 verification error"
     printf '%s\n' '[PASS] Case 8: verified release download and tampered SHA256SUMS rejection'
 fi
