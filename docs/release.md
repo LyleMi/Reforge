@@ -1,6 +1,6 @@
 # Release
 
-Release archives ship only the `reforge` binary, `README`, `LICENSE`, and `reforge-analyze` skill (`reforge-{linux-x86_64,macos-x86_64,macos-aarch64}.tar.gz`, `reforge-windows-x86_64.zip`, plus `SHA256SUMS` verified before atomic install + `--version` check). Keep `workspace.package.version` synced across distributed skills, `skills/SKILL.template.md`, `reforge-investigator.toml`, and `.codex-plugin/*.json` (enforced by tests and release smoke checks).
+Release archives ship only the `reforge` binary, `README`, `LICENSE`, and `reforge-analyze` skill (`reforge-{linux-x86_64,macos-x86_64,macos-aarch64}.tar.gz`, `reforge-windows-x86_64.zip`, plus `SHA256SUMS` verified before atomic install + `--version` check). Keep `workspace.package.version` synced across distributed skills, `skills/SKILL.template.md`, `reforge-investigator.toml`, `.codex-plugin/*.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.antigravity-plugin/plugin.json`, and the default `version` input in `action.yml` (enforced by tests and release smoke checks).
 
 ## Pre-release validation
 

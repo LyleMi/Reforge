@@ -2,22 +2,22 @@
 
 ## Install
 
-Release installers fetch the platform archive (Linux x86_64, macOS x86_64/aarch64, Windows x86_64), verify `SHA256SUMS`, validate `reforge --version`, atomically replace the binary, and install `reforge-analyze` (`--skip-skill` / `-SkipSkill` to omit) without mutating `PATH`:
+Release installers fetch the platform archive (Linux x86_64, macOS x86_64/aarch64, Windows x86_64), verify `SHA256SUMS`, validate `reforge --version`, atomically replace the binary, and install the `reforge-analyze` skill (`--agent` / `-Agent`: `codex` default, `claude`, `agy`, `dsh`, or `all`; `--skip-skill` / `-SkipSkill` to omit) without mutating `PATH`:
 
 ```sh
 # Linux / macOS (default: ${REFORGE_INSTALL_DIR:-$HOME/.local/bin})
 curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.sh | sh
-curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.sh | sh -s -- --version v0.3.1 --bin-dir "$HOME/.local/bin"
+curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/v0.4.0/scripts/install.sh | sh -s -- --version v0.4.0 --bin-dir "$HOME/.local/bin" --agent codex
 ```
 
 ```powershell
 # Windows x86_64 (default: %LOCALAPPDATA%\Reforge\bin)
 $installer = Join-Path $env:TEMP "install-reforge.ps1"
-irm https://raw.githubusercontent.com/LyleMi/Reforge/main/scripts/install.ps1 -OutFile $installer
-& $installer  # optional: -Version v0.3.1 -BinDir C:\Tools\Reforge
+irm https://raw.githubusercontent.com/LyleMi/Reforge/v0.4.0/scripts/install.ps1 -OutFile $installer
+& $installer  # optional: -Version v0.4.0 -BinDir C:\Tools\Reforge -Agent codex
 ```
 
-From a source checkout, run `scripts/install-reforge.{sh,ps1,bat}` (`cargo install --path`).
+From a source checkout, run `scripts/install-reforge.{sh,ps1,bat}` (`cargo install --path`). For full coding-agent plugins, Stop hooks, and CI workflows, see [Agent & CI Integrations](integrations.md) and [GitHub Action](github-action.md).
 
 ## Analyze & output
 
@@ -45,7 +45,7 @@ reforge map .                                 # Markdown summary
 reforge map . --output json --output-file map.json
 ```
 
-- `reforge check` evaluates changed files against repository-level rules and fails closed on config tampering (`--allow-config-changes` to opt out after review), test weakening, or coverage regressions; pass `--advisory` to report without exiting non-zero ([agent-workflows.md](agent-workflows.md)).
+- `reforge check` evaluates changed files against repository-level rules and fails closed on config tampering (`--allow-config-changes` to opt out after review), test weakening, or coverage regressions; pass `--advisory` to report without exiting non-zero ([agent-workflows.md](agent-workflows.md), [integrations.md](integrations.md), [github-action.md](github-action.md)).
 - `reforge map` exports a deterministic snapshot of observed workspace facts for human review or agent context.
 
 ## Reading reports

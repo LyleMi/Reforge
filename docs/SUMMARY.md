@@ -7,6 +7,8 @@
 # Get started
 
 - [User Guide](user-guide.md)
+- [Agent & CI Integrations](integrations.md)
+- [GitHub Action](github-action.md)
 - [Diff Check & Agent Workflows](agent-workflows.md)
 - [Pick and clean comments](comments.md)
 - [Configuration](configuration.md)

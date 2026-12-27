@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-calibrate"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-engine"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "globset",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-output"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "reforge-schema",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-schema"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-unity"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-unity-engine"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "reforge-workflow"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "clap",

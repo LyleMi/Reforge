@@ -1,64 +1,77 @@
 <div class="docs-hero">
   <img src="assets/reforge-logo.png" alt="" class="docs-hero-logo">
-  <div class="docs-eyebrow">Structural analysis for real codebases</div>
-  <h1>See what deserves a refactor.<br><span>See the evidence first.</span></h1>
-  <p>Local static analysis that pairs every structural finding with exact evidence and explicit coverage receipts.</p>
+  <div class="docs-eyebrow">Repository-scale guardrails for agent &amp; human code</div>
+  <h1>Catch architectural drift.<br><span>Trust the evidence.</span></h1>
+  <p>The patch works and tests pass—yet a coding agent duplicated shared logic, bypassed a boundary, or weakened a check. Reforge catches repository-level drift offline with exact evidence and explicit coverage receipts.</p>
   <div class="docs-actions">
     <a class="primary" href="user-guide.html">Get started</a>
+    <a class="secondary" href="integrations.html">Agent &amp; CI integrations <span aria-hidden="true">→</span></a>
     <a class="secondary" href="playground/">Agent-code Playground <span aria-hidden="true">→</span></a>
     <a class="secondary" href="sample/">Example report <span aria-hidden="true">→</span></a>
   </div>
 </div>
 
 <div class="quick-command" aria-label="Quick start command">
-  <code>reforge analyze . --output html --output-file reforge-report.html</code>
+  <code>reforge check . --staged</code>
 </div>
 
 ## Design contract
 
-Reforge replaces opaque quality scores with inspectable observations, typed measurements, and explicit coverage boundaries.
+Reforge replaces black-box scores and noisy heuristics with inspectable observations, typed measurements, and explicit coverage boundaries—so engineers and coding agents can verify every finding before changing a line.
 
 <div class="feature-grid">
   <div class="feature-card findings">
     <span class="feature-number">01</span>
-    <h3>Surface structural pressure</h3>
-    <p>Detect duplication, oversized units, dependency cycles/hubs, naming drift, and boundary bypasses.</p>
+    <h3>Catch cross-file drift &amp; anti-gaming</h3>
+    <p>Detect duplicated abstractions, boundary bypasses, dependency cycles, config tampering, and weakened tests across the whole repository.</p>
   </div>
   <div class="feature-card evidence">
     <span class="feature-number">02</span>
-    <h3>Inspect exact evidence</h3>
-    <p>Every Issue links to rule ID, source locations, measurements, and ordered Dataflow witnesses when applicable.</p>
+    <h3>Inspect exact evidence first</h3>
+    <p>Every Issue links to rule ID, source locations, measurements, and ordered Dataflow witnesses when applicable—never an opaque score.</p>
   </div>
   <div class="feature-card coverage">
     <span class="feature-number">03</span>
-    <h3>Expose coverage limits</h3>
-    <p>Partial and unsupported surfaces are reported explicitly—zero findings never implies unobserved coverage.</p>
+    <h3>Trust explicit coverage receipts</h3>
+    <p>Partial and unsupported surfaces are declared up front—zero findings never hides unobserved files, languages, or rules.</p>
   </div>
 </div>
 
-## Codebase analysis scope
+## Core workflows &amp; ecosystem
 
 <div class="analysis-grid">
   <div class="analysis-card">
-    <div class="analysis-label">Structure</div>
-    <h3>Responsibilities</h3>
-    <p>Oversized files, functions, types, public surfaces, and directories.</p>
+    <div class="analysis-label">Guardrails</div>
+    <h3>Diff checks &amp; architecture maps</h3>
+    <p>Run <code>reforge check</code> on staged edits or PR diffs to flag drift and anti-gaming; export deterministic truth tables with <code>reforge map</code>.</p>
+    <a href="agent-workflows.html">Diff checks &amp; workflows →</a>
   </div>
   <div class="analysis-card">
-    <div class="analysis-label">Patterns</div>
-    <h3>Duplication &amp; drift</h3>
-    <p>Similar functions, overlapping type shapes, generic buckets, naming drift, and dependency tangles.</p>
+    <div class="analysis-label">Codebase</div>
+    <h3>Structure, duplication &amp; drift</h3>
+    <p>Analyze responsibilities, duplicated implementations, dependency tangles, vocabulary drift, and architecture contracts across one shared index.</p>
+    <a href="analyses.html">Codebase analysis →</a>
+  </div>
+  <div class="analysis-card">
+    <div class="analysis-label">Dataflow</div>
+    <h3>Exact value-path checks</h3>
+    <p>Opt-in Flow IR analysis for adapter boundary bypasses, relay chains, and fan-out with ordered witnesses and honest partial-coverage receipts.</p>
+    <a href="dataflow.html">Dataflow analysis →</a>
+  </div>
+  <div class="analysis-card">
+    <div class="analysis-label">Integrations</div>
+    <h3>Coding agents &amp; GitHub Actions</h3>
+    <p>Plug into Antigravity (<code>agy</code>), Claude Code, OpenAI Codex, DeepSeek Harness (<code>dsh</code>), and GitHub Actions with verified offline binaries.</p>
+    <a href="integrations.html">Agent &amp; CI integrations →</a>
   </div>
 </div>
 
-<p class="section-action"><a href="analyses.html">Codebase analysis details →</a></p>
+## Evidence you can audit, not scores
 
-## Local review, not scoring
-
-Findings are advisory review prompts—no health score, severity, priority, or defect prediction. Reforge runs offline with zero telemetry, exports terminal/HTML/JSON/YAML/SARIF reports, supports baseline diffing in CI, and offers opt-in [Dataflow analysis](dataflow.md) for exact value-path checks.
+Findings are evidence-backed review prompts—no health score, severity theater, or unverified defect claims. Reforge runs locally with zero uploads, exports terminal/HTML/JSON/YAML/SARIF reports, supports baseline diffing and `--gate-rule` acceptance gates in CI, and pairs cleanly with AST-based [comment cleanup](comments.md).
 
 <div class="next-links">
-  <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI workflow, check/map, baselines, and gates</span></a>
-  <a href="agent-workflows.html"><strong>Diff checks &amp; guards</strong><span>Pre-commit checks, anti-gaming guards, and workflow state</span></a>
-  <a href="rule-cards.html"><strong>Rule reference</strong><span>Claims, capabilities, and legitimate exceptions</span></a>
+  <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI setup, check/map/comments, baselines, and gates</span></a>
+  <a href="integrations.html"><strong>Agent &amp; CI integrations</strong><span>Antigravity, Claude Code, Codex, DeepSeek Harness, and GitHub Actions</span></a>
+  <a href="rule-cards.html"><strong>Rule reference</strong><span>All 43 rules, claims, capabilities, and legitimate exceptions</span></a>
 </div>
