@@ -104,11 +104,20 @@ pub struct DependencyGraphEdge {
     pub to: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnusedConfigSuppression {
+    pub rule: Option<Rule>,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SuppressionSummary {
     pub suppressed_count: usize,
     pub suppressed_by_kind: BTreeMap<Rule, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_config_suppressions: Vec<UnusedConfigSuppression>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +144,15 @@ pub enum RuleMaturity {
     Experimental,
     Preview,
     Stable,
+}
+
+impl RuleMaturity {
+    pub(crate) const fn to_schema(self) -> reforge_schema::RuleMaturity {
+        match self {
+            Self::Stable => reforge_schema::RuleMaturity::Stable,
+            Self::Preview | Self::Experimental => reforge_schema::RuleMaturity::Preview,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

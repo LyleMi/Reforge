@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use tree_sitter::Node;
 
 use super::super::model::NodeId;
-use super::{FunctionAnalyzer, ScopeMap, TypeScopeMap};
+use super::{FunctionAnalyzer, ScopeMap, TypeScopeMap, dedup};
 
 struct LetBinding<'tree> {
     pattern: Node<'tree>,
@@ -14,8 +14,12 @@ struct LetBinding<'tree> {
 impl FunctionAnalyzer<'_> {
     pub(super) fn process_control(&mut self, expression: Node<'_>) {
         match expression.kind() {
-            "if_expression" => self.process_if(expression),
-            "match_expression" => self.process_match(expression),
+            "if_expression" => {
+                self.process_if(expression);
+            }
+            "match_expression" => {
+                self.process_match(expression);
+            }
             "while_expression" => self.process_while(expression),
             "for_expression" => self.process_for(expression),
             "loop_expression" => self.process_loop(expression),
@@ -60,13 +64,13 @@ impl FunctionAnalyzer<'_> {
         }
     }
 
-    fn run_block_with_let(&mut self, block: Node<'_>, bindings: Vec<LetBinding<'_>>) {
+    fn run_block_with_let(&mut self, block: Node<'_>, bindings: Vec<LetBinding<'_>>) -> Vec<NodeId> {
         if bindings.is_empty() {
-            self.process_block(block, false);
-            return;
+            return self.process_block(block, false);
         }
         self.scopes.push(BTreeMap::new());
         self.binding_types.push(BTreeMap::new());
+        self.local_closures.push(BTreeMap::new());
         for binding in bindings {
             self.bind_pattern(
                 binding.pattern,
@@ -74,23 +78,28 @@ impl FunctionAnalyzer<'_> {
                 binding.value_type.as_deref(),
             );
         }
-        self.process_block(block, true);
+        let tail = self.process_block(block, true);
         self.scopes.pop();
         self.binding_types.pop();
+        self.local_closures.pop();
+        tail
     }
 
-    fn process_if(&mut self, expression: Node<'_>) {
+    pub(super) fn process_if(&mut self, expression: Node<'_>) -> Vec<NodeId> {
         let let_binding = self.eval_condition(expression);
         let before_scopes = self.scopes.clone();
         let before_types = self.binding_types.clone();
+        let before_closures = self.local_closures.clone();
         let mut scope_branches = Vec::new();
         let mut type_branches = Vec::new();
+        let mut value_sources = Vec::new();
         let mut has_else = false;
 
         if let Some(consequence) = expression.child_by_field_name("consequence") {
             self.scopes = before_scopes.clone();
             self.binding_types = before_types.clone();
-            self.run_block_with_let(consequence, let_binding);
+            self.local_closures = before_closures.clone();
+            value_sources.extend(self.run_block_with_let(consequence, let_binding));
             scope_branches.push(self.scopes.clone());
             type_branches.push(self.binding_types.clone());
         }
@@ -99,7 +108,8 @@ impl FunctionAnalyzer<'_> {
             has_else = true;
             self.scopes = before_scopes.clone();
             self.binding_types = before_types.clone();
-            self.walk_control_child(alternative);
+            self.local_closures = before_closures.clone();
+            value_sources.extend(self.eval_control_child(alternative));
             scope_branches.push(self.scopes.clone());
             type_branches.push(self.binding_types.clone());
         }
@@ -111,9 +121,11 @@ impl FunctionAnalyzer<'_> {
 
         self.scopes = merge_scopes(scope_branches);
         self.binding_types = merge_types(type_branches);
+        self.local_closures = before_closures;
+        dedup(value_sources)
     }
 
-    fn process_match(&mut self, expression: Node<'_>) {
+    pub(super) fn process_match(&mut self, expression: Node<'_>) -> Vec<NodeId> {
         let scrutinee_node = expression.child_by_field_name("value");
         let scrutinee_sources = scrutinee_node
             .map(|value| self.eval_expr(value))
@@ -122,8 +134,10 @@ impl FunctionAnalyzer<'_> {
 
         let before_scopes = self.scopes.clone();
         let before_types = self.binding_types.clone();
+        let before_closures = self.local_closures.clone();
         let mut scope_branches = Vec::new();
         let mut type_branches = Vec::new();
+        let mut value_sources = Vec::new();
 
         if let Some(body) = expression.child_by_field_name("body") {
             let mut cursor = body.walk();
@@ -133,7 +147,12 @@ impl FunctionAnalyzer<'_> {
                 }
                 self.scopes = before_scopes.clone();
                 self.binding_types = before_types.clone();
-                self.process_match_arm(arm, &scrutinee_sources, scrutinee_type.as_deref());
+                self.local_closures = before_closures.clone();
+                value_sources.extend(self.process_match_arm(
+                    arm,
+                    &scrutinee_sources,
+                    scrutinee_type.as_deref(),
+                ));
                 scope_branches.push(self.scopes.clone());
                 type_branches.push(self.binding_types.clone());
             }
@@ -146,6 +165,8 @@ impl FunctionAnalyzer<'_> {
             self.scopes = merge_scopes(scope_branches);
             self.binding_types = merge_types(type_branches);
         }
+        self.local_closures = before_closures;
+        dedup(value_sources)
     }
 
     fn process_match_arm(
@@ -153,37 +174,52 @@ impl FunctionAnalyzer<'_> {
         arm: Node<'_>,
         scrutinee_sources: &[NodeId],
         scrutinee_type: Option<&str>,
-    ) {
+    ) -> Vec<NodeId> {
         self.scopes.push(BTreeMap::new());
         self.binding_types.push(BTreeMap::new());
+        self.local_closures.push(BTreeMap::new());
         if let Some(pattern) = arm.child_by_field_name("pattern") {
             self.bind_pattern(pattern, scrutinee_sources, scrutinee_type);
             if let Some(guard) = pattern.child_by_field_name("condition") {
                 self.eval_expr(guard);
             }
         }
-        if let Some(value) = arm.child_by_field_name("value") {
-            self.process_statement_expression(value);
-        }
+        let values = arm
+            .child_by_field_name("value")
+            .map(|value| self.eval_expr(value))
+            .unwrap_or_default();
         self.scopes.pop();
         self.binding_types.pop();
+        self.local_closures.pop();
+        values
     }
 
-    fn process_while(&mut self, expression: Node<'_>) {
-        let let_binding = self.eval_condition(expression);
+    fn run_optional_loop_branch(
+        &mut self,
+        body: Option<Node<'_>>,
+        bindings: Vec<LetBinding<'_>>,
+    ) {
         let before_scopes = self.scopes.clone();
         let before_types = self.binding_types.clone();
+        let before_closures = self.local_closures.clone();
         let mut scope_branches = vec![before_scopes.clone()];
         let mut type_branches = vec![before_types.clone()];
-        if let Some(body) = expression.child_by_field_name("body") {
+        if let Some(body) = body {
             self.scopes = before_scopes;
             self.binding_types = before_types;
-            self.run_block_with_let(body, let_binding);
+            self.local_closures = before_closures.clone();
+            self.run_block_with_let(body, bindings);
             scope_branches.push(self.scopes.clone());
             type_branches.push(self.binding_types.clone());
         }
         self.scopes = merge_scopes(scope_branches);
         self.binding_types = merge_types(type_branches);
+        self.local_closures = before_closures;
+    }
+
+    fn process_while(&mut self, expression: Node<'_>) {
+        let let_binding = self.eval_condition(expression);
+        self.run_optional_loop_branch(expression.child_by_field_name("body"), let_binding);
     }
 
     fn process_for(&mut self, expression: Node<'_>) {
@@ -191,59 +227,35 @@ impl FunctionAnalyzer<'_> {
             .child_by_field_name("value")
             .map(|value| self.eval_expr(value))
             .unwrap_or_default();
-        let before_scopes = self.scopes.clone();
-        let before_types = self.binding_types.clone();
-        let mut scope_branches = vec![before_scopes.clone()];
-        let mut type_branches = vec![before_types.clone()];
-        if let Some(body) = expression.child_by_field_name("body") {
-            self.scopes = before_scopes;
-            self.binding_types = before_types;
-            let bindings = expression
-                .child_by_field_name("pattern")
-                .map(|pattern| LetBinding {
-                    pattern,
-                    sources: iter_sources,
-                    value_type: None,
-                })
-                .into_iter()
-                .collect();
-            self.run_block_with_let(body, bindings);
-            scope_branches.push(self.scopes.clone());
-            type_branches.push(self.binding_types.clone());
-        }
-        self.scopes = merge_scopes(scope_branches);
-        self.binding_types = merge_types(type_branches);
+        let bindings = expression
+            .child_by_field_name("pattern")
+            .map(|pattern| LetBinding {
+                pattern,
+                sources: iter_sources,
+                value_type: None,
+            })
+            .into_iter()
+            .collect();
+        self.run_optional_loop_branch(expression.child_by_field_name("body"), bindings);
     }
 
     fn process_loop(&mut self, expression: Node<'_>) {
-        let before_scopes = self.scopes.clone();
-        let before_types = self.binding_types.clone();
-        let mut scope_branches = vec![before_scopes.clone()];
-        let mut type_branches = vec![before_types.clone()];
-        if let Some(body) = expression.child_by_field_name("body") {
-            self.scopes = before_scopes;
-            self.binding_types = before_types;
-            self.process_block(body, false);
-            scope_branches.push(self.scopes.clone());
-            type_branches.push(self.binding_types.clone());
-        }
-        self.scopes = merge_scopes(scope_branches);
-        self.binding_types = merge_types(type_branches);
+        self.run_optional_loop_branch(expression.child_by_field_name("body"), Vec::new());
     }
 
-    fn walk_control_child(&mut self, node: Node<'_>) {
+    fn eval_control_child(&mut self, node: Node<'_>) -> Vec<NodeId> {
         if node.kind() == "block" {
-            self.process_block(node, false);
-            return;
+            return self.process_block(node, false);
         }
+        if node.kind() == "if_expression" {
+            return self.process_if(node);
+        }
+        let mut values = Vec::new();
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            if child.kind() == "block" {
-                self.process_block(child, false);
-            } else {
-                self.process_statement_expression(child);
-            }
+            values.extend(self.eval_expr(child));
         }
+        dedup(values)
     }
 }
 

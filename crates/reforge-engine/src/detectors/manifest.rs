@@ -14,6 +14,7 @@ pub(super) struct RuleSpecSeed {
     pub(super) observation_source: ObservationSource,
     pub(super) languages: &'static [&'static str],
     pub(super) measurements: &'static [MetricId],
+    pub(super) maturity: RuleMaturity,
     pub(super) description: &'static str,
 }
 
@@ -43,7 +44,7 @@ static RULE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(|| {
                     (
                         (*value).into(),
                         RuleLanguageCapability {
-                            maturity: RuleMaturity::Preview,
+                            maturity: seed.maturity,
                             capabilities: vec![
                                 observation_capability(seed.observation_source).into(),
                             ],
@@ -53,7 +54,7 @@ static RULE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(|| {
                 .collect(),
             measurements: seed.measurements.to_vec(),
             description: seed.description.into(),
-            maturity: RuleMaturity::Preview,
+            maturity: seed.maturity,
             default_enabled: false,
             semantic_version: if seed.kind == Rule::LowModuleCohesion {
                 "1.1.0"
@@ -112,98 +113,146 @@ fn observation_capability(source: ObservationSource) -> &'static str {
     }
 }
 
+struct IssueFamilyMeta {
+    family: IssueFamily,
+    id: &'static str,
+    title: &'static str,
+    guidance: &'static str,
+}
+
+const ISSUE_FAMILY_SPECS: &[IssueFamilyMeta] = &[
+    IssueFamilyMeta {
+        family: IssueFamily::FunctionReadability,
+        id: "function_readability",
+        title: "Function readability",
+        guidance: "Reduce the function to a clear sequence of named responsibilities.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DocumentationIntegrity,
+        id: "documentation_integrity",
+        title: "Documentation integrity",
+        guidance: "Update the active documentation so it matches the implemented contract.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::ImplementationDuplication,
+        id: "implementation_duplication",
+        title: "Implementation duplication",
+        guidance: "Consolidate shared behavior or make intentionally separate variants explicit.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DependencyTopology,
+        id: "dependency_topology",
+        title: "Dependency topology",
+        guidance: "Reshape dependencies around stable, acyclic ownership boundaries.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::ModuleSurface,
+        id: "module_surface",
+        title: "Module surface",
+        guidance: "Narrow the module's dependencies and public surface to its owned responsibility.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::BoundaryIntegrity,
+        id: "boundary_integrity",
+        title: "Boundary integrity",
+        guidance: "Route access and value flow through the declared boundary.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::ResponsibilityDecomposition,
+        id: "responsibility_decomposition",
+        title: "Responsibility decomposition",
+        guidance: "Split the subject around cohesive responsibilities.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DirectoryOrganization,
+        id: "directory_organization",
+        title: "Directory organization",
+        guidance: "Organize files into directories with explicit conceptual ownership.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::LiteralOwnership,
+        id: "literal_ownership",
+        title: "Literal ownership",
+        guidance: "Give repeated or drifting values one named owner.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DataShapeDuplication,
+        id: "data_shape_duplication",
+        title: "Data shape duplication",
+        guidance: "Introduce one owned data shape with explicit conversions at boundaries.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::ErrorHandlingDuplication,
+        id: "error_handling_duplication",
+        title: "Error handling duplication",
+        guidance: "Centralize the repeated error-handling policy.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::TestSupport,
+        id: "test_support",
+        title: "Test support",
+        guidance: "Consolidate shared test setup while keeping assertions explicit.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::TestCoverage,
+        id: "test_coverage",
+        title: "Test coverage",
+        guidance: "Add focused failure and boundary cases for the same behavior.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DeadCode,
+        id: "dead_code",
+        title: "Dead code",
+        guidance: "Remove the unused path or restore its intended caller.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DeclaredDebt,
+        id: "declared_debt",
+        title: "Declared debt",
+        guidance: "Resolve the debt or record an owner, rationale, and tracking reference.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::Naming,
+        id: "naming",
+        title: "Naming",
+        guidance: "Use one naming convention within the owning scope.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::CompatibilityRetirement,
+        id: "compatibility_retirement",
+        title: "Compatibility retirement",
+        guidance: "Remove the compatibility path or record an explicit sunset plan.",
+    },
+    IssueFamilyMeta {
+        family: IssueFamily::DataflowOwnership,
+        id: "dataflow_ownership",
+        title: "Dataflow ownership",
+        guidance: "Assign the value flow an explicit owner or coordinator.",
+    },
+];
+
 impl IssueFamily {
-    pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::FunctionReadability => "function_readability",
-            Self::DocumentationIntegrity => "documentation_integrity",
-            Self::ImplementationDuplication => "implementation_duplication",
-            Self::DependencyTopology => "dependency_topology",
-            Self::ModuleSurface => "module_surface",
-            Self::BoundaryIntegrity => "boundary_integrity",
-            Self::ResponsibilityDecomposition => "responsibility_decomposition",
-            Self::DirectoryOrganization => "directory_organization",
-            Self::LiteralOwnership => "literal_ownership",
-            Self::DataShapeDuplication => "data_shape_duplication",
-            Self::ErrorHandlingDuplication => "error_handling_duplication",
-            Self::TestSupport => "test_support",
-            Self::TestCoverage => "test_coverage",
-            Self::DeadCode => "dead_code",
-            Self::DeclaredDebt => "declared_debt",
-            Self::Naming => "naming",
-            Self::CompatibilityRetirement => "compatibility_retirement",
-            Self::DataflowOwnership => "dataflow_ownership",
-        }
+    fn metadata(self) -> &'static IssueFamilyMeta {
+        ISSUE_FAMILY_SPECS
+            .iter()
+            .find(|meta| meta.family == self)
+            .expect("every IssueFamily must have a metadata entry")
+    }
+
+    pub(crate) fn id(self) -> &'static str {
+        self.metadata().id
     }
 
     pub(crate) fn qualified(self, analysis: &str) -> String {
         format!("reforge.{analysis}.{}", self.id())
     }
 
-    pub(crate) const fn title(self) -> &'static str {
-        match self {
-            Self::FunctionReadability => "Function readability",
-            Self::DocumentationIntegrity => "Documentation integrity",
-            Self::ImplementationDuplication => "Implementation duplication",
-            Self::DependencyTopology => "Dependency topology",
-            Self::ModuleSurface => "Module surface",
-            Self::BoundaryIntegrity => "Boundary integrity",
-            Self::ResponsibilityDecomposition => "Responsibility decomposition",
-            Self::DirectoryOrganization => "Directory organization",
-            Self::LiteralOwnership => "Literal ownership",
-            Self::DataShapeDuplication => "Data shape duplication",
-            Self::ErrorHandlingDuplication => "Error handling duplication",
-            Self::TestSupport => "Test support",
-            Self::TestCoverage => "Test coverage",
-            Self::DeadCode => "Dead code",
-            Self::DeclaredDebt => "Declared debt",
-            Self::Naming => "Naming",
-            Self::CompatibilityRetirement => "Compatibility retirement",
-            Self::DataflowOwnership => "Dataflow ownership",
-        }
+    pub(crate) fn title(self) -> &'static str {
+        self.metadata().title
     }
 
-    pub(crate) const fn guidance(self) -> &'static str {
-        match self {
-            Self::FunctionReadability => {
-                "Reduce the function to a clear sequence of named responsibilities."
-            }
-            Self::DocumentationIntegrity => {
-                "Update the active documentation so it matches the implemented contract."
-            }
-            Self::ImplementationDuplication => {
-                "Consolidate shared behavior or make intentionally separate variants explicit."
-            }
-            Self::DependencyTopology => {
-                "Reshape dependencies around stable, acyclic ownership boundaries."
-            }
-            Self::ModuleSurface => {
-                "Narrow the module's dependencies and public surface to its owned responsibility."
-            }
-            Self::BoundaryIntegrity => "Route access and value flow through the declared boundary.",
-            Self::ResponsibilityDecomposition => {
-                "Split the subject around cohesive responsibilities."
-            }
-            Self::DirectoryOrganization => {
-                "Organize files into directories with explicit conceptual ownership."
-            }
-            Self::LiteralOwnership => "Give repeated or drifting values one named owner.",
-            Self::DataShapeDuplication => {
-                "Introduce one owned data shape with explicit conversions at boundaries."
-            }
-            Self::ErrorHandlingDuplication => "Centralize the repeated error-handling policy.",
-            Self::TestSupport => "Consolidate shared test setup while keeping assertions explicit.",
-            Self::TestCoverage => "Add focused failure and boundary cases for the same behavior.",
-            Self::DeadCode => "Remove the unused path or restore its intended caller.",
-            Self::DeclaredDebt => {
-                "Resolve the debt or record an owner, rationale, and tracking reference."
-            }
-            Self::Naming => "Use one naming convention within the owning scope.",
-            Self::CompatibilityRetirement => {
-                "Remove the compatibility path or record an explicit sunset plan."
-            }
-            Self::DataflowOwnership => "Assign the value flow an explicit owner or coordinator.",
-        }
+    pub(crate) fn guidance(self) -> &'static str {
+        self.metadata().guidance
     }
 }
 

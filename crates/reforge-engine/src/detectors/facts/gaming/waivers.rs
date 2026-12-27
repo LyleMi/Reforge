@@ -2,30 +2,108 @@ use crate::detectors::facts::context::is_outside_quotes;
 
 use super::multi_lang::is_vacuous_word;
 
-pub(super) fn detect_unreasoned_waiver(trimmed: &str) -> Option<String> {
+const RUST_BLANKET_LINTS: &[&str] = &[
+    "warnings",
+    "clippy::all",
+    "clippy::pedantic",
+    "clippy::nursery",
+    "clippy::restriction",
+    "clippy::style",
+    "clippy::complexity",
+    "clippy::perf",
+    "clippy::correctness",
+    "clippy::suspicious",
+    "unused",
+];
+
+const RUST_UNREASONED_ALLOW_LINTS: &[&str] = &[
+    "dead_code",
+    "unused_variables",
+    "unused_imports",
+    "unused_mut",
+    "unused_must_use",
+    "unused_results",
+    "unreachable_code",
+    "deprecated",
+    "clippy::too_many_arguments",
+    "clippy::cognitive_complexity",
+    "clippy::too_many_lines",
+    "clippy::type_complexity",
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::let_underscore_must_use",
+    "clippy::result_unit_err",
+];
+
+pub(super) fn detect_unreasoned_waiver(lines: &[&str], index: usize) -> Option<String> {
+    let trimmed = lines[index].trim();
     if trimmed.starts_with(['"', '\'']) {
         return None;
     }
-    detect_rust_blanket_allow(trimmed)
-        .or_else(|| detect_suppress_warnings(trimmed))
+    detect_rust_allow_waiver(lines, index, trimmed)
+        .or_else(|| detect_suppress_warnings(lines, index, trimmed))
         .or_else(|| detect_pragma_warning_disable(trimmed))
         .or_else(|| detect_slash_comment_waiver(trimmed))
         .or_else(|| detect_hash_comment_waiver(trimmed))
 }
 
-fn detect_rust_blanket_allow(trimmed: &str) -> Option<String> {
+fn has_preceding_rationale_comment(lines: &[&str], index: usize) -> bool {
+    let mut cursor = index;
+    let mut saw_comment = false;
+    while cursor > 0 {
+        cursor -= 1;
+        let prev = lines[cursor].trim();
+        if prev.is_empty() {
+            break;
+        }
+        if let Some(body) = prev.strip_prefix("//") {
+            saw_comment = true;
+            if has_substantive_waiver_reason(body) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(body) = prev.strip_prefix("/*") {
+            saw_comment = true;
+            let body = body.trim_end_matches("*/");
+            if has_substantive_waiver_reason(body) {
+                return true;
+            }
+            continue;
+        }
+        if prev.starts_with('*') {
+            saw_comment = true;
+            let body = prev.trim_start_matches('*').trim_end_matches("*/");
+            if has_substantive_waiver_reason(body) {
+                return true;
+            }
+            continue;
+        }
+        if prev.starts_with("#[") || prev.starts_with('@') {
+            // Skip stacked attributes/annotations to check comment directly above them.
+            if !saw_comment {
+                continue;
+            }
+        }
+        break;
+    }
+    false
+}
+
+fn detect_rust_allow_waiver(lines: &[&str], index: usize, trimmed: &str) -> Option<String> {
     for (idx, _) in trimmed.match_indices('#') {
         if !is_outside_quotes(trimmed, idx) {
             continue;
         }
-        if let Some(msg) = check_rust_allow_attr(&trimmed[idx + 1..]) {
+        if let Some(msg) = check_rust_allow_attr(lines, index, &trimmed[idx + 1..]) {
             return Some(msg);
         }
     }
     None
 }
 
-fn check_rust_allow_attr(after_hash: &str) -> Option<String> {
+fn check_rust_allow_attr(lines: &[&str], index: usize, after_hash: &str) -> Option<String> {
     let trimmed = after_hash.trim_start();
     let (prefix, after_bang) = match trimmed.strip_prefix('!') {
         Some(tail) => ("#!", tail.trim_start()),
@@ -37,13 +115,19 @@ fn check_rust_allow_attr(after_hash: &str) -> Option<String> {
         .strip_prefix("allow")?
         .trim_start()
         .strip_prefix('(')?;
-    let (lint_list, after_paren) = after_lparen.split_once(')')?;
+    let (lint_list, after_paren) = split_balanced_paren(after_lparen)?;
     let after_rbracket = after_paren.trim_start().strip_prefix(']')?;
-    if has_substantive_waiver_reason(after_rbracket) {
+    if has_rust_reason_arg(lint_list)
+        || has_substantive_waiver_reason(after_rbracket)
+        || has_preceding_rationale_comment(lines, index)
+    {
         return None;
     }
     for item in lint_list.split(',') {
         let compact: String = item.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact.starts_with("reason=") {
+            continue;
+        }
         if compact == "clippy::all" {
             return Some(format!(
                 "blanket `{prefix}[allow(clippy::all)]` suppresses all lints without scoping or substantive reason"
@@ -54,11 +138,63 @@ fn check_rust_allow_attr(after_hash: &str) -> Option<String> {
                 "blanket `{prefix}[allow(warnings)]` suppresses all compiler warnings without substantive reason"
             ));
         }
+        if RUST_BLANKET_LINTS.contains(&compact.as_str()) {
+            return Some(format!(
+                "blanket `{prefix}[allow({compact})]` suppresses lints without substantive reason"
+            ));
+        }
+        if RUST_UNREASONED_ALLOW_LINTS.contains(&compact.as_str()) {
+            return Some(format!(
+                "unreasoned `{prefix}[allow({compact})]` suppresses lint without substantive reason"
+            ));
+        }
     }
     None
 }
 
-fn detect_suppress_warnings(trimmed: &str) -> Option<String> {
+fn split_balanced_paren(after_lparen: &str) -> Option<(&str, &str)> {
+    let mut depth = 1usize;
+    let mut quote: Option<u8> = None;
+    let bytes = after_lparen.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(_) if b == b'\\' => {
+                i += 2;
+                continue;
+            }
+            Some(q) if b == q => quote = None,
+            None if b == b'"' => quote = Some(b),
+            None if b == b'(' => depth += 1,
+            None if b == b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&after_lparen[..i], &after_lparen[i + 1..]));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_rust_reason_arg(lint_list: &str) -> bool {
+    let Some(pos) = lint_list.find("reason") else {
+        return false;
+    };
+    let after = lint_list[pos + "reason".len()..].trim_start();
+    let Some(rhs) = after.strip_prefix('=') else {
+        return false;
+    };
+    let Some(reason) = crate::detectors::facts::context::first_quoted_literal(rhs) else {
+        return false;
+    };
+    has_substantive_waiver_reason(&reason)
+}
+
+fn detect_suppress_warnings(lines: &[&str], index: usize, trimmed: &str) -> Option<String> {
     let idx = trimmed.find("@SuppressWarnings")?;
     if !is_outside_quotes(trimmed, idx) {
         return None;
@@ -71,17 +207,27 @@ fn detect_suppress_warnings(trimmed: &str) -> Option<String> {
     {
         return None;
     }
-    let trailing = match after_name.trim_start().strip_prefix('(') {
-        Some(rest) => rest.split_once(')').map_or("", |(_, tail)| tail),
-        None => after_name,
+    let (arg_inside, trailing) = match after_name.trim_start().strip_prefix('(') {
+        Some(rest) => rest.split_once(')').unwrap_or((rest, "")),
+        None => ("", after_name),
     };
-    if !has_substantive_waiver_reason(trailing) {
+    if has_substantive_waiver_reason(trailing) || has_preceding_rationale_comment(lines, index) {
+        return None;
+    }
+    let is_blanket = arg_inside.trim().is_empty()
+        || crate::detectors::facts::context::quoted_literals(arg_inside)
+            .iter()
+            .any(|lit| lit.eq_ignore_ascii_case("all"));
+    if is_blanket {
         return Some(
-            "`@SuppressWarnings` suppresses compiler/analyzer warnings without substantive justification"
+            "blanket `@SuppressWarnings` suppresses all compiler/analyzer warnings without substantive justification"
                 .to_string(),
         );
     }
-    None
+    Some(
+        "`@SuppressWarnings` suppresses compiler/analyzer warnings without substantive justification"
+            .to_string(),
+    )
 }
 
 fn detect_pragma_warning_disable(trimmed: &str) -> Option<String> {

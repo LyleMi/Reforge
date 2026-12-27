@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::lang::{LanguageFamily, adapter_for_path};
 
 mod js_routes;
+mod schemas;
 mod surfaces;
 
 use super::context::{
@@ -112,10 +113,6 @@ impl BoundaryEntry {
     pub(crate) fn has_any_write(&self) -> bool {
         self.has_db_write || self.has_file_write
     }
-
-    pub(crate) fn span_lines(&self) -> usize {
-        self.end_line.saturating_sub(self.line) + 1
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +148,8 @@ pub(crate) fn extract_file_boundaries(
         }
         _ => {}
     }
-    surfaces::extract_file_surfaces(ctx, cli_flags, schemas);
+    surfaces::extract_file_surfaces(ctx, cli_flags);
+    schemas::extract_boundary_schemas(ctx, schemas);
 }
 
 fn extract_python_routes(ctx: &FileContext<'_>, entries: &mut Vec<BoundaryEntry>) {

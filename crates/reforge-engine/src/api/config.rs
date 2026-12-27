@@ -44,7 +44,7 @@ pub(super) fn validate_public_keys(value: &toml::Value) -> Result<()> {
         ],
     )?;
     validate_table_keys(value, "analysis", &["enabled", "lenses"])?;
-    validate_table_keys(value, "rules", &["enable", "disable", "enforce"])?;
+    validate_table_keys(value, "rules", &["profile", "enable", "disable", "enforce"])?;
     validate_table_keys(
         value,
         "scope",
@@ -230,9 +230,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_toml_does_not_override_codebase_presets() {
+    fn default_toml_does_not_override_codebase_presets_or_enable_churn() {
         assert!(!Config::DEFAULT_TOML.contains("max-file-lines"));
-        assert!(!Config::DEFAULT_TOML.contains("churn-window-days"));
+        assert!(!Config::DEFAULT_TOML.contains("churn"));
 
         for (preset, expected_max_file_lines) in
             [("strict", 600), ("balanced", 800), ("relaxed", 1200)]

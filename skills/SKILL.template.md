@@ -1,5 +1,5 @@
-<!-- Generated skill contract: CLI_VERSION=0.4.0 REPORT_SCHEMA=27 ARTIFACT_SCHEMA=6 -->
+<!-- Generated skill contract: CLI_VERSION=0.5.0 REPORT_SCHEMA=28 -->
 
-Every generated Reforge skill must check that the installed CLI reports version `0.4.0`,
-consume only report schema `27`, and consume or create only workflow artifact schema `6`. A
-mismatch is a hard stop with a request to reinstall the coordinated bundle.
+Every generated Reforge skill must check that the installed CLI reports version `0.5.0`
+and consume only report schema `28`. A mismatch is a hard stop with a request to reinstall
+the coordinated bundle.

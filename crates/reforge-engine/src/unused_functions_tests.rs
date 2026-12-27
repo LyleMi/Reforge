@@ -218,7 +218,7 @@ fn actually_unused() {}
 }
 
 #[test]
-fn reports_unused_csharp_explicit_private_methods() -> Result<()> {
+fn reports_unused_csharp_explicit_private_methods_without_unity_special_casing() -> Result<()> {
     let source = r#"
 class Service {
     public void Execute() {
@@ -238,7 +238,49 @@ class Service {
 
     let detections =
         scan_unused_functions(&[SourceFile::new("src/Service.cs", source)], &options())?;
-    assert_eq!(detections.len(), 1, "{detections:#?}");
-    assert!(detections[0].message.contains("`DeadHelper`"));
+    assert_eq!(detections.len(), 2, "{detections:#?}");
+    assert!(detections.iter().any(|d| d.message.contains("`DeadHelper`")));
+    assert!(
+        detections.iter().any(|d| d.message.contains("`Awake`")),
+        "Unity lifecycle methods must no longer be exempted: {detections:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn excludes_definition_names_parameters_and_unrelated_attributes_from_references() -> Result<()> {
+    let clean_rust_files = vec![
+        SourceFile::new("src/a.rs", "fn orphan_fn() {}\n"),
+        SourceFile::new(
+            "src/b.rs",
+            "fn orphan_fn() {}\nstruct S { orphan_fn: i32 }\npub fn take(orphan_fn: i32) -> i32 { let orphan_fn = 1; 0 }\n",
+        ),
+    ];
+    let clean_rust_detections = scan_unused_functions(&clean_rust_files, &options())?;
+    assert_eq!(
+        clean_rust_detections.len(),
+        2,
+        "two dead definitions + struct field + param/let declarations must not mask each other: {clean_rust_detections:#?}"
+    );
+
+    let py_files = vec![SourceFile::new(
+        "src/app.py",
+        r#"
+def _orphan():
+    return 1
+
+class Runner:
+    def run(self, _orphan):
+        self._orphan = 2
+        return call(_orphan=3)
+"#,
+    )];
+    let py_detections = scan_unused_functions(&py_files, &options())?;
+    assert_eq!(
+        py_detections.len(),
+        1,
+        "Python param, self._orphan attribute, and keyword arg must not mask unused _orphan: {py_detections:#?}"
+    );
+    assert!(py_detections[0].message.contains("`_orphan`"));
     Ok(())
 }

@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
-use crate::scan::asmdef::is_test_source;
+use crate::lang::{LanguageFamily, adapter_for_path};
+use crate::index::is_test_path;
 use crate::scan::paths::relative_path;
 
 pub(crate) mod boundaries;
@@ -10,6 +11,7 @@ pub(crate) mod context;
 pub(crate) mod gaming;
 pub(crate) mod resources;
 mod resources_sql;
+mod rust_braces;
 pub(crate) mod vocabulary;
 
 pub(crate) use boundaries::{BoundaryEntry, BoundarySchema, CliFlagDecl, HttpMethod};
@@ -30,7 +32,7 @@ pub(crate) struct WorkspaceFacts {
     pub(crate) cli_flags: Vec<CliFlagDecl>,
     pub(crate) schemas: Vec<BoundarySchema>,
     pub(crate) gaming: Vec<GamingFinding>,
-    /// Code-only identifier counts (string literals and comments stripped).
+    /// Production code-only identifier counts (string literals and comments stripped).
     pub(crate) identifier_counts: BTreeMap<String, usize>,
 }
 
@@ -40,14 +42,21 @@ pub(crate) fn extract_workspace_facts(
     sources: &[SourceFile],
 ) -> WorkspaceFacts {
     let mut facts = WorkspaceFacts::default();
+    let mut wrapper_identifier_counts = BTreeMap::<String, usize>::new();
 
     for source in sources {
-        if is_test_source(&source.path) {
+        let family = adapter_for_path(&source.path).map(|adapter| adapter.family);
+        if is_test_path(&source.path) {
+            let raw_lines: Vec<&str> = source.source.lines().collect();
+            collect_code_identifiers_from_lines(&raw_lines, family, &mut wrapper_identifier_counts);
             continue;
         }
         let rel = relative_path(root, &source.display_path);
         let ctx = FileContext::new(&rel, source);
         collect_code_identifiers(&ctx, &mut facts.identifier_counts);
+        // Include inline Rust `#[cfg(test)]` callers when counting wrapper call sites.
+        let raw_lines: Vec<&str> = source.source.lines().collect();
+        collect_code_identifiers_from_lines(&raw_lines, family, &mut wrapper_identifier_counts);
         resources::extract_file_resources(&ctx, &mut facts.resources);
         boundaries::extract_file_boundaries(
             &ctx,
@@ -65,7 +74,7 @@ pub(crate) fn extract_workspace_facts(
         .collect::<BTreeSet<_>>();
 
     for parsed in parsed_sources {
-        if is_test_source(&parsed.file.path) {
+        if is_test_path(&parsed.file.path) || !supports_vocabulary_family(parsed.family) {
             continue;
         }
         let rel = relative_path(root, &parsed.file.display_path);
@@ -74,7 +83,9 @@ pub(crate) fn extract_workspace_facts(
 
     for source in sources {
         let rel = relative_path(root, &source.display_path);
-        if is_test_source(&source.path) || parsed_paths.contains(rel.as_str()) {
+        let supported = adapter_for_path(&source.path)
+            .is_some_and(|adapter| supports_vocabulary_family(adapter.family));
+        if is_test_path(&source.path) || parsed_paths.contains(rel.as_str()) || !supported {
             continue;
         }
         let ctx = FileContext::new(&rel, source);
@@ -85,17 +96,29 @@ pub(crate) fn extract_workspace_facts(
     gaming::extract_trivial_wrappers(
         root,
         parsed_sources,
-        &facts.identifier_counts,
+        &wrapper_identifier_counts,
         &mut facts.gaming,
     );
 
     facts
 }
 
+fn supports_vocabulary_family(family: LanguageFamily) -> bool {
+    !matches!(family, LanguageFamily::Bash | LanguageFamily::PowerShell)
+}
+
 fn collect_code_identifiers(ctx: &FileContext<'_>, counts: &mut BTreeMap<String, usize>) {
-    let family = crate::lang::adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
+    let family = adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
+    collect_code_identifiers_from_lines(&ctx.lines, family, counts);
+}
+
+fn collect_code_identifiers_from_lines(
+    lines: &[&str],
+    family: Option<LanguageFamily>,
+    counts: &mut BTreeMap<String, usize>,
+) {
     let mut in_triple_quote: Option<char> = None;
-    for line in &ctx.lines {
+    for line in lines {
         if advance_triple_quote_line(line.trim(), family, &mut in_triple_quote) {
             continue;
         }
@@ -187,3 +210,6 @@ pub(crate) fn module_bucket(display_path: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod gaming_tests;

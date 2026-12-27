@@ -2,6 +2,8 @@ use super::*;
 
 use std::sync::LazyLock;
 
+use reforge_schema::{ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW};
+
 pub(crate) fn validate_config(value: &toml::Value) -> Result<()> {
     Config::parse_toml(&toml::to_string(value)?)?;
     Ok(())
@@ -44,92 +46,9 @@ pub(super) fn config(command: ConfigCommand) -> Result<()> {
     }
 }
 
-pub(super) struct PresetThresholds {
-    pub(super) integers: &'static [(&'static str, i64)],
-    pub(super) function_similarity: f64,
-}
-
-const STRICT_INT_THRESHOLDS: &[(&str, i64)] = &[
-    ("codebase.max-file-lines", 600),
-    ("codebase.max-dir-files", 30),
-    ("codebase.min-similar-functions", 2),
-    ("codebase.min-function-tokens", 60),
-    ("codebase.max-function-lines", 60),
-    ("codebase.max-function-complexity", 12),
-    ("codebase.max-nesting-depth", 3),
-    ("codebase.max-function-parameters", 4),
-    ("codebase.max-type-lines", 200),
-    ("codebase.max-type-members", 25),
-    ("codebase.max-imports", 25),
-    ("codebase.max-public-items", 20),
-    ("codebase.max-functions-per-file", 35),
-    ("codebase.max-functions-per-100-lines", 10),
-    ("codebase.max-small-function-ratio", 65),
-    ("codebase.min-module-functions", 16),
-    ("codebase.min-clustered-function-percent", 40),
-    ("codebase.min-repeated-literal-occurrences", 8),
-    ("codebase.min-data-clump-occurrences", 3),
-];
-
-const BALANCED_INT_THRESHOLDS: &[(&str, i64)] = &[
-    ("codebase.max-file-lines", 800),
-    ("codebase.max-dir-files", 40),
-    ("codebase.min-similar-functions", 3),
-    ("codebase.min-function-tokens", 80),
-    ("codebase.max-function-lines", 80),
-    ("codebase.max-function-complexity", 15),
-    ("codebase.max-nesting-depth", 4),
-    ("codebase.max-function-parameters", 5),
-    ("codebase.max-type-lines", 250),
-    ("codebase.max-type-members", 30),
-    ("codebase.max-imports", 35),
-    ("codebase.max-public-items", 30),
-    ("codebase.max-functions-per-file", 40),
-    ("codebase.max-functions-per-100-lines", 12),
-    ("codebase.max-small-function-ratio", 70),
-    ("codebase.min-module-functions", 20),
-    ("codebase.min-clustered-function-percent", 50),
-    ("codebase.min-repeated-literal-occurrences", 12),
-    ("codebase.min-data-clump-occurrences", 4),
-];
-
-const RELAXED_INT_THRESHOLDS: &[(&str, i64)] = &[
-    ("codebase.max-file-lines", 1_200),
-    ("codebase.max-dir-files", 60),
-    ("codebase.min-similar-functions", 4),
-    ("codebase.min-function-tokens", 120),
-    ("codebase.max-function-lines", 120),
-    ("codebase.max-function-complexity", 20),
-    ("codebase.max-nesting-depth", 5),
-    ("codebase.max-function-parameters", 6),
-    ("codebase.max-type-lines", 400),
-    ("codebase.max-type-members", 45),
-    ("codebase.max-imports", 50),
-    ("codebase.max-public-items", 45),
-    ("codebase.max-functions-per-file", 60),
-    ("codebase.max-functions-per-100-lines", 18),
-    ("codebase.max-small-function-ratio", 80),
-    ("codebase.min-module-functions", 30),
-    ("codebase.min-clustered-function-percent", 60),
-    ("codebase.min-repeated-literal-occurrences", 20),
-    ("codebase.min-data-clump-occurrences", 6),
-];
-
-pub(super) fn preset_thresholds(preset: &str) -> PresetThresholds {
-    match preset {
-        "strict" => PresetThresholds {
-            integers: STRICT_INT_THRESHOLDS,
-            function_similarity: 0.88,
-        },
-        "relaxed" => PresetThresholds {
-            integers: RELAXED_INT_THRESHOLDS,
-            function_similarity: 0.90,
-        },
-        _ => PresetThresholds {
-            integers: BALANCED_INT_THRESHOLDS,
-            function_similarity: 0.85,
-        },
-    }
+pub(super) fn preset_thresholds(preset: &str) -> api::PresetDefaults {
+    api::preset_defaults(preset)
+        .unwrap_or_else(|| api::preset_defaults("balanced").expect("balanced preset must exist"))
 }
 
 pub(super) fn effective_config_with_preset(raw: &toml::Value) -> Result<toml::Value> {
@@ -146,7 +65,7 @@ pub(super) fn materialize_preset_thresholds(
     sources: &mut BTreeMap<String, String>,
 ) -> Result<()> {
     let preset = value
-        .get("codebase")
+        .get(ANALYSIS_CODEBASE)
         .and_then(|value| value.get("preset"))
         .and_then(toml::Value::as_str)
         .unwrap_or("balanced")
@@ -197,20 +116,42 @@ pub(super) fn value_at<'a>(root: &'a toml::Value, path: &str) -> Option<&'a toml
     path.split('.').try_fold(root, |value, key| value.get(key))
 }
 
-const STARTER_RULES: &[&str] = &[
-    "reforge.codebase.large_file",
-    "reforge.codebase.long_function",
-    "reforge.codebase.dependency_cycle",
-    "reforge.codebase.similar_functions",
-];
+pub(crate) fn profile_rules_for(profile: &str) -> Option<Vec<String>> {
+    api::profile_rules(profile)
+}
+
+pub(super) fn init_config(profile: InitProfile) -> String {
+    let profile_name = match profile {
+        InitProfile::AgentGuard => "agent-guard",
+        InitProfile::Starter => "starter",
+        InitProfile::Full => "full",
+    };
+    let mut value: toml::Value =
+        toml::from_str(Config::DEFAULT_TOML).expect("engine defaults must be valid TOML");
+    let selected = profile_rules_for(profile_name).expect("built-in init profile must exist");
+    value["rules"]["enable"] = toml::Value::Array(
+        selected
+            .into_iter()
+            .map(toml::Value::String)
+            .collect(),
+    );
+    if matches!(profile, InitProfile::Full) {
+        value["analysis"]["enabled"] = toml::Value::Array(vec![
+            toml::Value::String(ANALYSIS_CODEBASE.into()),
+            toml::Value::String(ANALYSIS_DATAFLOW.into()),
+        ]);
+    }
+    toml::to_string_pretty(&value).expect("init config must serialize as TOML")
+}
 
 static CLI_DEFAULT_CONFIG: LazyLock<String> = LazyLock::new(|| {
     let mut value: toml::Value =
         toml::from_str(Config::DEFAULT_TOML).expect("engine defaults must be valid TOML");
+    let starter = api::profile_rules("starter").expect("starter profile must exist");
     value["rules"]["enable"] = toml::Value::Array(
-        STARTER_RULES
-            .iter()
-            .map(|rule| toml::Value::String((*rule).into()))
+        starter
+            .into_iter()
+            .map(toml::Value::String)
             .collect(),
     );
     toml::to_string_pretty(&value).expect("CLI defaults must serialize as TOML")
@@ -276,10 +217,17 @@ pub(super) fn discover_config(target: &Path) -> Option<PathBuf> {
     if !directory.is_absolute() {
         directory = std::env::current_dir().ok()?.join(directory);
     }
+    if let Ok(canonical) = std::fs::canonicalize(&directory) {
+        directory = strip_windows_verbatim(canonical);
+    }
     loop {
         let candidate = directory.join(CONFIG_NAME);
         if candidate.is_file() {
             return Some(candidate);
+        }
+        // Never escape above the repository `.git` root into unrelated parent configs.
+        if directory.join(".git").exists() {
+            return None;
         }
         if !directory.pop() {
             return None;
@@ -287,16 +235,50 @@ pub(super) fn discover_config(target: &Path) -> Option<PathBuf> {
     }
 }
 
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 pub(super) fn apply_override(root: &mut toml::Value, input: &str) -> Result<()> {
     let (key, raw_value) = input.split_once('=').context("--set expects key=value")?;
-    if key.trim().is_empty() {
+    let key = key.trim();
+    if key.is_empty() {
         bail!("--set key must not be empty");
     }
-    let parsed = toml::from_str::<toml::Value>(&format!("value = {raw_value}"))
-        .ok()
-        .and_then(|document| document.get("value").cloned())
-        .unwrap_or_else(|| toml::Value::String(raw_value.to_owned()));
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        bail!("--set value for `{key}` must not be empty");
+    }
+    let parsed = match toml::from_str::<toml::Value>(&format!("value = {trimmed}")) {
+        Ok(document) => document
+            .get("value")
+            .cloned()
+            .with_context(|| format!("invalid TOML value `{trimmed}` for --set `{key}`"))?,
+        Err(err) => {
+            if is_plain_bare_identifier(trimmed) {
+                toml::Value::String(trimmed.to_owned())
+            } else {
+                bail!("invalid TOML value `{trimmed}` for --set `{key}`: {err}");
+            }
+        }
+    };
     set_nested_value(root, key, parsed)
+}
+
+fn is_plain_bare_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
 pub(super) fn effective_sources(
@@ -343,7 +325,6 @@ fn visit_leaf_paths(value: &toml::Value, prefix: &str, visitor: &mut impl FnMut(
 pub(super) fn render_values(values: &[serde_json::Value], format: TextFormatArg) -> Result<()> {
     let rendered = match format {
         TextFormatArg::Json => serde_json::to_string_pretty(values)?,
-        TextFormatArg::Yaml => serde_yaml::to_string(values)?,
         TextFormatArg::Human => {
             let mut out = String::new();
             for entry in values {
@@ -417,7 +398,6 @@ pub(super) fn render_values(values: &[serde_json::Value], format: TextFormatArg)
 pub(super) fn render_config_view(view: &EffectiveConfigView, format: TextFormatArg) -> Result<()> {
     let rendered = match format {
         TextFormatArg::Json => serde_json::to_string_pretty(view)?,
-        TextFormatArg::Yaml => serde_yaml::to_string(view)?,
         TextFormatArg::Human => {
             use std::fmt::Write as _;
             let mut out = String::new();
@@ -440,5 +420,42 @@ pub(super) fn config_destination(path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         path.join(CONFIG_NAME)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_config_stops_at_git_root() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let outer = std::env::temp_dir().join(format!(
+            "reforge-discover-git-{}-{suffix}",
+            std::process::id()
+        ));
+        let repo = outer.join("repo");
+        let sub = repo.join("src/nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(outer.join("reforge.toml"), "version = 2\n").unwrap();
+
+        assert_eq!(
+            discover_config(&sub),
+            None,
+            "discover_config must stop at .git root and ignore outer reforge.toml"
+        );
+
+        let repo_cfg = repo.join("reforge.toml");
+        std::fs::write(&repo_cfg, "version = 2\n").unwrap();
+        assert_eq!(
+            discover_config(&sub).and_then(|p| std::fs::canonicalize(p).ok()),
+            std::fs::canonicalize(&repo_cfg).ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&outer);
     }
 }

@@ -5,12 +5,8 @@ mode=plugin
 explicit_mode=0
 force=0
 install_cli=1
-install_agent=1
-with_unity=0
-with_guard=0
 plugin_dir=""
 skills_dir=""
-agent_dir=""
 agent=codex
 project_dir=""
 root_dir=""
@@ -24,13 +20,9 @@ Usage: scripts/install-agent-workflow.sh [options]
   --skills-only               Install skills without the plugin manifest.
   --plugin-dir DIR            Exact plugin destination (codex, agy, or claude).
   --skills-dir DIR            Exact skills parent directory.
-  --agent-dir DIR             Exact custom-agent parent directory.
-  --skip-agent                Do not install the investigator agent.
   --skip-cli                  Do not install the Reforge CLI.
   --install-cli               Install the Reforge CLI (default).
   --force                     Atomically replace an existing installation.
-  --with-unity                Also install the optional Unity analyzer CLI.
-  --with-guard                Also install the workflow CLI and plan/apply/verify skills.
   --agent NAME                Target agent: codex, claude, agy, dsh, gemini,
                               opencode, codebuddy, cursor, generic, or all.
   --project-dir DIR           Install project-local files into DIR.
@@ -45,13 +37,9 @@ while [ "$#" -gt 0 ]; do
         --skills-only) mode=skills; explicit_mode=1; shift ;;
         --plugin-dir) plugin_dir="${2:?missing --plugin-dir value}"; shift 2 ;;
         --skills-dir) skills_dir="${2:?missing --skills-dir value}"; shift 2 ;;
-        --agent-dir) agent_dir="${2:?missing --agent-dir value}"; shift 2 ;;
-        --skip-agent) install_agent=0; shift ;;
         --skip-cli) install_cli=0; shift ;;
         --install-cli) install_cli=1; shift ;;
         --force) force=1; shift ;;
-        --with-unity) with_unity=1; shift ;;
-        --with-guard) with_guard=1; shift ;;
         --agent) agent="${2:?missing --agent value}"; shift 2 ;;
         --project-dir) project_dir="${2:?missing --project-dir value}"; shift 2 ;;
         --root-dir) root_dir="${2:?missing --root-dir value}"; shift 2 ;;
@@ -70,13 +58,13 @@ script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 repo_root=$(CDPATH= cd "$script_dir/.." && pwd -P)
 explicit_plugin_dir="$plugin_dir"
 explicit_skills_dir="$skills_dir"
-explicit_agent_dir="$agent_dir"
 
 cleanup_stage_source=""
 cleanup_stage=""
 cleanup_backup=""
 cleanup_restore_target=""
 cleanup_tmp_file=""
+cleanup_block_file=""
 
 cleanup_on_exit() {
     if [ -n "$cleanup_restore_target" ] && [ -n "$cleanup_backup" ] \
@@ -84,6 +72,7 @@ cleanup_on_exit() {
         mv "$cleanup_backup/prev" "$cleanup_restore_target" 2>/dev/null || true
     fi
     [ -z "$cleanup_tmp_file" ] || rm -f "$cleanup_tmp_file"
+    [ -z "$cleanup_block_file" ] || rm -f "$cleanup_block_file"
     [ -z "$cleanup_stage" ] || rm -rf "$cleanup_stage"
     [ -z "$cleanup_backup" ] || rm -rf "$cleanup_backup"
     [ -z "$cleanup_stage_source" ] || rm -rf "$cleanup_stage_source"
@@ -94,15 +83,11 @@ for required in \
     "$repo_root/.codex-plugin/plugin.json" \
     "$repo_root/.codex-plugin/bundle.json" \
     "$repo_root/.claude-plugin/plugin.json" \
+    "$repo_root/.claude-plugin/marketplace.json" \
     "$repo_root/.antigravity-plugin/plugin.json" \
     "$repo_root/hooks.json" \
     "$repo_root/hooks/hooks.json" \
-    "$repo_root/hooks/stop-common.sh" \
-    "$repo_root/hooks/json-top-field.awk" \
-    "$repo_root/hooks/json-escape.awk" \
-    "$repo_root/hooks/reforge-agy-stop.sh" \
-    "$repo_root/hooks/reforge-claude-stop.sh" \
-    "$repo_root/hooks/reforge-stop.ps1" \
+    "$repo_root/hooks/dsh-hooks.json" \
     "$repo_root/integrations/dsh/cordis.patch.yml" \
     "$repo_root/skills/reforge-analyze/SKILL.md"
 do
@@ -168,172 +153,190 @@ atomic_install_dir() {
     printf 'Installed %s\n' "$target_abs"
 }
 
-selected_skills() {
-    printf '%s\n' reforge-analyze
-    if [ "$with_guard" -eq 1 ]; then
-        printf '%s\n' reforge-plan reforge-apply reforge-verify
-    fi
-}
+write_managed_block_body() {
+    block_dest=$1
+    block_label=$2
+    cat > "$block_dest" <<EOF
+<!-- reforge:start -->
+# Reforge Code Quality Guardrail
 
-skill_source_for() {
-    if [ "$1" = reforge-analyze ]; then
-        printf '%s\n' "$repo_root/skills/reforge-analyze"
-    else
-        printf '%s\n' "$repo_root/tools/reforge-workflow/skills/$1"
-    fi
-}
+Reforge prevents architectural drift, duplicated logic, and test/config gaming through deterministic Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables.
 
-write_agent_instructions() {
-    target_file=$1
-    label=$2
-    mkdir -p "$(dirname "$target_file")"
-    cat > "$target_file" <<EOF
-# Reforge Analysis
+Use the installed \`reforge-analyze\` skill when scanning, inspecting, or refactoring code:
 
-Reforge analyzes refactoring evidence through Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables. Unity is an optional analyzer and the approval workflow is an optional guard.
+- Run \`reforge check <target>\` (or \`--staged\` / \`--diff <ref>\`) before finishing or committing to catch structural regressions and anti-gaming patterns (\`config_tampering\`, \`test_weakening\`, \`coverage_regression\`).
+- Run \`reforge map <target>\` for deterministic architectural truth tables with coverage receipts, or \`reforge analyze <target> --output json\` before broad cleanup or architecture recommendations.
+- Read \`coverage\` and \`suppression\` (including any \`unused_config_suppressions\`) before interpreting zero findings.
+- Do not add suppressions, weaken or delete \`reforge.toml\`, alter thresholds, line-golf, swallow errors, add bare waivers, or weaken/skip tests unless the user explicitly asks.
 
-Use the installed Reforge skills when the user asks to scan, inspect, plan, apply, or verify maintainability/refactoring work:
-
-- \`reforge-analyze\`: run \`reforge check <target>\` for diff-scoped structural/anti-gaming checks, \`reforge map <target>\` for architectural truth tables, or \`reforge analyze <target> --output json\` before broad cleanup or architecture recommendations.
-- If the optional guard was explicitly installed, \`reforge-plan\`, \`reforge-apply\`, and \`reforge-verify\` manage its approval artifacts. They are not prerequisites for analysis.
-
-Keep Reforge workflow artifacts durable and schema-valid. Do not add suppressions, weaken \`reforge.toml\`, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
-
-Installed for: $label.
+Installed for: $block_label.
+<!-- reforge:end -->
 EOF
 }
 
 write_cursor_rule() {
-    target_file=$1
-    mkdir -p "$(dirname "$target_file")"
-    cat > "$target_file" <<'EOF'
+    cursor_dest=$1
+    mkdir -p "$(dirname "$cursor_dest")"
+    cat > "$cursor_dest" <<'EOF'
 ---
-description: Reforge evidence-driven refactoring workflow
+description: Reforge evidence-driven code quality guardrails
 alwaysApply: true
 ---
-# Reforge Analysis
+<!-- reforge:start -->
+# Reforge Code Quality Guardrail
 
-Use Reforge for maintainability/refactoring scans, diff-scoped checks, and approval-gated refactor workflows.
+Use Reforge for diff-scoped structural review, architectural maps, and repository-scale Codebase/Dataflow analysis:
 
-- Run `reforge check <target>` on changed files and `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
-- Only when the optional guard was explicitly installed, use `reforge-workflow` artifact v6 commands for approval-gated changes.
-- Do not edit source during planning. Edit only after an explicit approved Reforge workflow exists.
-- Keep workflow artifacts durable and schema-valid.
-- Do not add suppressions, weaken `reforge.toml`, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+- Run `reforge check <target>` on changed files before finishing or committing, `reforge map <target>` for architectural orientation, and `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
+- Treat advisory findings as inspection prompts, not a blind zero-issue loop. Never clear findings by line-golfing, swallowing errors, adding bare waivers, slicing code into trivial pass-through wrappers, or skipping/weakening/deleting tests.
+- Read `coverage` and `suppression` (including any `unused_config_suppressions`) before interpreting zero findings.
+- Do not add suppressions, weaken or delete `reforge.toml`, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+<!-- reforge:end -->
 EOF
 }
 
-install_skill_set() {
-    dest_parent=$1
-    for skill in $(selected_skills); do
-        target_skill="$dest_parent/$skill"
-        if [ -e "$target_skill" ] && [ "$force" -ne 1 ] && grep -q "name: $skill" "$target_skill/SKILL.md" 2>/dev/null; then
-            printf 'Skill already installed at %s\n' "$target_skill"
-        else
-            atomic_install_dir "$(skill_source_for "$skill")" "$target_skill"
-        fi
-    done
+upsert_managed_instruction_file() {
+    upsert_target=$1
+    upsert_label=$2
+    upsert_dir=$(dirname "$upsert_target")
+    mkdir -p "$upsert_dir"
+    upsert_block=$(mktemp "$upsert_dir/.reforge-block.XXXXXX")
+    cleanup_block_file="$upsert_block"
+    write_managed_block_body "$upsert_block" "$upsert_label"
+
+    upsert_tmp=$(mktemp "$upsert_dir/.$(basename "$upsert_target").stage.XXXXXX")
+    cleanup_tmp_file="$upsert_tmp"
+
+    if [ ! -f "$upsert_target" ]; then
+        cp "$upsert_block" "$upsert_tmp"
+    else
+        awk -v block_file="$upsert_block" '
+            BEGIN {
+                start_marker = "<!-- reforge:start -->"
+                end_marker = "<!-- reforge:end -->"
+                line_count = 0
+            }
+            {
+                lines[++line_count] = $0
+            }
+            END {
+                start_idx = 0
+                end_idx = 0
+                for (i = 1; i <= line_count; i++) {
+                    if (start_idx == 0 && lines[i] == start_marker) {
+                        start_idx = i
+                    } else if (start_idx > 0 && end_idx == 0 && lines[i] == end_marker) {
+                        end_idx = i
+                        break
+                    }
+                }
+                if (start_idx > 0 && end_idx > start_idx) {
+                    for (i = 1; i < start_idx; i++) print lines[i]
+                    while ((getline b < block_file) > 0) print b
+                    close(block_file)
+                    for (i = end_idx + 1; i <= line_count; i++) print lines[i]
+                } else {
+                    for (i = 1; i <= line_count; i++) print lines[i]
+                    if (line_count > 0 && lines[line_count] != "") print ""
+                    while ((getline b < block_file) > 0) print b
+                    close(block_file)
+                }
+            }
+        ' "$upsert_target" > "$upsert_tmp"
+    fi
+
+    mv -f "$upsert_tmp" "$upsert_target"
+    cleanup_tmp_file=""
+    rm -f "$upsert_block"
+    cleanup_block_file=""
+    printf 'Installed %s\n' "$upsert_target"
 }
 
 install_instruction_file() {
     instructions=$1
     agent_label=$2
-    if [ -e "$instructions" ] && [ "$force" -ne 1 ]; then
-        if grep -Eq "Reforge (Agent Workflow|Analysis)" "$instructions" 2>/dev/null; then
-            printf 'Instructions already installed at %s\n' "$instructions"
-            return
-        fi
-        echo "Instructions already exist at $instructions. Pass --force to update it." >&2
-        exit 1
-    fi
-    inst_dir=$(dirname "$instructions")
-    mkdir -p "$inst_dir"
-    instruction_tmp=$(mktemp "$inst_dir/.$(basename "$instructions").stage.XXXXXX")
-    cleanup_tmp_file="$instruction_tmp"
     if [ "$agent_label" = cursor ]; then
+        if [ -e "$instructions" ] && [ "$force" -ne 1 ]; then
+            if grep -Eq "Reforge (Agent Workflow|Analysis|Code Quality Guardrail)" "$instructions" 2>/dev/null; then
+                printf 'Instructions already installed at %s\n' "$instructions"
+                return
+            fi
+            echo "Instructions already exist at $instructions. Pass --force to update it." >&2
+            exit 1
+        fi
+        inst_dir=$(dirname "$instructions")
+        mkdir -p "$inst_dir"
+        instruction_tmp=$(mktemp "$inst_dir/.$(basename "$instructions").stage.XXXXXX")
+        cleanup_tmp_file="$instruction_tmp"
         write_cursor_rule "$instruction_tmp"
-    else
-        write_agent_instructions "$instruction_tmp" "$agent_label"
+        mv -f "$instruction_tmp" "$instructions"
+        cleanup_tmp_file=""
+        printf 'Installed %s\n' "$instructions"
+        return
     fi
-    mv -f "$instruction_tmp" "$instructions"
-    cleanup_tmp_file=""
-    printf 'Installed %s\n' "$instructions"
+    upsert_managed_instruction_file "$instructions" "$agent_label"
 }
 
-install_dsh_hook_example() {
-    target_file=$1
+install_skill_set() {
+    dest_parent=$1
+    target_skill="$dest_parent/reforge-analyze"
+    if [ -e "$target_skill" ] && [ "$force" -ne 1 ] && grep -q "name: reforge-analyze" "$target_skill/SKILL.md" 2>/dev/null; then
+        printf 'Skill already installed at %s\n' "$target_skill"
+    else
+        atomic_install_dir "$repo_root/skills/reforge-analyze" "$target_skill"
+    fi
+}
+
+install_dsh_hook_bundle() {
+    dsh_root=$1
+    mkdir -p "$dsh_root/hooks"
+    dsh_root_abs=$(CDPATH= cd "$dsh_root" && pwd -P)
+    hooks_dest="$dsh_root_abs/hooks/dsh-hooks.json"
+    hooks_tmp=$(mktemp "$dsh_root_abs/hooks/.dsh-hooks.json.stage.XXXXXX")
+    cleanup_tmp_file="$hooks_tmp"
+    cp "$repo_root/hooks/dsh-hooks.json" "$hooks_tmp"
+    mv -f "$hooks_tmp" "$hooks_dest"
+    cleanup_tmp_file=""
+
+    target_file="$dsh_root_abs/cordis.patch.reforge.yml"
     if [ -e "$target_file" ] && [ "$force" -ne 1 ]; then
-        if grep -q "dsh-hooks-claude-code" "$target_file" 2>/dev/null; then
+        if grep -q "dsh-hooks-claude-code" "$target_file" 2>/dev/null && ! grep -q "__REFORGE_DSH_" "$target_file" 2>/dev/null; then
             printf 'DSH hook example already installed at %s\n' "$target_file"
             return
         fi
-        echo "DSH hook example already exists at $target_file. Pass --force to update it." >&2
-        exit 1
+        if ! grep -q "dsh-hooks-claude-code" "$target_file" 2>/dev/null; then
+            echo "DSH hook example already exists at $target_file. Pass --force to update it." >&2
+            exit 1
+        fi
     fi
-    dsh_dir=$(dirname "$target_file")
-    mkdir -p "$dsh_dir"
-    tmp_file=$(mktemp "$dsh_dir/.$(basename "$target_file").stage.XXXXXX")
+
+    tmp_file=$(mktemp "$dsh_root_abs/.cordis.patch.reforge.yml.stage.XXXXXX")
     cleanup_tmp_file="$tmp_file"
-    cp "$repo_root/integrations/dsh/cordis.patch.yml" "$tmp_file"
+    awk -v cfg="$hooks_dest" -v root="$dsh_root_abs" '
+        {
+            while ((i = index($0, "__REFORGE_DSH_HOOKS_CONFIG__")) > 0) {
+                $0 = substr($0, 1, i - 1) cfg substr($0, i + 28)
+            }
+            while ((i = index($0, "__REFORGE_DSH_PLUGIN_ROOT__")) > 0) {
+                $0 = substr($0, 1, i - 1) root substr($0, i + 27)
+            }
+            print
+        }
+    ' "$repo_root/integrations/dsh/cordis.patch.yml" > "$tmp_file"
     mv -f "$tmp_file" "$target_file"
     cleanup_tmp_file=""
     printf 'Installed %s\n' "$target_file"
 }
 
-copy_stop_hook_helpers() {
-    dest_hooks=$1
-    cp "$repo_root/hooks/stop-common.sh" "$dest_hooks/stop-common.sh"
-    cp "$repo_root/hooks/json-top-field.awk" "$dest_hooks/json-top-field.awk"
-    cp "$repo_root/hooks/json-escape.awk" "$dest_hooks/json-escape.awk"
-    cp "$repo_root/hooks/reforge-stop.ps1" "$dest_hooks/reforge-stop.ps1"
-    chmod +x "$dest_hooks/stop-common.sh"
-}
-
-escape_sh_dquote() {
-    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g'
-}
-
-write_agy_hooks_json() {
-    dest_file=$1
-    fallback_root=$2
-    escaped_root=$(escape_sh_dquote "$fallback_root")
-    raw_cmd="sh \"\${PLUGIN_ROOT:-$escaped_root}/hooks/reforge-agy-stop.sh\""
-    json_cmd=$(printf '%s' "$raw_cmd" | awk -f "$repo_root/hooks/json-escape.awk")
-    cat > "$dest_file" <<EOF
-{
-  "reforge-check": {
-    "Stop": [
-      {
-        "type": "command",
-        "command": "$json_cmd",
-        "timeout": 30
-      }
-    ]
-  }
-}
-EOF
-}
-
 install_agy_plugin() {
     target_plugin_dir=$1
-    is_project_local=${2:-0}
     stage_source=$(make_temp_dir "reforge-agy-plugin")
     cleanup_stage_source="$stage_source"
-    mkdir -p "$stage_source/hooks" "$stage_source/rules" "$stage_source/skills"
+    mkdir -p "$stage_source/rules" "$stage_source/skills"
     cp "$repo_root/.antigravity-plugin/plugin.json" "$stage_source/plugin.json"
-    if [ "$is_project_local" -eq 1 ]; then
-        write_agy_hooks_json "$stage_source/hooks.json" "."
-    else
-        resolved_plugin_dir=$(resolve_target_abs "$target_plugin_dir")
-        write_agy_hooks_json "$stage_source/hooks.json" "$resolved_plugin_dir"
-    fi
-    copy_stop_hook_helpers "$stage_source/hooks"
-    cp "$repo_root/hooks/reforge-agy-stop.sh" "$stage_source/hooks/reforge-agy-stop.sh"
-    chmod +x "$stage_source/hooks/reforge-agy-stop.sh"
-    write_agent_instructions "$stage_source/rules/AGENTS.md" agy
-    for skill in $(selected_skills); do
-        cp -R "$(skill_source_for "$skill")" "$stage_source/skills/$skill"
-    done
+    cp "$repo_root/hooks.json" "$stage_source/hooks.json"
+    write_managed_block_body "$stage_source/rules/AGENTS.md" agy
+    cp -R "$repo_root/skills/reforge-analyze" "$stage_source/skills/reforge-analyze"
     atomic_install_dir "$stage_source" "$target_plugin_dir"
     rm -rf "$stage_source"
     cleanup_stage_source=""
@@ -346,12 +349,7 @@ install_claude_plugin() {
     mkdir -p "$stage_source/.claude-plugin" "$stage_source/hooks" "$stage_source/skills"
     cp "$repo_root/.claude-plugin/plugin.json" "$stage_source/.claude-plugin/plugin.json"
     cp "$repo_root/hooks/hooks.json" "$stage_source/hooks/hooks.json"
-    copy_stop_hook_helpers "$stage_source/hooks"
-    cp "$repo_root/hooks/reforge-claude-stop.sh" "$stage_source/hooks/reforge-claude-stop.sh"
-    chmod +x "$stage_source/hooks/reforge-claude-stop.sh"
-    for skill in $(selected_skills); do
-        cp -R "$(skill_source_for "$skill")" "$stage_source/skills/$skill"
-    done
+    cp -R "$repo_root/skills/reforge-analyze" "$stage_source/skills/reforge-analyze"
     atomic_install_dir "$stage_source" "$target_plugin_dir"
     rm -rf "$stage_source"
     cleanup_stage_source=""
@@ -423,45 +421,22 @@ install_codex_global() {
     codex_base=$(portable_agent_base codex "$allow_explicit")
     target_plugin="$codex_base/plugins/reforge"
     target_skills="$codex_base/skills"
-    target_agents="$codex_base/agents"
     if [ "$allow_explicit" -eq 1 ]; then
         [ -z "$explicit_plugin_dir" ] || target_plugin="$explicit_plugin_dir"
         [ -z "$explicit_skills_dir" ] || target_skills="$explicit_skills_dir"
-        [ -z "$explicit_agent_dir" ] || target_agents="$explicit_agent_dir"
     fi
 
     if [ "$mode" = plugin ]; then
         stage_source=$(make_temp_dir "reforge-codex-plugin")
         cleanup_stage_source="$stage_source"
-        mkdir -p "$stage_source/.codex-plugin" "$stage_source/skills" "$stage_source/.codex/agents"
+        mkdir -p "$stage_source/.codex-plugin" "$stage_source/skills"
         cp "$repo_root/.codex-plugin/plugin.json" "$repo_root/.codex-plugin/bundle.json" "$stage_source/.codex-plugin/"
-        for skill in $(selected_skills); do
-            cp -R "$(skill_source_for "$skill")" "$stage_source/skills/$skill"
-        done
-        if [ "$install_agent" -eq 1 ]; then
-            cp "$repo_root/tools/reforge-workflow/agents/reforge-investigator.toml" "$stage_source/.codex/agents/"
-        fi
+        cp -R "$repo_root/skills/reforge-analyze" "$stage_source/skills/reforge-analyze"
         atomic_install_dir "$stage_source" "$target_plugin"
         rm -rf "$stage_source"
         cleanup_stage_source=""
     else
-        for skill in $(selected_skills); do
-            atomic_install_dir "$(skill_source_for "$skill")" "$target_skills/$skill"
-        done
-        if [ "$install_agent" -eq 1 ]; then
-            mkdir -p "$target_agents"
-            agent_target="$target_agents/reforge-investigator.toml"
-            if [ -e "$agent_target" ] && [ "$force" -ne 1 ]; then
-                echo "Agent already exists at $agent_target. Pass --force to update it." >&2
-                exit 1
-            fi
-            agent_stage=$(mktemp "$target_agents/.reforge-investigator.toml.stage.XXXXXX")
-            cleanup_tmp_file="$agent_stage"
-            cp "$repo_root/tools/reforge-workflow/agents/reforge-investigator.toml" "$agent_stage"
-            mv -f "$agent_stage" "$agent_target"
-            cleanup_tmp_file=""
-            printf 'Installed %s\n' "$agent_target"
-        fi
+        atomic_install_dir "$repo_root/skills/reforge-analyze" "$target_skills/reforge-analyze"
     fi
 }
 
@@ -470,7 +445,7 @@ install_agy_agent() {
     base=$(portable_agent_base agy "$allow_explicit")
     if [ -n "$project_dir" ]; then
         if [ "$mode" = plugin ]; then
-            install_agy_plugin "$project_dir/.agents/plugins/reforge" 1
+            install_agy_plugin "$project_dir/.agents/plugins/reforge"
         else
             install_instruction_file "$project_dir/AGENTS.md" agy
             install_skill_set "$project_dir/.agents/skills"
@@ -483,7 +458,7 @@ install_agy_agent() {
         if [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_plugin_dir" ]; then
             target_plugin="$explicit_plugin_dir"
         fi
-        install_agy_plugin "$target_plugin" 0
+        install_agy_plugin "$target_plugin"
     else
         target_skills="$base/skills"
         if [ "$allow_explicit" -eq 1 ] && [ -n "$explicit_skills_dir" ]; then
@@ -513,9 +488,9 @@ try_install_claude_global_plugin() {
 install_dsh_hook_for_scope() {
     base=$1
     if [ -n "$project_dir" ]; then
-        install_dsh_hook_example "$project_dir/.dsh/cordis.patch.reforge.yml"
+        install_dsh_hook_bundle "$project_dir/.dsh"
     else
-        install_dsh_hook_example "$base/cordis.patch.reforge.yml"
+        install_dsh_hook_bundle "$base"
     fi
 }
 
@@ -561,6 +536,4 @@ fi
 if [ "$install_cli" -eq 1 ]; then
     command -v cargo >/dev/null 2>&1 || { echo "cargo is required; pass --skip-cli to omit the CLI" >&2; exit 1; }
     cargo install --path "$repo_root/tools/reforge" --locked
-    if [ "$with_unity" -eq 1 ]; then cargo install --path "$repo_root/tools/reforge-unity" --locked; fi
-    if [ "$with_guard" -eq 1 ]; then cargo install --path "$repo_root/tools/reforge-workflow" --locked; fi
 fi

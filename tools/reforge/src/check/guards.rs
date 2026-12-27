@@ -106,27 +106,32 @@ fn check_unresolved_limitation_growth(
         .map(|issue| issue.analysis.as_str())
         .collect();
 
-    for analysis in disappeared_analyses {
-        let (Some(before_cov), Some(after_cov)) = (
-            baseline.coverage.get(analysis),
-            report.coverage.get(analysis),
-        ) else {
+    for (analysis, after_cov) in &report.coverage {
+        let Some(before_cov) = baseline.coverage.get(analysis) else {
             continue;
         };
+        let had_disappeared = disappeared_analyses.contains(analysis.as_str());
         let before_counts = before_cov.unresolved_limitation_counts();
         let after_counts = after_cov.unresolved_limitation_counts();
         for (code, after) in after_counts {
             let before = before_counts.get(&code).copied().unwrap_or(0);
             if after > before {
+                let message = if had_disappeared {
+                    format!(
+                        "Analysis `{analysis}` limitation `{code}` increased from {before} to {after} while baseline issue(s) disappeared"
+                    )
+                } else {
+                    format!(
+                        "Analysis `{analysis}` limitation `{code}` increased from {before} to {after} relative to baseline (coverage regression)"
+                    )
+                };
                 out.push(guard_finding(GuardAlert {
                     rule: COVERAGE_REGRESSION_RULE,
                     kind: "unresolved_edge_growth",
                     path: analysis,
                     line: 1,
-                    message: format!(
-                        "Analysis `{analysis}` limitation `{code}` increased from {before} to {after} while baseline issue(s) disappeared"
-                    ),
-                    action: "Verify that disappearing issues were genuinely resolved rather than hidden behind dynamic dispatch or unresolved imports.",
+                    message,
+                    action: "Verify that code changes did not degrade static resolution behind dynamic dispatch or unresolved imports.",
                 }));
             }
         }
@@ -153,10 +158,47 @@ mod tests {
 
     use super::*;
     use reforge_schema::{
-        AnalysisCoverage, CoverageLimitation, CoverageStatus, EntityRef, Evidence, Issue,
-        IssueInput, IssueKind, Producer, ReportInput, Subject, SuppressionSummary, Target,
-        default_provenance,
+        AnalysisCoverage, AnalysisProvenance, CoverageLimitation, CoverageStatus, EntityRef,
+        Evidence, IDENTITY_SCHEME, Issue, IssueInput, IssueKind, Producer, ReportInput,
+        ReportProvenance, RuleProvenance, Subject, SuppressionSummary, Target,
     };
+
+    fn test_provenance(
+        coverage: &BTreeMap<String, AnalysisCoverage>,
+        issues: &[Issue],
+    ) -> ReportProvenance {
+        let analyses = coverage
+            .keys()
+            .map(|analysis| {
+                (
+                    analysis.clone(),
+                    AnalysisProvenance {
+                        config_digest: format!("cfg7-{analysis}"),
+                        policy_digest: format!("pol7-{analysis}"),
+                    },
+                )
+            })
+            .collect();
+        let rules = issues
+            .iter()
+            .flat_map(|issue| issue.evidence.iter().map(|ev| ev.rule.clone()))
+            .map(|rule| {
+                (
+                    rule.clone(),
+                    RuleProvenance {
+                        semantic_version: "1.0.0".into(),
+                        evaluation_digest: format!("eval7-{rule}"),
+                    },
+                )
+            })
+            .collect();
+        ReportProvenance {
+            identity_scheme: IDENTITY_SCHEME.into(),
+            scope_digest: "scope7-test".into(),
+            analyses,
+            rules,
+        }
+    }
 
     fn make_report(unresolved_edges: usize, suppressed: usize, with_issue: bool) -> Report {
         let coverage = BTreeMap::from([(
@@ -192,6 +234,7 @@ mod tests {
         } else {
             Vec::new()
         };
+        let provenance = test_provenance(&coverage, &issues);
         Report::new(ReportInput {
             producer: Producer {
                 name: "reforge.analyze".into(),
@@ -203,10 +246,11 @@ mod tests {
                 workspace_identity: "rw5-test".into(),
                 source_revision: None,
             },
-            provenance: default_provenance(&coverage, &issues),
+            provenance,
             suppression: SuppressionSummary {
                 evidence_count: suppressed,
                 by_rule: BTreeMap::new(),
+                unused_config_suppressions: Vec::new(),
             },
             coverage,
             issues,
@@ -217,7 +261,7 @@ mod tests {
     fn baseline_guards_flag_suppression_and_unresolved_edge_regressions() {
         let baseline = make_report(2, 0, true);
         let mut current = make_report(5, 1, false);
-        current.baseline_comparison = Some(current.compare_to(&baseline));
+        current.baseline_comparison = Some(crate::compare_reports(&current, &baseline).unwrap());
 
         let findings = evaluate_baseline_guards(&current, &baseline, &[]);
         assert!(
@@ -228,14 +272,30 @@ mod tests {
         );
         assert!(
             findings.iter().any(|f| {
-                f.message.contains("unresolved_flow_edge") && f.message.contains("from 2 to 5")
+                f.message.contains("unresolved_flow_edge")
+                    && f.message.contains("from 2 to 5")
+                    && f.message.contains("disappeared")
             }),
             "expected unresolved_edge_growth finding: {findings:?}"
         );
 
-        let mut benign = make_report(5, 0, true);
-        benign.baseline_comparison = Some(benign.compare_to(&baseline));
-        let benign_findings = evaluate_baseline_guards(&benign, &baseline, &[]);
-        assert!(benign_findings.is_empty(), "{benign_findings:?}");
+        // Even when no baseline issue disappeared, unresolved_* growth is flagged as coverage regression.
+        let mut regressed = make_report(5, 0, true);
+        regressed.baseline_comparison = Some(crate::compare_reports(&regressed, &baseline).unwrap());
+        let regressed_findings = evaluate_baseline_guards(&regressed, &baseline, &[]);
+        assert!(
+            regressed_findings.iter().any(|f| {
+                f.message.contains("unresolved_flow_edge")
+                    && f.message.contains("from 2 to 5")
+                    && f.message.contains("coverage regression")
+            }),
+            "expected unresolved_edge_growth even without disappeared issue: {regressed_findings:?}"
+        );
+
+        // Stable or shrinking unresolved counts must pass cleanly.
+        let mut stable = make_report(2, 0, true);
+        stable.baseline_comparison = Some(crate::compare_reports(&stable, &baseline).unwrap());
+        let stable_findings = evaluate_baseline_guards(&stable, &baseline, &[]);
+        assert!(stable_findings.is_empty(), "{stable_findings:?}");
     }
 }

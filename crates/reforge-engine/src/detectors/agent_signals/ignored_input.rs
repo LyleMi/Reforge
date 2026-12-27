@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::detectors::facts::{
@@ -7,7 +7,7 @@ use crate::detectors::facts::{
 };
 use crate::detectors::similarity::SourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
-use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, RelatedLocation, Rule};
 use crate::scan::paths::relative_path;
 
 pub(super) fn detect(
@@ -138,13 +138,26 @@ fn check_handler_schema_usage<'a>(
     ordinals: &mut BTreeMap<(&'a str, &'a str, &'a str, &'a str), usize>,
     out: &mut Vec<DetectedEvidence>,
 ) {
-    if binding_is_forwarded_whole(check.param_name, check.body) {
+    let aliases = collect_binding_aliases(check.param_name, check.body);
+    if aliases
+        .iter()
+        .any(|name| binding_is_forwarded_whole(name, check.body))
+    {
+        return;
+    }
+    let (destructured_fields, has_rest_destructure) =
+        collect_destructured_fields(&aliases, check.body);
+    if has_rest_destructure {
         return;
     }
     let mut used = Vec::new();
     let mut ignored = Vec::new();
     for (field, field_line) in &check.schema.fields {
-        if handler_reads_field(check.body, check.param_name, field) {
+        if destructured_fields.contains(field.as_str())
+            || aliases
+                .iter()
+                .any(|name| handler_reads_field(check.body, name, field))
+        {
             used.push(field.as_str());
         } else {
             ignored.push((field.as_str(), *field_line));
@@ -220,25 +233,165 @@ fn build_ignored_schema_detection(
                 "handler `{}` reads `{}` fields directly but ignores `{}` from `{}`",
                 entry.handler_name, check.param_name, ignored_names, schema.name
             ),
-            vec![DetectedMeasurement::measurement(
-                MetricId::FunctionLoc,
-                entry.span_lines(),
-                "lines",
-            )],
+            Vec::new(),
         )
         .with_related_locations(related)
         .with_symbol_subject("handler", &entry.handler_name, Some(discriminator)),
     )
 }
 
+fn collect_binding_aliases(param_name: &str, body: &str) -> Vec<String> {
+    let mut aliases = vec![param_name.to_string()];
+    let mut seen = BTreeSet::from([param_name.to_string()]);
+    for _ in 0..2 {
+        let mut added = Vec::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                continue;
+            }
+            let code = strip_code_line_literals_and_comments(trimmed);
+            if let Some((lhs_ident, rhs_ident)) = parse_simple_alias_assignment(&code)
+                && seen.contains(rhs_ident)
+                && !seen.contains(lhs_ident)
+            {
+                added.push(lhs_ident.to_string());
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        for name in added {
+            seen.insert(name.clone());
+            aliases.push(name);
+        }
+    }
+    aliases
+}
+
+fn parse_simple_alias_assignment(code: &str) -> Option<(&str, &str)> {
+    let trimmed = code.trim().trim_end_matches(';').trim();
+    let without_kw = trimmed
+        .strip_prefix("const ")
+        .or_else(|| trimmed.strip_prefix("let mut "))
+        .or_else(|| trimmed.strip_prefix("let "))
+        .or_else(|| trimmed.strip_prefix("var "))
+        .unwrap_or(trimmed);
+    let (lhs, rhs) = without_kw.split_once('=')?;
+    if rhs.starts_with('=') {
+        return None;
+    }
+    let lhs_ident = lhs.split(':').next()?.trim();
+    let rhs_ident = rhs
+        .trim()
+        .strip_prefix("&mut ")
+        .or_else(|| rhs.trim().strip_prefix('&'))
+        .unwrap_or(rhs.trim())
+        .trim();
+    (is_simple_ident(lhs_ident) && is_simple_ident(rhs_ident)).then_some((lhs_ident, rhs_ident))
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || matches!(ch, '_' | '$'))
+        && s.chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$'))
+}
+
+/// Extract fields read via JS/TS object destructuring (`const { a, b: alias, c = 1 } = payload;`,
+/// including multiline destructuring) and report whether rest destructuring (`...rest`) captures
+/// all remaining fields.
+fn collect_destructured_fields(aliases: &[String], body: &str) -> (BTreeSet<String>, bool) {
+    let code = body
+        .lines()
+        .map(strip_code_line_literals_and_comments)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut fields = BTreeSet::new();
+    let mut has_rest = false;
+    let bytes = code.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        let Some(close) = find_matching_brace(&code, i) else {
+            break;
+        };
+        let after_brace = code[close + 1..].trim_start();
+        if let Some(after_eq) = after_brace.strip_prefix('=')
+            && !after_eq.starts_with('=')
+        {
+            let rhs_raw = after_eq.trim_start();
+            let rhs_ident = rhs_raw
+                .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
+                .next()
+                .unwrap_or("");
+            let rhs_after = rhs_raw[rhs_ident.len()..].trim_start();
+            let is_direct_alias = !rhs_ident.is_empty()
+                && !rhs_after.starts_with('.')
+                && !rhs_after.starts_with('[')
+                && aliases.iter().any(|alias| alias == rhs_ident);
+            if is_direct_alias {
+                parse_destructure_pattern(&code[i + 1..close], &mut fields, &mut has_rest);
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (fields, has_rest)
+}
+
+fn find_matching_brace(code: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, ch) in code[open_idx..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_destructure_pattern(inside: &str, fields: &mut BTreeSet<String>, has_rest: &mut bool) {
+    for part in split_top_level_commas(inside) {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("...") {
+            *has_rest = true;
+            continue;
+        }
+        let key = trimmed.split([':', '=']).next().unwrap_or("").trim();
+        if is_simple_ident(key) {
+            fields.insert(key.to_string());
+        }
+    }
+}
+
 fn handler_reads_field(body: &str, param_name: &str, field: &str) -> bool {
     let dot_needle = format!("{param_name}.{field}");
+    let opt_chain_needle = format!("{param_name}?.{field}");
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        if contains_bounded_token(trimmed, &dot_needle, true) {
+        if contains_bounded_token(trimmed, &dot_needle, true)
+            || contains_bounded_token(trimmed, &opt_chain_needle, true)
+        {
             return true;
         }
         if trimmed.contains(&format!("{param_name}[\"{field}\"]"))
@@ -259,6 +412,7 @@ fn binding_is_forwarded_whole(param_name: &str, body: &str) -> bool {
         format!("asdict({param_name})"),
         format!("vars({param_name})"),
         format!("json.dumps({param_name}"),
+        format!("JSON.stringify({param_name}"),
     ];
     if dump_markers
         .iter()
@@ -267,13 +421,14 @@ fn binding_is_forwarded_whole(param_name: &str, body: &str) -> bool {
         return true;
     }
     let unpack_needle = format!("**{param_name}");
+    let js_spread_needle = format!("...{param_name}");
     for (idx, line) in body.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
         let code = strip_code_line_literals_and_comments(trimmed);
-        if has_double_star_unpack(&code, &unpack_needle) {
+        if has_prefix_unpack(&code, &unpack_needle) || has_prefix_unpack(&code, &js_spread_needle) {
             return true;
         }
         if idx > 0
@@ -287,7 +442,7 @@ fn binding_is_forwarded_whole(param_name: &str, body: &str) -> bool {
     false
 }
 
-fn has_double_star_unpack(code: &str, needle: &str) -> bool {
+fn has_prefix_unpack(code: &str, needle: &str) -> bool {
     let bytes = code.as_bytes();
     code.match_indices(needle).any(|(idx, _)| {
         let before_ok = code[..idx]
@@ -302,15 +457,106 @@ fn has_double_star_unpack(code: &str, needle: &str) -> bool {
     })
 }
 
+const CONTROL_FLOW_KEYWORDS: &[&str] = &[
+    "if", "elif", "while", "for", "switch", "catch", "return", "yield", "await", "assert", "and",
+    "or", "not", "in", "is", "typeof", "delete", "match", "else", "case", "with", "throw",
+];
+
 fn is_passed_as_call_arg(code: &str, param_name: &str) -> bool {
-    if !code.contains('(') {
+    let bytes = code.as_bytes();
+    for (open_idx, ch) in code.char_indices() {
+        if ch != '(' {
+            continue;
+        }
+        if !is_call_open_paren(code, bytes, open_idx) {
+            continue;
+        }
+        let Some(close_idx) = find_matching_paren(code, open_idx) else {
+            continue;
+        };
+        let args_str = &code[open_idx + 1..close_idx];
+        for arg in split_top_level_commas(args_str) {
+            let trimmed = arg.trim();
+            // Handle Python keyword arguments like `fn(data=payload)` while rejecting `fn(param == None)`.
+            let value = if let Some((lhs, rhs)) = trimmed.split_once('=')
+                && !rhs.starts_with('=')
+                && is_simple_ident(lhs.trim())
+            {
+                rhs.trim()
+            } else {
+                trimmed
+            };
+            let stripped = value
+                .strip_prefix("&mut ")
+                .or_else(|| value.strip_prefix('&'))
+                .or_else(|| value.strip_prefix("..."))
+                .or_else(|| value.strip_prefix("**"))
+                .unwrap_or(value)
+                .trim();
+            if stripped == param_name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_call_open_paren(code: &str, bytes: &[u8], open_idx: usize) -> bool {
+    let before = code[..open_idx].trim_end();
+    if before.is_empty() {
         return false;
     }
-    let bytes = code.as_bytes();
-    code.match_indices(param_name).any(|(idx, _)| {
-        let before = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
-        let after = bytes.get(idx + param_name.len()).copied();
-        matches!(before, Some(b'(' | b',' | b' ' | b'='))
-            && matches!(after, Some(b')' | b',' | b' '))
-    })
+    let last_byte = bytes[before.len() - 1];
+    if !(last_byte.is_ascii_alphanumeric() || matches!(last_byte, b'_' | b'$' | b'>')) {
+        return false;
+    }
+    let ident = before
+        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$')))
+        .next()
+        .unwrap_or("");
+    !ident.is_empty() && !CONTROL_FLOW_KEYWORDS.contains(&ident)
+}
+
+fn find_matching_paren(code: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, ch) in code[open_idx..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            ',' if paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(&text[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= text.len() {
+        parts.push(&text[start..]);
+    }
+    parts
 }

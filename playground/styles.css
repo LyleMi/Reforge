@@ -1,6 +1,6 @@
 :root {
-  --night: #071920; --paper: #fffdf8; --canvas: #efeee8; --ink: #142b33;
-  --muted: #64777b; --line: #d5dbd7; --orange: #ef6a32; --orange-soft: #fff0e7; --cyan: #3dc8c7; --cyan-soft: #e5f5f3;
+  --night: #091b23; --paper: #fffdfa; --canvas: #f3f1eb; --ink: #13272f;
+  --muted: #536a72; --line: #d9ddd8; --orange: #ed6b2f; --orange-soft: #fff0e7; --cyan: #42c5c7; --cyan-soft: #e4f5f3;
   --font-mono: "SFMono-Regular", Consolas, monospace;
   font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
   color: var(--ink); background: var(--canvas); font-synthesis: none;

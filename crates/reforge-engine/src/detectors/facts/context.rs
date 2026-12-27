@@ -99,35 +99,7 @@ fn is_rust_cfg_test_line(trimmed: &str) -> bool {
 }
 
 fn find_inline_rust_mod_span(lines: &[&str], cfg_idx: usize) -> Option<(usize, usize)> {
-    let mut cursor = cfg_idx + 1;
-    while cursor < lines.len() {
-        let trimmed = lines[cursor].trim();
-        if trimmed.is_empty() || trimmed.starts_with("#[") || trimmed.starts_with("//") {
-            cursor += 1;
-            continue;
-        }
-        if !trimmed.starts_with("mod ") && !trimmed.starts_with("pub mod ") {
-            return None;
-        }
-        if !trimmed.contains('{') {
-            return None;
-        }
-        let mut depth: isize = 0;
-        for (offset, line) in lines[cursor..].iter().enumerate() {
-            for ch in line.chars() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-            }
-            if depth <= 0 {
-                return Some((cursor, cursor + offset));
-            }
-        }
-        return Some((cursor, lines.len() - 1));
-    }
-    None
+    super::rust_braces::find_inline_rust_mod_span(lines, cfg_idx)
 }
 
 #[derive(Clone, Copy)]

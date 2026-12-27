@@ -1,13 +1,13 @@
-use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
-use tree_sitter::{Language, Parser, Tree};
+use anyhow::{Result, bail};
 
 use crate::evidence_analysis::DetectedEvidenceInput;
-use crate::lang::{LanguageFamily, adapter_for_source};
+pub use crate::index::SourceFile;
+#[cfg(test)]
+pub(crate) use crate::index::parse_source_files;
+pub(crate) use crate::index::{ParsedSourceFile, is_test_path};
+use crate::lang::LanguageFamily;
 use crate::model::{DetectedEvidence, DetectedMeasurement, RelatedLocation, Rule};
 
 mod comparison;
@@ -23,13 +23,7 @@ pub use index::SimilarityComparisonStats;
 
 type TokenId = u32;
 
-const PARALLEL_LCS_MIN_CANDIDATES: usize = 32;
 const PARALLEL_BUCKET_MIN_TOTAL: usize = 64;
-
-thread_local! {
-    static THREAD_PARSER: RefCell<(Parser, Option<Language>)> =
-        RefCell::new((Parser::new(), None));
-}
 
 #[derive(Debug, Clone)]
 pub struct SimilarFunctionOptions {
@@ -37,20 +31,6 @@ pub struct SimilarFunctionOptions {
     pub min_tokens: usize,
     pub threshold: f64,
     pub include_test_similarity: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct SourceFile {
-    pub path: PathBuf,
-    pub display_path: String,
-    pub source: Arc<str>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedSourceFile {
-    pub file: SourceFile,
-    pub family: LanguageFamily,
-    pub tree: Tree,
 }
 
 #[derive(Debug, Clone)]
@@ -64,17 +44,6 @@ pub trait SimilarFunctionProgress {
     fn report_extract_progress(&mut self, _completed: usize, _total: usize, _path: &str) {}
 
     fn report_compare_progress(&mut self, _completed: usize, _total: usize) {}
-}
-
-#[cfg(test)]
-impl SourceFile {
-    pub(crate) fn new(path: &str, source: &str) -> Self {
-        Self {
-            path: PathBuf::from(path),
-            display_path: path.to_string(),
-            source: source.into(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -171,7 +140,7 @@ pub(crate) fn scan_parsed_similar_functions_report_with_progress(
     let mut candidates = Vec::new();
     let mut interner = TokenInterner::default();
     for (index, file) in files.iter().enumerate() {
-        if options.include_test_similarity || !crate::scan::asmdef::is_test_source(&file.file.path) {
+        if options.include_test_similarity || !is_test_path(&file.file.path) {
             candidates.extend(extract_candidates_from_parsed(
                 file,
                 options.min_tokens,
@@ -189,53 +158,6 @@ pub(crate) fn scan_parsed_similar_functions_report_with_progress(
         candidate_count,
         comparison_stats,
     })
-}
-
-#[cfg(test)]
-pub(crate) fn parse_source_files(files: &[SourceFile]) -> Result<Vec<ParsedSourceFile>> {
-    files
-        .iter()
-        .filter_map(|file| parse_source_file(file.clone()).transpose())
-        .collect()
-}
-
-pub(crate) fn parse_source_file(file: SourceFile) -> Result<Option<ParsedSourceFile>> {
-    let Some(adapter) = adapter_for_source(&file.path, &file.source) else {
-        return Ok(None);
-    };
-    let mut file = file;
-    if let Some(source) = crate::lang::vue_script_source(&file.path, &file.source) {
-        file.source = Arc::from(source);
-    }
-
-    let language = adapter.language();
-    let tree = THREAD_PARSER.with(|cell| -> Result<Option<Tree>> {
-        let mut state = cell.borrow_mut();
-        let (parser, cached_language) = &mut *state;
-        if cached_language.as_ref() != Some(&language) {
-            parser
-                .set_language(&language)
-                .with_context(|| format!("failed to load parser for {}", file.display_path))?;
-            *cached_language = Some(language);
-        } else {
-            parser.reset();
-        }
-        Ok(parser.parse(file.source.as_ref(), None))
-    })?;
-
-    let Some(tree) = tree else {
-        return Ok(None);
-    };
-
-    if tree.root_node().has_error() {
-        return Ok(None);
-    }
-
-    Ok(Some(ParsedSourceFile {
-        file,
-        family: adapter.family,
-        tree,
-    }))
 }
 
 fn validate_options(options: &SimilarFunctionOptions) -> Result<()> {
@@ -345,6 +267,7 @@ fn group_candidate_bucket_indexed(
     let mut bucket_index = BucketIndex::new(candidates, indexes, options.threshold);
     let mut detections = Vec::new();
     let mut used = vec![false; indexes.len()];
+    let mut prior_matches: Vec<Vec<usize>> = vec![Vec::new(); indexes.len()];
     let mut workspace = LcsWorkspace::default();
     let mut stats = SimilarityComparisonStats::default();
 
@@ -352,53 +275,90 @@ fn group_candidate_bucket_indexed(
         if used[representative_pos] {
             continue;
         }
-        let representative_index = indexes[representative_pos];
-        let representative_candidate = &candidates[representative_index];
-
         let query = bucket_index.query_candidates_after(representative_pos, &used);
         stats.multiset_pruned_pairs += query.multiset_pruned;
         stats.indexed_candidate_pairs += query.surviving_positions.len();
 
-        let mut group_positions = vec![representative_pos];
-        let mut lcs_positions = Vec::new();
-        for &candidate_pos in &query.surviving_positions {
-            let candidate_index = indexes[candidate_pos];
-            if representative_candidate.tokens == candidates[candidate_index].tokens {
-                group_positions.push(candidate_pos);
-            } else {
-                lcs_positions.push(candidate_pos);
-            }
-        }
-
-        if !lcs_positions.is_empty() {
-            stats.lcs_comparisons += lcs_positions.len();
-            let batch = LcsBatch {
-                representative: representative_candidate,
-                candidates,
-                indexes,
-                threshold: options.threshold,
-            };
-            let matched = verify_lcs_candidates(&batch, &lcs_positions, &mut workspace);
-            group_positions.extend(matched);
-            group_positions.sort_unstable();
-        }
+        let batch = LcsBatch {
+            representative: &candidates[indexes[representative_pos]],
+            candidates,
+            indexes,
+            threshold: options.threshold,
+        };
+        let forward_matches = verify_forward_matches(
+            &batch,
+            &query.surviving_positions,
+            &mut workspace,
+            &mut stats,
+        );
+        let group_positions =
+            assemble_group_positions(representative_pos, &prior_matches, &forward_matches, &used);
 
         if group_positions.len() >= options.min_group_size {
-            let mut group = Vec::with_capacity(group_positions.len());
-            for pos in group_positions {
-                used[pos] = true;
-                group.push(indexes[pos]);
-            }
+            let group = group_positions
+                .into_iter()
+                .map(|pos| {
+                    used[pos] = true;
+                    indexes[pos]
+                })
+                .collect::<Vec<_>>();
             detections.push(similar_function_detection(
                 candidates,
                 &group,
                 options.min_group_size,
                 options.threshold,
             ));
+        } else {
+            for &later_pos in &forward_matches {
+                prior_matches[later_pos].push(representative_pos);
+            }
         }
     }
 
     (detections, stats)
+}
+
+fn verify_forward_matches(
+    batch: &LcsBatch<'_>,
+    surviving_positions: &[usize],
+    workspace: &mut LcsWorkspace,
+    stats: &mut SimilarityComparisonStats,
+) -> Vec<usize> {
+    let mut forward_matches = Vec::new();
+    let mut lcs_positions = Vec::new();
+    for &candidate_pos in surviving_positions {
+        if batch.representative.tokens == batch.candidates[batch.indexes[candidate_pos]].tokens {
+            forward_matches.push(candidate_pos);
+        } else {
+            lcs_positions.push(candidate_pos);
+        }
+    }
+    if !lcs_positions.is_empty() {
+        stats.lcs_comparisons += lcs_positions.len();
+        forward_matches.extend(verify_lcs_candidates(batch, &lcs_positions, workspace));
+    }
+    forward_matches
+}
+
+fn assemble_group_positions(
+    representative_pos: usize,
+    prior_matches: &[Vec<usize>],
+    forward_matches: &[usize],
+    used: &[bool],
+) -> Vec<usize> {
+    let mut group_positions = Vec::with_capacity(
+        1 + prior_matches[representative_pos].len() + forward_matches.len(),
+    );
+    group_positions.push(representative_pos);
+    for &earlier_pos in &prior_matches[representative_pos] {
+        if !used[earlier_pos] {
+            group_positions.push(earlier_pos);
+        }
+    }
+    group_positions.extend(forward_matches.iter().copied());
+    group_positions.sort_unstable();
+    group_positions.dedup();
+    group_positions
 }
 
 struct LcsBatch<'a> {
@@ -413,36 +373,6 @@ fn verify_lcs_candidates(
     lcs_positions: &[usize],
     workspace: &mut LcsWorkspace,
 ) -> Vec<usize> {
-    let max_threads = available_worker_threads();
-    if lcs_positions.len() >= PARALLEL_LCS_MIN_CANDIDATES && max_threads > 1 {
-        let workers = max_threads.min(lcs_positions.len() / 8).max(1);
-        let chunk_size = lcs_positions.len().div_ceil(workers);
-        return std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for chunk in lcs_positions.chunks(chunk_size) {
-                handles.push(scope.spawn(move || {
-                    let mut local_workspace = LcsWorkspace::default();
-                    chunk
-                        .iter()
-                        .copied()
-                        .filter(|&pos| {
-                            token_similarity_reaches(
-                                &batch.representative.tokens,
-                                &batch.candidates[batch.indexes[pos]].tokens,
-                                batch.threshold,
-                                &mut local_workspace,
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("similarity LCS worker panicked"))
-                .collect()
-        });
-    }
-
     lcs_positions
         .iter()
         .copied()

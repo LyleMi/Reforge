@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
 use reforge_engine::api::{self, AnalyzeOptions};
 use reforge_schema::Report;
 
 use super::{
-    AnalysisArg, ScopeArgs, apply_override, attach_loaded_baseline, load_config, validate_config,
-    write_text_output,
+    AnalysisArg, CliError, ScopeArgs, apply_override, attach_loaded_baseline, load_config,
+    validate_config, value_at, write_text_output,
 };
 
 mod filter;
@@ -18,6 +18,9 @@ mod hints;
 mod ratchets;
 mod rules;
 
+pub(crate) use git_diff::{git_status_porcelain, try_resolve_git_root};
+pub(crate) use hints::{CheckOutput, render_human};
+pub(crate) use rules::check_local_rule_entries;
 use rules::{
     CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, SURFACE_RATCHET_RULE, TEST_WEAKENING_RULE,
 };
@@ -27,24 +30,6 @@ const CHECK_LOCAL_RULES: &[&str] = &[
     CONFIG_TAMPERING_RULE,
     TEST_WEAKENING_RULE,
     COVERAGE_REGRESSION_RULE,
-];
-
-const DEFAULT_CHECK_RULES: &[&str] = &[
-    "reforge.codebase.large_file",
-    "reforge.codebase.long_function",
-    "reforge.codebase.dependency_cycle",
-    "reforge.codebase.similar_functions",
-    "reforge.codebase.shadowed_abstraction",
-    "reforge.codebase.parallel_implementation",
-    "reforge.codebase.duplicate_type_shape",
-    "reforge.codebase.duplicate_file",
-    "reforge.codebase.redefined_name",
-    "reforge.codebase.adapter_boundary_bypass",
-    "reforge.codebase.vocabulary_drift",
-    "reforge.codebase.split_resource_ownership",
-    "reforge.codebase.ignored_boundary_input",
-    "reforge.codebase.deviant_entry_guard",
-    "reforge.codebase.anti_gaming",
 ];
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -92,40 +77,77 @@ pub(super) struct CheckCommand {
     reproducible: bool,
 }
 
-pub(super) fn run(command: CheckCommand) -> Result<()> {
+pub(super) fn run(command: CheckCommand) -> std::result::Result<(), CliError> {
+    let output = execute_check(&command).map_err(CliError::Runtime)?;
+    finalize_check_output(&command, &output)
+}
+
+/// Runs `reforge check` internally for `reforge hook stop` without spawning a subprocess.
+pub(crate) fn run_for_hook(root: &Path) -> Result<CheckOutput> {
+    let command = CheckCommand {
+        scope: ScopeArgs {
+            path: root.to_path_buf(),
+            config: None,
+            include_hidden: false,
+            include_generated: false,
+            no_gitignore: false,
+            exclude_tests: false,
+            ignore_paths: Vec::new(),
+        },
+        diff: None,
+        staged: false,
+        files: Vec::new(),
+        analysis: Vec::new(),
+        overrides: Vec::new(),
+        rules: Vec::new(),
+        baseline: None,
+        advisory: false,
+        allow_config_changes: false,
+        output: CheckFormat::Human,
+        output_file: None,
+        reproducible: false,
+    };
+    execute_check(&command)
+}
+
+fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
     let scope = git_diff::collect_diff_scope(
         &command.scope.path,
         command.diff.as_deref(),
         command.staged,
         &command.files,
     )?;
-    let (config_path, config_value) = prepare_check_config(&command)?;
+    let (config_path, config_value) = prepare_check_config(command)?;
     let loaded_baseline = command
         .baseline
         .as_deref()
         .map(reforge_output::load_report)
         .transpose()?;
 
-    let output = if scope.is_empty() && loaded_baseline.is_none() {
-        run_empty_scope_check(&command, config_path.as_deref(), &config_value, scope)
+    if scope.is_empty() && loaded_baseline.is_none() {
+        Ok(run_empty_scope_check(
+            command,
+            config_path.as_deref(),
+            &config_value,
+            scope,
+        ))
     } else {
         run_analyzed_check(
-            &command,
+            command,
             config_path.as_deref(),
             &config_value,
             scope,
             loaded_baseline,
-        )?
-    };
-    finalize_check_output(&command, &output)
+        )
+    }
 }
 
 fn run_empty_scope_check(
     command: &CheckCommand,
-    config_path: Option<&std::path::Path>,
+    config_path: Option<&Path>,
     config_value: &toml::Value,
     scope: git_diff::DiffScope,
-) -> hints::CheckOutput {
+) -> CheckOutput {
     let config_findings = guards::evaluate_config_guard_only(&guards::GuardContext {
         root: &command.scope.path,
         config_path,
@@ -135,7 +157,7 @@ fn run_empty_scope_check(
         cli_ignore_paths: &command.scope.ignore_paths,
         allow_config_changes: command.allow_config_changes,
     });
-    hints::CheckOutput {
+    CheckOutput {
         status: if config_findings.is_empty() {
             "pass"
         } else {
@@ -145,6 +167,7 @@ fn run_empty_scope_check(
         changed_files: Vec::new(),
         finding_count: config_findings.len(),
         skipped_preexisting: 0,
+        config_changes_allowed: command.allow_config_changes,
         unknown_baseline: Vec::new(),
         coverage: BTreeMap::new(),
         provenance: None,
@@ -155,14 +178,14 @@ fn run_empty_scope_check(
 
 fn run_analyzed_check(
     command: &CheckCommand,
-    config_path: Option<&std::path::Path>,
+    config_path: Option<&Path>,
     config_value: &toml::Value,
     scope: git_diff::DiffScope,
     loaded_baseline: Option<Report>,
-) -> Result<hints::CheckOutput> {
+) -> Result<CheckOutput> {
     let mut report = execute_check_analysis(command, config_value)?;
     let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
-    let filtered = filter::filter_report(&report, &scope, baseline.as_ref());
+    let filtered = filter::filter_report(&report, &scope, baseline.as_ref(), &command.scope.path);
     let mut findings = hints::build_findings(&filtered.matched, &scope);
     findings.extend(ratchets::evaluate_surface_ratchets(
         config_value,
@@ -190,12 +213,13 @@ fn run_analyzed_check(
     let finding_count = findings.len();
     let failed = finding_count > 0 || !filtered.unknown_baseline.is_empty();
     let changed_files = scope.changed_paths();
-    Ok(hints::CheckOutput {
+    Ok(CheckOutput {
         status: if failed { "fail" } else { "pass" },
         scope: scope.source_label,
         changed_files,
         finding_count,
         skipped_preexisting: filtered.skipped_preexisting,
+        config_changes_allowed: command.allow_config_changes,
         unknown_baseline: filtered.unknown_baseline,
         coverage,
         provenance: Some(provenance),
@@ -204,18 +228,23 @@ fn run_analyzed_check(
     })
 }
 
-fn finalize_check_output(command: &CheckCommand, output: &hints::CheckOutput) -> Result<()> {
-    emit_output(command, output)?;
+fn finalize_check_output(
+    command: &CheckCommand,
+    output: &CheckOutput,
+) -> std::result::Result<(), CliError> {
+    emit_output(command, output).map_err(CliError::Runtime)?;
     let finding_count = output.finding_count;
     let unknown_count = output.unknown_baseline.len();
     let failed = finding_count > 0 || unknown_count > 0;
     if failed && !command.advisory {
         if unknown_count > 0 {
-            bail!(
+            return Err(CliError::GateFailure(anyhow!(
                 "check failed with {finding_count} finding(s) and {unknown_count} unknown baseline state(s)"
-            );
+            )));
         }
-        bail!("check failed with {finding_count} finding(s)");
+        return Err(CliError::GateFailure(anyhow!(
+            "check failed with {finding_count} finding(s)"
+        )));
     }
     Ok(())
 }
@@ -237,7 +266,9 @@ fn prepare_check_config(command: &CheckCommand) -> Result<(Option<PathBuf>, toml
         .overrides
         .iter()
         .any(|item| item.starts_with("codebase.churn="));
-    if command.baseline.is_none() && !churn_overridden {
+    let explicit_churn_on =
+        value_at(&config_value, "codebase.churn").and_then(toml::Value::as_str) == Some("on");
+    if command.baseline.is_none() && !churn_overridden && !explicit_churn_on {
         apply_override(&mut config_value, "codebase.churn=off")?;
     }
     for value in &command.overrides {
@@ -281,11 +312,11 @@ fn rule_array_contains(
 }
 
 fn apply_default_check_rules(config: &mut toml::Value) {
-    set_rule_array(
-        config,
-        "enable",
-        DEFAULT_CHECK_RULES.iter().map(|rule| (*rule).to_string()),
-    );
+    let default_rules = api::profile_rules("agent-guard")
+        .expect("agent-guard profile must exist")
+        .into_iter()
+        .filter(|rule| rule != "reforge.codebase.architecture_contract");
+    set_rule_array(config, "enable", default_rules);
 }
 
 fn apply_explicit_rules(config: &mut toml::Value, rules: &[String]) {
@@ -326,10 +357,64 @@ fn execute_check_analysis(command: &CheckCommand, config_value: &toml::Value) ->
     })
 }
 
-fn emit_output(command: &CheckCommand, output: &hints::CheckOutput) -> Result<()> {
+fn emit_output(command: &CheckCommand, output: &CheckOutput) -> Result<()> {
     let rendered = match command.output {
         CheckFormat::Human => format!("{}\n", hints::render_human(output)),
         CheckFormat::Json => format!("{}\n", serde_json::to_string_pretty(output)?),
     };
     write_text_output(command.output_file.as_deref(), &rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_check_config_preserves_explicit_churn_on() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "reforge-check-churn-on-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("reforge.toml"),
+            "version = 2\n[codebase]\nchurn = \"on\"\n",
+        )
+        .unwrap();
+
+        let cmd = CheckCommand {
+            scope: ScopeArgs {
+                path: dir.clone(),
+                config: None,
+                include_hidden: false,
+                include_generated: false,
+                no_gitignore: false,
+                exclude_tests: false,
+                ignore_paths: Vec::new(),
+            },
+            diff: None,
+            staged: false,
+            files: Vec::new(),
+            analysis: Vec::new(),
+            overrides: Vec::new(),
+            rules: Vec::new(),
+            baseline: None,
+            advisory: false,
+            allow_config_changes: false,
+            output: CheckFormat::Human,
+            output_file: None,
+            reproducible: false,
+        };
+        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        assert_eq!(
+            value_at(&cfg, "codebase.churn").and_then(toml::Value::as_str),
+            Some("on"),
+            "explicit codebase.churn = \"on\" must not be overridden"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,52 +1,21 @@
-//! Comment inventory and explicitly selected cleanup, independent of report schema 27.
+//! Comment inventory and explicitly selected cleanup, independent of the report schema.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::Config;
+use crate::lang::comments as extract;
 
-mod classify;
-mod extract;
-mod languages;
-pub(crate) use extract::supported as supports_comments;
+pub use crate::lang::comments::{Comment, CommentKind};
+
 mod plan;
 mod source;
 pub use plan::{
     CleanPlan, FileEdit, RemovalMode, TextEdit, apply, diff, prepare, prepare_all, validate,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommentKind {
-    Line,
-    Block,
-    Documentation,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Comment {
-    pub id: String,
-    pub path: String,
-    pub source_hash: String,
-    /// Byte offsets in decoded UTF-8, excluding the original BOM.
-    pub start_byte: usize,
-    pub end_byte: usize,
-    pub line: usize,
-    pub end_line: usize,
-    pub kind: CommentKind,
-    pub text: String,
-    pub symbol: Option<String>,
-    pub context_start_line: usize,
-    pub context: String,
-    pub protected: bool,
-    pub reasons: Vec<String>,
-    /// Review hints, never authorization to delete.
-    pub suggestions: Vec<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedFile {
@@ -185,43 +154,7 @@ fn collect_inventory(base: PathBuf, paths: Vec<PathBuf>) -> Result<Inventory> {
 }
 
 pub(super) fn hash(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-pub(crate) fn review_detections(
-    sources: &[crate::detectors::similarity::ParsedSourceFile],
-) -> Vec<crate::model::DetectedEvidence> {
-    use crate::evidence_analysis::DetectedEvidenceInput;
-    use crate::model::{DetectedEvidence, Rule};
-    sources
-        .iter()
-        .filter(|source| extract::supported(&source.file.path))
-        .flat_map(|source| {
-            extract::comments_from_tree(
-                &source.tree,
-                &source.file.display_path,
-                &source.file.source,
-                "",
-            )
-            .into_iter()
-            .filter(|comment| !comment.suggestions.is_empty())
-            .map(|comment| {
-                DetectedEvidence::from(
-                    DetectedEvidenceInput::new(
-                        Rule::CommentHygiene,
-                        comment.path,
-                        Some(comment.line),
-                        format!(
-                            "Review comment: {}; hints do not authorize deletion",
-                            comment.suggestions.join(", ")
-                        ),
-                        vec![],
-                    )
-                    .with_file_subject(),
-                )
-            })
-        })
-        .collect()
+    extract::hash(bytes)
 }
 
 #[cfg(test)]

@@ -8,17 +8,22 @@ use crate::lang::{JAVASCRIPT_LANGUAGE, LanguageFamily, TYPESCRIPT_LANGUAGE};
 use crate::model::{FlowEdgeKind, FlowLocation, FlowNodeKind, FlowResolution};
 
 use super::NODE_IDENTIFIER;
-use super::model::{CallTransition, FlowEdge, FlowGraph, FunctionRecord, NodeId};
+use super::is_test_path;
+use super::model::{CallTransition, ExternalCallSite, FlowEdge, FlowGraph, FunctionRecord, NodeId};
 
 mod accessors;
 use accessors::*;
+mod call_binding;
 mod calls;
 mod control;
+mod exports;
 mod expressions;
 mod imports;
 use imports::{module_matches, static_imports};
 mod index;
 use index::{DynamicFunctionIndex, FunctionIndexer, IndexTarget};
+mod member_calls;
+mod params;
 
 type ScopeMap = BTreeMap<String, Vec<NodeId>>;
 
@@ -27,6 +32,7 @@ struct IndexedFunction {
     file_index: usize,
     function_index: usize,
     id_prefix: String,
+    enclosing_class: Option<String>,
     node_start: usize,
     node_end: usize,
     node_kind: String,
@@ -36,9 +42,17 @@ struct IndexedFunction {
 }
 
 #[derive(Debug, Clone)]
+enum ImportKind {
+    Named { exported_name: String },
+    DefaultOrNamespace,
+    Namespace,
+}
+
+#[derive(Debug, Clone)]
 struct ImportTarget {
-    exported_name: String,
+    kind: ImportKind,
     module_hint: String,
+    raw_module: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +71,7 @@ pub(super) fn extend_graph(
     let files = parsed_sources
         .iter()
         .enumerate()
-        .filter(|(_, file)| file.family == family)
+        .filter(|(_, file)| file.family == family && !is_test_path(root, &file.file.path))
         .collect::<Vec<_>>();
     let mut indexed = Vec::new();
     let mut lookup = DynamicFunctionIndex::default();
@@ -95,6 +109,7 @@ pub(super) fn extend_graph(
                 body_kind: &function.body_kind,
                 function_index: function.function_index,
                 id_prefix: &function.id_prefix,
+                enclosing_class: function.enclosing_class.as_deref(),
                 imports,
                 lookup: &lookup,
             },
@@ -112,6 +127,7 @@ struct FunctionAnalysis<'source, 'tree> {
     body_kind: &'source str,
     function_index: usize,
     id_prefix: &'source str,
+    enclosing_class: Option<&'source str>,
     imports: &'source BTreeMap<String, ImportTarget>,
     lookup: &'source DynamicFunctionIndex,
 }
@@ -131,6 +147,7 @@ fn analyze_function(input: FunctionAnalysis<'_, '_>, graph: &mut FlowGraph) {
         graph,
         function_index: input.function_index,
         id_prefix: input.id_prefix,
+        enclosing_class: input.enclosing_class,
         scopes: vec![BTreeMap::new()],
         imports: input.imports,
         lookup: input.lookup,
@@ -157,6 +174,7 @@ struct DynamicAnalyzer<'a> {
     graph: &'a mut FlowGraph,
     function_index: usize,
     id_prefix: &'a str,
+    enclosing_class: Option<&'a str>,
     scopes: Vec<ScopeMap>,
     imports: &'a BTreeMap<String, ImportTarget>,
     lookup: &'a DynamicFunctionIndex,
@@ -173,7 +191,12 @@ impl DynamicAnalyzer<'_> {
 
     fn process_statement(&mut self, node: Node<'_>) {
         match node.kind() {
-            "function_declaration" | "function_definition" | "class_declaration" => (),
+            "function_declaration"
+            | "generator_function_declaration"
+            | "function_definition"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class_definition" => (),
             "statement_block" => {
                 self.scopes.push(BTreeMap::new());
                 self.process_children(node);
@@ -318,30 +341,7 @@ impl DynamicAnalyzer<'_> {
     }
 
     fn insert_binding(&mut self, name: String, target: NodeId, kind: BindingKind) {
-        match kind {
-            BindingKind::Lexical => {
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(name, vec![target]);
-                }
-            }
-            BindingKind::FunctionVar => {
-                if let Some(scope) = self.scopes.first_mut() {
-                    scope.insert(name, vec![target]);
-                }
-            }
-            BindingKind::Assign => {
-                if let Some(scope) = self
-                    .scopes
-                    .iter_mut()
-                    .rev()
-                    .find(|scope| scope.contains_key(&name))
-                {
-                    scope.insert(name, vec![target]);
-                } else if let Some(scope) = self.scopes.first_mut() {
-                    scope.insert(name, vec![target]);
-                }
-            }
-        }
+        insert_scoped_binding(&mut self.scopes, name, target, kind);
     }
 
     fn resolve_binding(&self, name: &str) -> Vec<NodeId> {
@@ -408,5 +408,32 @@ impl DynamicAnalyzer<'_> {
         let symbol = self.graph.functions[self.function_index].symbol.clone();
         self.graph
             .unresolved_in_function(language(self.file), &symbol, reason);
+    }
+}
+
+fn insert_scoped_binding(
+    scopes: &mut [ScopeMap],
+    name: String,
+    target: NodeId,
+    kind: BindingKind,
+) {
+    match kind {
+        BindingKind::Lexical => {
+            if let Some(scope) = scopes.last_mut() {
+                scope.insert(name, vec![target]);
+            }
+        }
+        BindingKind::FunctionVar => {
+            if let Some(scope) = scopes.first_mut() {
+                scope.insert(name, vec![target]);
+            }
+        }
+        BindingKind::Assign => {
+            if let Some(scope) = scopes.iter_mut().rev().find(|s| s.contains_key(&name)) {
+                scope.insert(name, vec![target]);
+            } else if let Some(scope) = scopes.first_mut() {
+                scope.insert(name, vec![target]);
+            }
+        }
     }
 }

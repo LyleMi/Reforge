@@ -10,7 +10,7 @@ use crate::detectors::facts::{
 use crate::detectors::similarity::SourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{LanguageFamily, adapter_for_path};
-use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, RelatedLocation, Rule};
 use crate::scan::config::{ArchitectureConfig, EffectRuleConfig, LayerRuleConfig, OwnerRuleConfig};
 use crate::scan::paths::relative_path;
 
@@ -26,7 +26,6 @@ struct ContractEmission<'a> {
     rule_name: &'a str,
     discriminator: String,
     message: String,
-    span_lines: Option<usize>,
     related: Vec<RelatedLocation>,
 }
 
@@ -118,7 +117,6 @@ fn check_file_import_violations(
                     "architecture layer `{}` forbids importing `{forbidden}` in {rel_path}",
                     rule.name
                 ),
-                span_lines: None,
                 related: Vec::new(),
             }));
         }
@@ -166,7 +164,6 @@ fn check_file_call_violations(
                     "architecture layer `{}` forbids calling `{forbidden_call}` in {}",
                     rule.name, ctx.rel_path
                 ),
-                span_lines: None,
                 related: Vec::new(),
             }));
         }
@@ -303,7 +300,6 @@ fn build_owner_violation(spec: &OwnerViolationSpec<'_>) -> DetectedEvidence {
             spec.resource_id,
             spec.rule.allowed.join(", ")
         ),
-        span_lines: None,
         related,
     })
 }
@@ -410,7 +406,6 @@ fn build_forbidden_effect_detection(
             entry.route_path,
             entry.handler_name
         ),
-        span_lines: Some(entry.span_lines()),
         related,
     })
 }
@@ -460,7 +455,6 @@ fn check_required_guards<'a>(
             entry.route_path,
             entry.handler_name
         ),
-        span_lines: Some(entry.span_lines()),
         related: Vec::new(),
     }));
 }
@@ -494,23 +488,13 @@ fn contract_detection(mut item: ContractEmission<'_>) -> DetectedEvidence {
             )),
         });
     }
-    let metrics = item
-        .span_lines
-        .map(|span| {
-            vec![DetectedMeasurement::measurement(
-                MetricId::FunctionLoc,
-                span,
-                "lines",
-            )]
-        })
-        .unwrap_or_default();
     DetectedEvidence::from(
         DetectedEvidenceInput::new(
             Rule::ArchitectureContract,
             item.path,
             Some(item.line),
             item.message,
-            metrics,
+            Vec::new(),
         )
         .with_related_locations(item.related)
         .with_symbol_subject("contract", item.rule_name, Some(item.discriminator)),

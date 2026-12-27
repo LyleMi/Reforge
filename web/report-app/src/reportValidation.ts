@@ -1,6 +1,6 @@
 import type { FlowEndpoint, FlowStep, FlowWitness, Report } from "./reportTypes";
 
-export const REPORT_SCHEMA_VERSION = 27;
+export const REPORT_SCHEMA_VERSION = 28;
 
 export function validateReport(value: unknown): Report {
   if (!value || typeof value !== "object") {
@@ -13,6 +13,18 @@ export function validateReport(value: unknown): Report {
   return report as Report;
 }
 
+function hasValidSuppression(suppression: Partial<Report>["suppression"]): boolean {
+  if (!suppression || typeof suppression.evidence_count !== "number") return false;
+  if (
+    suppression.unused_config_suppressions !== undefined
+    && (!Array.isArray(suppression.unused_config_suppressions)
+      || !suppression.unused_config_suppressions.every(item => typeof item === "string"))
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function hasValidCounts(report: Partial<Report>): boolean {
   const { summary, suppression } = report;
   return Boolean(
@@ -20,15 +32,14 @@ function hasValidCounts(report: Partial<Report>): boolean {
     && typeof summary.issue_count === "number"
     && typeof summary.evidence_count === "number"
     && typeof summary.scanned_files === "number"
-    && suppression
-    && typeof suppression.evidence_count === "number",
+    && hasValidSuppression(suppression),
   );
 }
 
 function validateEnvelope(report: Partial<Report> & Record<string, unknown>): void {
   if (report.schema_version !== REPORT_SCHEMA_VERSION) {
     throw new Error(
-      `Unsupported Reforge report schema ${String(report.schema_version ?? "missing")}; this report app requires schema 27.`,
+      `Unsupported Reforge report schema ${String(report.schema_version ?? "missing")}; this report app requires schema ${REPORT_SCHEMA_VERSION}.`,
     );
   }
   if (
@@ -41,14 +52,14 @@ function validateEnvelope(report: Partial<Report> & Record<string, unknown>): vo
     || !report.coverage
     || Array.isArray(report.coverage)
   ) {
-    throw new Error("The schema 27 report envelope is incomplete.");
+    throw new Error(`The schema ${REPORT_SCHEMA_VERSION} report envelope is incomplete.`);
   }
 }
 
 function validateRemovedFields(report: Record<string, unknown>): void {
   for (const removed of ["profile", "extensions", "findings"]) {
     if (removed in report) {
-      throw new Error(`Schema 27 reports must not contain ${removed}.`);
+      throw new Error(`Schema ${REPORT_SCHEMA_VERSION} reports must not contain ${removed}.`);
     }
   }
 }
@@ -59,7 +70,8 @@ function isFlowEndpoint(value: unknown): value is FlowEndpoint {
   return (
     typeof endpoint.path === "string"
     && typeof endpoint.symbol === "string"
-    && (endpoint.language === undefined || typeof endpoint.language === "string")
+    && typeof endpoint.language === "string"
+    && endpoint.language.length > 0
     && (endpoint.line === undefined || (typeof endpoint.line === "number" && Number.isFinite(endpoint.line)))
   );
 }
@@ -109,7 +121,7 @@ function validateIssues(report: Report): void {
           && (typeof measurement.threshold !== "number"
             || !Number.isFinite(measurement.threshold));
         if (invalidValue || invalidThreshold) {
-          throw new Error("Schema 27 measurements must use JSON numbers.");
+          throw new Error(`Schema ${REPORT_SCHEMA_VERSION} measurements must use JSON numbers.`);
         }
       }
       if (evidence.witness !== undefined && !isValidWitness(evidence.witness)) {

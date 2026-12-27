@@ -188,11 +188,29 @@ fn normalize_state_file_name(literal: &str) -> Option<String> {
     if trimmed.contains([' ', '\t', '\n', '*', '?', '{', '}', ':']) || trimmed.starts_with("http") {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if !STATE_FILE_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+    let normalized_slashes = trimmed.replace('\\', "/").to_ascii_lowercase();
+    if !STATE_FILE_EXTENSIONS
+        .iter()
+        .any(|ext| normalized_slashes.ends_with(ext))
+    {
         return None;
     }
-    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    let mut parts = Vec::new();
+    for segment in normalized_slashes.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if parts.last().is_some_and(|prev: &&str| *prev != "..") {
+                parts.pop();
+            } else {
+                parts.push("..");
+            }
+        } else {
+            parts.push(segment);
+        }
+    }
+    let basename = *parts.last()?;
     if basename.len() < 6 || IGNORED_FILE_NAMES.contains(&basename) {
         return None;
     }
@@ -200,7 +218,7 @@ fn normalize_state_file_name(literal: &str) -> Option<String> {
     if stem.len() < 2 {
         return None;
     }
-    Some(basename.to_string())
+    Some(parts.join("/"))
 }
 
 fn extract_env_resources(

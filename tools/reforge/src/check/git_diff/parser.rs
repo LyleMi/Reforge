@@ -10,7 +10,9 @@ pub(super) fn parse_unified_diff(
     let mut files = BTreeMap::<String, ChangedFile>::new();
     let mut state = DiffParseState {
         current_key: None,
+        pending_old_path: None,
         next_new_line: 0,
+        current_hunk_new_start: 1,
         scan_relative: scan_relative.to_string(),
     };
 
@@ -26,7 +28,9 @@ pub(super) fn parse_unified_diff(
 
 struct DiffParseState {
     current_key: Option<String>,
+    pending_old_path: Option<String>,
     next_new_line: usize,
+    current_hunk_new_start: usize,
     scan_relative: String,
 }
 
@@ -34,7 +38,9 @@ impl DiffParseState {
     fn start_file(&mut self, rest: &str, files: &mut BTreeMap<String, ChangedFile>) {
         self.current_key = parse_diff_git_b_path(rest)
             .and_then(|path| strip_scan_prefix(&path, &self.scan_relative));
+        self.pending_old_path = None;
         self.next_new_line = 0;
+        self.current_hunk_new_start = 1;
         if let Some(key) = &self.current_key {
             files
                 .entry(key.clone())
@@ -76,11 +82,28 @@ impl DiffParseState {
             self.set_current_path(path, true, files);
             return;
         }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            let path = unquote_git_path(rest);
+            if let Some(stripped) = path.strip_prefix("a/") {
+                self.pending_old_path = Some(stripped.to_string());
+            }
+            return;
+        }
         if let Some(rest) = line.strip_prefix("+++ ") {
             let path = unquote_git_path(rest);
-            if let Some(path) = path.strip_prefix("b/") {
-                self.set_current_path(path, false, files);
+            if let Some(stripped) = path.strip_prefix("b/") {
+                self.set_current_path(stripped, false, files);
+            } else if path == "/dev/null"
+                && let Some(old_path) = self.pending_old_path.clone()
+            {
+                self.set_current_path(&old_path, false, files);
+                if let Some(key) = self.current_key.as_deref()
+                    && let Some(entry) = files.get_mut(key)
+                {
+                    entry.is_deleted = true;
+                }
             }
+            return;
         }
         let Some(key) = self.current_key.as_deref() else {
             return;
@@ -90,6 +113,10 @@ impl DiffParseState {
         };
         if line.starts_with("new file mode ") {
             entry.is_new = true;
+            return;
+        }
+        if line.starts_with("deleted file mode ") {
+            entry.is_deleted = true;
             return;
         }
         if let Some(hunk) = parse_hunk_header(line) {
@@ -113,7 +140,9 @@ impl DiffParseState {
         if let Some(removed) = line.strip_prefix('-')
             && !line.starts_with("--- ")
         {
-            entry.removed_lines.push(removed.to_string());
+            entry
+                .removed_lines
+                .push((self.current_hunk_new_start, removed.to_string()));
         }
     }
 
@@ -122,6 +151,7 @@ impl DiffParseState {
         entry.net_lines += hunk.new_count as isize - hunk.old_count as isize;
         let start = hunk.new_start.max(1);
         self.next_new_line = start;
+        self.current_hunk_new_start = start;
         let end = if hunk.new_count == 0 {
             start
         } else {
@@ -132,16 +162,35 @@ impl DiffParseState {
 }
 
 fn parse_diff_git_b_path(rest: &str) -> Option<String> {
-    if rest.starts_with('"') {
+    if rest.starts_with('"') || rest.ends_with('"') {
         let tokens = split_quoted_tokens(rest);
         if tokens.len() >= 2 {
-            let token = unquote_git_path(&tokens[1]);
+            let token = unquote_git_path(&tokens[tokens.len() - 1]);
             if let Some(path) = token.strip_prefix("b/") {
                 return Some(path.to_string());
             }
         }
-        return None;
+        if rest.starts_with('"') {
+            return None;
+        }
     }
+
+    // In the common non-rename case (`a/<p> b/<p>`), split symmetrically so
+    // paths containing `" b/"` (e.g. `dir b/file.py`) are parsed unambiguously.
+    if let Some(after_a) = rest.strip_prefix("a/")
+        && after_a.len() >= 3
+        && (after_a.len() - 3).is_multiple_of(2)
+    {
+        let half = (after_a.len() - 3) / 2;
+        if after_a.is_char_boundary(half)
+            && after_a.is_char_boundary(half + 3)
+            && &after_a[half..half + 3] == " b/"
+            && &after_a[..half] == &after_a[half + 3..]
+        {
+            return Some(unquote_git_path(&after_a[half + 3..]));
+        }
+    }
+
     let marker = " b/";
     let index = rest.rfind(marker)?;
     Some(unquote_git_path(&rest[index + marker.len()..]))
@@ -199,6 +248,7 @@ new file mode 100644
 
         let app = files.get("app.py").unwrap();
         assert!(!app.is_new);
+        assert!(!app.is_deleted);
         assert_eq!(app.net_lines, 2); // +3 then -1
         assert_eq!(
             app.ranges,
@@ -213,6 +263,7 @@ new file mode 100644
 
         let new_mod = files.get("new_mod.py").unwrap();
         assert!(new_mod.is_new);
+        assert!(!new_mod.is_deleted);
         assert_eq!(new_mod.net_lines, 12);
         assert!(new_mod.touches_span(99, 99, 0));
     }
@@ -231,7 +282,47 @@ rename to src/new.py
             .get("src/new.py")
             .expect("renamed path should be tracked");
         assert!(!renamed.is_new);
+        assert!(!renamed.is_deleted);
         assert!(!renamed.has_hunk_data);
         assert!(renamed.touches_span(10, 20, 0));
+    }
+
+    #[test]
+    fn tracks_deleted_files_and_removed_lines() {
+        let diff = "\
+diff --git a/tests/test_foo.py b/tests/test_foo.py
+deleted file mode 100644
+index 1111111..0000000
+--- a/tests/test_foo.py
++++ /dev/null
+@@ -1,3 +0,0 @@
+-def test_foo():
+-    assert a == 1
+-    assert b == 2
+";
+        let files = parse_unified_diff(diff, "");
+        let deleted = files
+            .get("tests/test_foo.py")
+            .expect("deleted test file must be tracked");
+        assert!(deleted.is_deleted);
+        assert!(deleted.has_hunk_data);
+        assert_eq!(deleted.net_lines, -3);
+        assert_eq!(deleted.removed_lines.len(), 3);
+    }
+
+    #[test]
+    fn parses_paths_containing_b_slash_and_c_quoted_paths() {
+        assert_eq!(
+            parse_diff_git_b_path("a/dir b/file.py b/dir b/file.py").as_deref(),
+            Some("dir b/file.py")
+        );
+        assert_eq!(
+            parse_diff_git_b_path(r#"a/plain.py "b/caf\303\251.py""#).as_deref(),
+            Some("café.py")
+        );
+        assert_eq!(
+            parse_diff_git_b_path(r#""a/old\tname.py" "b/new\tname.py""#).as_deref(),
+            Some("new\tname.py")
+        );
     }
 }

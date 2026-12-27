@@ -1,6 +1,6 @@
 # Data-flow Signals Research Archive
 
-> **Status:** Archived design rationale. Normative behavior lives in [Dataflow](../../dataflow.md), [Codebase Analysis](../../analyses.md), [Configuration](../../configuration.md), [Report Format](../../report-schema.md), and [Calibration Protocol](https://github.com/LyleMi/Reforge/blob/main/calibration/README.md).
+> **Status:** Archived design rationale. Normative behavior lives in [Dataflow](../../dataflow.md), [Codebase Analysis](../../analyses.md), [Configuration](../../configuration.md), and [Report Format](../../report-schema.md).
 
 ## Decision
 
@@ -16,7 +16,7 @@
 | **Mutable state fan-out & cyclic journeys** | Conservative for writer dispersion; experimental for cyclic journeys | Linear indexing for module writes and bounded direct-call sinks | Orchestrators, event dispatch, telemetry hubs | Shipped as `reforge.dataflow.flow_fan_out` + Codebase `split_resource_ownership` / `dependency_cycle` |
 | **Ownership leakage / feature envy** | Experimental | Syntax-only member access lacks full type/receiver ownership across languages | Builders, serializers, adapters, cross-cutting mappers | Deferred; partial structural coverage via `low_module_cohesion` |
 | **Representation churn & schema diffusion** | Experimental | Reliable for struct/type shapes; mapping equivalence requires type semantics | Intentional boundary DTOs and wire-format isolation | Partial structural coverage via `duplicate_type_shape` and `vocabulary_drift` |
-| **Feasibility & validation design** | Gated rollout | Exact-edge subset is linear/bounded; whole-program points-to is out of scope | Quiet reports mistaken for complete coverage | Adopted capability receipts, explicit `partial`/`unsupported` statuses, and corpus calibration gates |
+| **Feasibility & validation design** | Gated rollout | Exact-edge subset is linear/bounded; whole-program points-to is out of scope | Quiet reports mistaken for complete coverage | Adopted capability receipts, explicit `partial`/`unsupported` statuses, and fixture validation |
 
 ## Design invariants carried forward
 

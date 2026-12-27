@@ -13,7 +13,7 @@ async function openReport(page: Page, suffix = "") {
   expect(errors).toEqual([]);
 }
 
-test("renders a selected schema 27 issue with readable evidence and folded coverage", async ({ page }) => {
+test("renders a selected schema 28 issue with readable evidence and folded coverage", async ({ page }) => {
   await openReport(page);
   await expect(page.getByRole("listbox", { name: "Issue list" })).toBeVisible();
   await expect(page.locator(".issue-option[aria-selected=true]")).toHaveCount(1);
@@ -24,7 +24,7 @@ test("renders a selected schema 27 issue with readable evidence and folded cover
   await expect(page.locator(".coverage-panel")).not.toHaveAttribute("open", "");
   await page.locator(".coverage-panel summary").click();
   await expect(page.getByText("Direct Calls: Partial").first()).toBeVisible();
-  await expect(page.getByText(/unresolved_direct_call/).first()).toBeVisible();
+  await expect(page.getByText(/unresolved_flow_edge/).first()).toBeVisible();
   await expect(page.getByText(/priority|severity|hotspot|watchlist/i)).toHaveCount(0);
 });
 
@@ -46,14 +46,25 @@ test("selects issues, persists hash deep links, and falls back from an invalid h
   expect(page.url()).not.toContain("not-a-real-issue");
 });
 
-test("combines filters, reselects the first result, and exposes an empty state", async ({ page }) => {
+test("combines filters, preserves selection hash across empty search, and exposes an empty state", async ({ page }) => {
   await openReport(page);
-  await page.getByLabel("Kind").selectOption("advisory");
-  await expect(page.locator(".issue-option[aria-selected=true]")).toHaveCount(1);
+  const second = page.locator(".issue-option").nth(1);
+  const secondTitle = (await second.locator("strong").textContent())!;
+  await second.click();
+  await expect(page.locator("#issue-detail-title")).toHaveText(secondTitle);
+  const preservedHash = new URL(page.url()).hash;
+  expect(preservedHash).toContain("#issue=ri7-");
+
   await page.getByLabel("Filter issues").fill("no-such-issue-token");
   await expect(page.getByText("No issues match these filters.")).toBeVisible();
   await expect(page.locator(".issue-detail")).toHaveCount(0);
+  expect(new URL(page.url()).hash).toBe(preservedHash);
+
   await page.getByRole("button", { name: "Clear filters" }).click();
+  await expect(page.locator("#issue-detail-title")).toHaveText(secondTitle);
+  expect(new URL(page.url()).hash).toBe(preservedHash);
+
+  await page.getByLabel("Kind").selectOption("advisory");
   await expect(page.locator(".issue-option[aria-selected=true]")).toHaveCount(1);
 });
 

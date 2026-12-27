@@ -19,21 +19,14 @@ pub(super) fn selected_detections<'a>(
             config.rule_enabled(&rule.rule, rule.default_enabled)
         })
         .collect::<Vec<_>>();
-    selected.sort_by(|left, right| {
-        unified_rule(left.kind)
-            .cmp(&unified_rule(right.kind))
-            .then(left.semantic_anchor.cmp(&right.semantic_anchor))
-            .then(left.path.cmp(&right.path))
-            .then(left.line.cmp(&right.line))
-            .then(left.message.cmp(&right.message))
-    });
+    sort_detections_in_place(&mut selected);
     selected
 }
 
 pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config) -> Vec<Issue> {
-    let ordered = sort_detections(detections);
-    let lines_by_anchor = collect_colliding_lines(&ordered);
-    let mut seen_rule_anchors = BTreeMap::<(String, String), usize>::new();
+    let mut ordered = detections.to_vec();
+    sort_detections_in_place(&mut ordered);
+    let mut seen_rule_anchors = BTreeMap::<(&'static str, &str), usize>::new();
     let mut grouped = BTreeMap::<
         (String, Subject),
         (reforge_schema::IssueKind, String, IssueFamily, Vec<Evidence>),
@@ -41,18 +34,11 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
 
     for detection in ordered {
         let definition = rule_definition(detection.kind);
-        let subject_anchor = disambiguate_anchor_by_line(
-            &detection.semantic_anchor,
-            detection.line,
-            &lines_by_anchor,
-        );
-        let evidence_anchor = next_unique_anchor(
-            &definition.rule,
-            &subject_anchor,
-            &mut seen_rule_anchors,
-        );
-        let subject = candidate_subject(detection, &subject_anchor).canonicalized();
-        let kind = if config.rule_enforced(&definition.rule) {
+        let subject_anchor = detection.semantic_anchor.as_str();
+        let evidence_anchor =
+            next_unique_anchor(definition.rule, subject_anchor, &mut seen_rule_anchors);
+        let subject = candidate_subject(detection, subject_anchor).canonicalized();
+        let kind = if config.rule_enforced(definition.rule) {
             reforge_schema::IssueKind::Policy
         } else {
             reforge_schema::IssueKind::Advisory
@@ -90,77 +76,30 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
         .collect()
 }
 
-fn sort_detections<'a>(detections: &[&'a DetectedEvidence]) -> Vec<&'a DetectedEvidence> {
-    let mut ordered = detections.to_vec();
-    ordered.sort_by(|left, right| {
-        unified_rule(left.kind)
-            .cmp(&unified_rule(right.kind))
+fn sort_detections_in_place(detections: &mut [&DetectedEvidence]) {
+    detections.sort_by(|left, right| {
+        left.kind
+            .rule_id()
+            .cmp(right.kind.rule_id())
             .then(left.semantic_anchor.cmp(&right.semantic_anchor))
             .then(left.path.cmp(&right.path))
             .then(left.line.cmp(&right.line))
             .then(left.message.cmp(&right.message))
     });
-    ordered
 }
 
-fn collect_colliding_lines<'a>(
-    ordered: &[&'a DetectedEvidence],
-) -> BTreeMap<&'a str, BTreeSet<Option<usize>>> {
-    let mut rule_anchor_counts = BTreeMap::<(Rule, &str), usize>::new();
-    for detection in ordered {
-        *rule_anchor_counts
-            .entry((detection.kind, detection.semantic_anchor.as_str()))
-            .or_insert(0) += 1;
-    }
-    let colliding = rule_anchor_counts
-        .into_iter()
-        .filter_map(|((_, anchor), count)| (count > 1).then_some(anchor))
-        .collect::<BTreeSet<_>>();
-    let mut lines_by_anchor = BTreeMap::<&str, BTreeSet<Option<usize>>>::new();
-    for detection in ordered {
-        if colliding.contains(detection.semantic_anchor.as_str()) {
-            lines_by_anchor
-                .entry(detection.semantic_anchor.as_str())
-                .or_default()
-                .insert(detection.line);
-        }
-    }
-    lines_by_anchor
-}
-
-fn next_unique_anchor(
-    rule: &str,
-    base_anchor: &str,
-    seen: &mut BTreeMap<(String, String), usize>,
+fn next_unique_anchor<'a>(
+    rule: &'static str,
+    base_anchor: &'a str,
+    seen: &mut BTreeMap<(&'static str, &'a str), usize>,
 ) -> String {
-    let count = seen
-        .entry((rule.to_string(), base_anchor.to_string()))
-        .or_insert(0);
+    let count = seen.entry((rule, base_anchor)).or_insert(0);
     *count += 1;
     if *count == 1 {
         base_anchor.to_string()
     } else {
         format!("{base_anchor}~{count}")
     }
-}
-
-fn disambiguate_anchor_by_line(
-    base_anchor: &str,
-    line: Option<usize>,
-    lines_by_anchor: &BTreeMap<&str, BTreeSet<Option<usize>>>,
-) -> String {
-    let Some(lines) = lines_by_anchor.get(base_anchor) else {
-        return base_anchor.to_string();
-    };
-    if lines.len() <= 1 {
-        return base_anchor.to_string();
-    }
-    let ordinal = lines
-        .iter()
-        .position(|candidate| *candidate == line)
-        .map(|idx| idx + 1)
-        .unwrap_or(1);
-    format!("{base_anchor}#{ordinal}")
 }
 
 fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
@@ -220,7 +159,7 @@ fn is_repository_root(path: &str) -> bool {
 }
 
 fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
-    let rule = unified_rule(detection.kind);
+    let rule = detection.kind.rule_id();
     let mut evidence = Evidence::new(rule, anchor, &detection.message);
     evidence.measurements = detection
         .metrics
@@ -259,7 +198,7 @@ fn convert_flow_witness(witness: &crate::model::FlowWitness) -> reforge_schema::
                 path: step.path.clone(),
                 symbol: step.name.clone(),
                 line: Some(step.line),
-                operation: enum_name(&step.kind),
+                operation: step.kind.as_str().into(),
                 resolution: convert_resolution(step.resolution),
             })
             .collect(),

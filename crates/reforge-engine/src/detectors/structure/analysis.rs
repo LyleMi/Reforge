@@ -4,6 +4,7 @@ mod aggregation;
 mod literals_and_patterns;
 mod public_items;
 mod test_risk;
+mod test_risk_assertions;
 mod types_and_imports;
 
 pub(super) use aggregation::*;

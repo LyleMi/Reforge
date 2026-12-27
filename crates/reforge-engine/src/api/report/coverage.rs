@@ -32,7 +32,7 @@ fn configured_analysis_coverage(
         .filter(|spec| spec.analysis == analysis.as_str())
     {
         if let Some(execution) = coverage.rules.get_mut(&spec.rule) {
-            execution.maturity = enum_name(&spec.maturity);
+            execution.maturity = spec.maturity.to_schema();
             execution.enabled_source = rule_activation(spec, config);
         }
     }
@@ -43,27 +43,22 @@ fn rule_activation(
     spec: &crate::model::RuleSpec,
     config: &Config,
 ) -> reforge_schema::RuleActivation {
-    [
-        (
-            config.rule_enforced(&spec.rule),
-            reforge_schema::RuleActivation::Enforce,
-        ),
-        (
-            config.rules.enabled.contains(&spec.rule),
-            reforge_schema::RuleActivation::Enable,
-        ),
-        (
-            spec.default_enabled && !config.rules.disabled.contains(&spec.rule),
-            reforge_schema::RuleActivation::Default,
-        ),
-        (
-            spec.maturity == crate::model::RuleMaturity::Experimental,
-            reforge_schema::RuleActivation::Internal,
-        ),
-    ]
-    .into_iter()
-    .find_map(|(selected, activation)| selected.then_some(activation))
-    .unwrap_or(reforge_schema::RuleActivation::Disabled)
+    if config.rule_enforced(&spec.rule) {
+        return reforge_schema::RuleActivation::Enforce;
+    }
+    if config.rules.disabled.contains(&spec.rule) {
+        return reforge_schema::RuleActivation::Disabled;
+    }
+    if config.rules.enabled.contains(&spec.rule) {
+        return reforge_schema::RuleActivation::Enable;
+    }
+    if spec.default_enabled {
+        return reforge_schema::RuleActivation::Default;
+    }
+    if spec.maturity == crate::model::RuleMaturity::Experimental {
+        return reforge_schema::RuleActivation::Internal;
+    }
+    reforge_schema::RuleActivation::Disabled
 }
 
 fn analysis_coverage_entry(
@@ -72,26 +67,14 @@ fn analysis_coverage_entry(
     analysis: Analysis,
     languages: BTreeMap<String, LanguageCoverage>,
 ) -> AnalysisCoverage {
-    let (status, limitations) = match analysis {
-        Analysis::Codebase => (
-            if run.parse_failures.is_empty() && run.source_failures.is_empty() {
-                CoverageStatus::Observed
-            } else {
-                CoverageStatus::Partial
-            },
-            structure_limitations(run),
-        ),
-        Analysis::Dataflow => {
-            let limitations = dataflow_limitations(run, &languages);
-            (
-                if limitations.is_empty() {
-                    CoverageStatus::Observed
-                } else {
-                    CoverageStatus::Partial
-                },
-                limitations,
-            )
-        }
+    let limitations = match analysis {
+        Analysis::Codebase => codebase_limitations(run, &languages),
+        Analysis::Dataflow => dataflow_limitations(run, &languages),
+    };
+    let status = if limitations.is_empty() {
+        CoverageStatus::Observed
+    } else {
+        CoverageStatus::Partial
     };
     AnalysisCoverage {
         status,
@@ -149,7 +132,7 @@ fn apply_language_status(
         coverage.functions = 0;
         coverage.status = CoverageStatus::Unsupported;
         coverage.limitations.push(CoverageLimitation {
-            code: "language_unsupported".into(),
+            code: "unsupported_language".into(),
             count: coverage.files.max(1),
             message: format!("{language} is not supported by Dataflow analysis"),
         });
@@ -188,6 +171,16 @@ fn apply_language_status(
     if analysis == Analysis::Dataflow {
         coverage.capabilities = dataflow_capability_receipts(run, language, parse_failures);
         apply_source_capability_limitations(coverage, &source_limitations);
+        // Dataflow per-language coverage must report Partial (not Observed) when
+        // any capability (e.g. direct_calls, field_flow, dynamic_dispatch) is Partial
+        // or Unsupported.
+        if coverage
+            .capabilities
+            .values()
+            .any(|receipt| receipt.status != CoverageStatus::Observed)
+        {
+            coverage.status = CoverageStatus::Partial;
+        }
     }
 }
 
@@ -284,8 +277,10 @@ fn dataflow_capability_receipts(
                 CapabilityMode::DirectCalls => {
                     let mut receipt = receipt(direct_status);
                     if unresolved_count > 0 {
+                        // Use unified `unresolved_flow_edge` code matching top-level and rule
+                        // limitations so `unresolved_limitation_counts()` never double-counts.
                         receipt.limitations.push(CoverageLimitation {
-                            code: "unresolved_direct_call".into(),
+                            code: "unresolved_flow_edge".into(),
                             count: unresolved_count,
                             message: "ambiguous or unsupported calls were not connected".into(),
                         });
@@ -349,13 +344,48 @@ pub(super) fn language_for_path(path: &str) -> Option<&'static str> {
     crate::lang::language_name_for_path(Path::new(path))
 }
 
-fn structure_limitations(run: &RunResult) -> Vec<CoverageLimitation> {
+fn structure_limitations(
+    run: &RunResult,
+    parse_language_supported: impl Fn(&str) -> bool,
+) -> Vec<CoverageLimitation> {
     let mut limitations = Vec::new();
     limitations.extend(crate::model::source_failure_limitations(
         run.source_failures.iter(),
     ));
-    if !run.parse_failures.is_empty() {
-        limitations.push(parse_failure(run.parse_failures.len()));
+    let parse_failures = run
+        .parse_failures
+        .iter()
+        .filter(|failure| parse_language_supported(&failure.language))
+        .count();
+    if parse_failures > 0 {
+        limitations.push(parse_failure(parse_failures));
+    }
+    limitations
+}
+
+fn codebase_limitations(
+    run: &RunResult,
+    languages: &BTreeMap<String, LanguageCoverage>,
+) -> Vec<CoverageLimitation> {
+    let mut limitations = structure_limitations(run, codebase_ast_supports);
+    let mut unsupported_files = 0;
+    let mut unsupported_langs = Vec::new();
+    for (language, receipt) in languages {
+        if !codebase_ast_supports(language) {
+            unsupported_files += receipt.files.max(1);
+            unsupported_langs.push(language.as_str());
+        }
+    }
+    if unsupported_files > 0 {
+        limitations.push(CoverageLimitation {
+            code: "unsupported_language".into(),
+            count: unsupported_files,
+            message: format!(
+                "Codebase AST analysis does not support {} source file(s) in: {}",
+                unsupported_files,
+                unsupported_langs.join(", ")
+            ),
+        });
     }
     limitations
 }
@@ -364,7 +394,7 @@ fn dataflow_limitations(
     run: &RunResult,
     languages: &BTreeMap<String, LanguageCoverage>,
 ) -> Vec<CoverageLimitation> {
-    let mut limitations = structure_limitations(run);
+    let mut limitations = structure_limitations(run, dataflow_supports);
     let mut unsupported_files = 0;
     let mut unsupported_langs = Vec::new();
     for (language, receipt) in languages {
@@ -401,10 +431,33 @@ fn dataflow_limitations(
     limitations
 }
 
-pub(super) fn suppression_summary(
-    run: &RunResult,
-    analyses: &BTreeSet<Analysis>,
-) -> SuppressionSummary {
+pub(super) fn unused_config_suppressions(run: &RunResult, config: &Config) -> Vec<String> {
+    let registry = crate::detectors::manifest::rule_registry();
+    let mut unused = run
+        .suppression_summary
+        .unused_config_suppressions
+        .iter()
+        .filter(|entry| {
+            let Some(kind) = entry.rule else {
+                return true;
+            };
+            if !owner_selected(&config.enabled, kind) {
+                return false;
+            }
+            registry
+                .iter()
+                .find(|spec| spec.kind == kind)
+                .is_some_and(|spec| config.rule_enabled(&spec.rule, spec.default_enabled))
+        })
+        .map(|entry| entry.label.clone())
+        .collect::<Vec<_>>();
+    unused.sort();
+    unused.dedup();
+    unused
+}
+
+pub(super) fn suppression_summary(run: &RunResult, config: &Config) -> SuppressionSummary {
+    let analyses = &config.enabled;
     SuppressionSummary {
         evidence_count: run
             .suppression_summary
@@ -420,5 +473,68 @@ pub(super) fn suppression_summary(
             .filter(|(kind, _)| owner_selected(analyses, **kind))
             .map(|(kind, count)| (unified_rule(*kind), *count))
             .collect(),
+        unused_config_suppressions: unused_config_suppressions(run, config),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::UnusedConfigSuppression;
+
+    #[test]
+    fn unused_config_suppressions_filters_by_selected_analysis_and_enabled_rules() {
+        let run = RunResult {
+            ignore_policy_digest: String::new(),
+            source_revision: None,
+            summary: crate::model::RunSummary {
+                scanned_files: 0,
+                detected_evidence_count: 0,
+                similar_function_group_count: 0,
+                duration_ms: 0,
+                churn: crate::model::ChurnSummary {
+                    mode: crate::execution::ChurnMode::Off,
+                    enabled: false,
+                    status: "disabled".into(),
+                    reason: None,
+                    window_days: 0,
+                    max_commit_lines: 0,
+                },
+            },
+            stats: crate::model::RunStats::default(),
+            raw_metrics: crate::model::RawMetrics::default(),
+            suppression_summary: crate::model::SuppressionSummary {
+                suppressed_count: 0,
+                suppressed_by_kind: BTreeMap::new(),
+                unused_config_suppressions: vec![
+                    UnusedConfigSuppression {
+                        rule: Some(Rule::LargeFile),
+                        label: "reforge.codebase.large_file @ src/stale.rs".into(),
+                    },
+                    UnusedConfigSuppression {
+                        rule: Some(Rule::LongFunction),
+                        label: "reforge.codebase.long_function @ src/disabled.rs".into(),
+                    },
+                    UnusedConfigSuppression {
+                        rule: Some(Rule::ExcessiveRelay),
+                        label: "reforge.dataflow.excessive_relay @ src/df.rs".into(),
+                    },
+                ],
+            },
+            flow_analysis: crate::model::FlowAnalysisSummary::default(),
+            parse_failures: Vec::new(),
+            source_failures: Vec::new(),
+            rule_execution: BTreeMap::new(),
+            detected_evidence: Vec::new(),
+        };
+
+        let config = Config::parse_toml(
+            "version = 2\n[analysis]\nenabled = [\"codebase\"]\n[rules]\nenable = [\"reforge.codebase.large_file\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unused_config_suppressions(&run, &config),
+            vec!["reforge.codebase.large_file @ src/stale.rs"]
+        );
     }
 }

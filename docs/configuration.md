@@ -1,6 +1,6 @@
 # Configuration
 
-`reforge.toml` uses `version = 2` (generate starter file via `reforge init`):
+`reforge.toml` uses `version = 2`. Generate a guardrail configuration via `reforge init` (defaults to `--profile agent-guard`; also supports `--profile starter` and `--profile full`):
 
 ```toml
 version = 2
@@ -16,19 +16,17 @@ exclude-tests = false
 ignore-paths = []
 
 [rules]
-enable = [
-  "reforge.codebase.large_file",
-  "reforge.codebase.long_function",
-  "reforge.codebase.dependency_cycle",
-  "reforge.codebase.similar_functions",
-]
+profile = "agent-guard"
+enable = []
 disable = []
 enforce = []
 
 [codebase]
 preset = "balanced"
-churn = "auto"
-max-file-lines = 600
+# Preset defaults (override only when needed):
+# strict:   max-file-lines = 600,  function-similarity = 0.80
+# balanced: max-file-lines = 800,  function-similarity = 0.85
+# relaxed:  max-file-lines = 1200, function-similarity = 0.90
 
 [dataflow.search]
 max-path-steps = 24
@@ -50,22 +48,24 @@ min-modules = 3
 
 ## Precedence & rules
 
-Overlay order: **defaults → preset → `reforge.toml` → `--set key=value` → CLI scope flags**. Inspect provenance with `reforge config show` and validate with `reforge config validate`.
+Overlay order: **defaults → preset → `reforge.toml` → `--set key=value` → CLI scope flags**. Config discovery stops at the `.git` repository root. Inspect provenance with `reforge config show` and validate with `reforge config validate`. `--set key=value` rejects malformed TOML literals rather than coercing silently to strings.
 
-- `rules.{enable,disable,enforce}` require complete rule IDs; duplicate, conflicting, or unknown IDs error.
-- `enforce` implies `enable` and accepts `stable` rules only (`policy` Issues). Preview rules emit `advisory` Issues unless gated via `--gate-rule` ([gate guide](user-guide.md#explicit-repository-acceptance-rules)); experimental rules stay internal.
-- `[architecture.ratchets]` (`forbid-new-cli-flags`, `forbid-new-env-vars`, `forbid-new-compat-branches`) configures opt-in diff-scoped surface ratchets (`reforge.architecture.surface_ratchet`) evaluated by `reforge check` ([Diff Check & Agent Workflows](agent-workflows.md)).
-- `codebase.min-duplicate-file-lines` defaults to `20` (> 0). `low_module_cohesion` preset defaults (override via `codebase.min-module-functions` > 0 and `codebase.min-clustered-function-percent` in `0..=100`):
+- `rules.profile` accepts `"agent-guard"`, `"starter"`, or `"full"`.
+- `rules.{enable,disable,enforce}` accept complete rule IDs or namespace wildcards (`"reforge.*"`, `"reforge.codebase.*"`, `"reforge.dataflow.*"`). Duplicate, unknown, or explicitly conflicting individual IDs error; `rules.disable` overrides rules expanded from `rules.profile` or wildcards.
+- `rules.enforce` implies `enable` and accepts `stable` rules only (`policy` Issues; wildcards in `enforce` expand to `stable` rules only). Preview rules emit `advisory` Issues unless gated via `--gate-rule` ([gate guide](user-guide.md#explicit-repository-acceptance-rules)).
+- `[architecture]` supports `[[architecture.layers]]` (`from`, `forbid-import`, `forbid-call`, `exempt`), `[[architecture.owners]]` (`resource`, `ops`, `allowed`), `[[architecture.effects]]` (`entry`, `forbid`, `require-guard`, `exempt`), and `[architecture.ratchets]` (`forbid-new-cli-flags`, `forbid-new-env-vars`, `forbid-new-compat-branches`) evaluated by `reforge check` ([Diff Check & Agent Guardrails](agent-workflows.md)).
+- `[[suppressions]]` entries that match zero detections during a scan are reported honestly in `suppression.unused_config_suppressions` so stale suppressions are surfaced rather than silently lingering.
+- `codebase.min-duplicate-file-lines` defaults to `20` (> 0). Preset threshold defaults:
 
-| Preset | `min-module-functions` | `min-clustered-function-percent` |
-| --- | ---: | ---: |
-| `strict` | 16 | 40% |
-| `balanced` | 20 | 50% |
-| `relaxed` | 30 | 60% |
+| Preset | `max-file-lines` | `function-similarity` | `min-module-functions` | `min-clustered-function-percent` |
+| --- | ---: | ---: | ---: | ---: |
+| `strict` | 600 | 0.80 | 16 | 40% |
+| `balanced` | 800 | 0.85 | 20 | 50% |
+| `relaxed` | 1200 | 0.90 | 30 | 60% |
 
 ## Dataflow policies
 
-Each `[[dataflow.policies]]` entry targets one supported language and exact public sink declarations (unsupported languages or non-unique sinks error; `[dataflow.search]` bounds traversal deterministically without changing rule semantics):
+Each `[[dataflow.policies]]` entry targets one supported language and either repo-local public sink declarations or external/library call targets (`path = "*"`, `"external"`, or `""`):
 
 ```toml
 [[dataflow.policies]]
@@ -78,11 +78,16 @@ exempt-paths = ["src/bin/**"]
 [[dataflow.policies.sinks]]
 path = "src/transport.ts"
 symbol = "send"
+
+# External / library call-target sink example:
+[[dataflow.policies.sinks]]
+path = "*"
+symbol = "fetch"
 ```
 
 ## Scope & path exclusions
 
-Scanning applies no file-count or byte cap; scope large repos via explicit ownership exclusions rather than truncation, store reports outside scanned trees, and note that ignore/suppression edits invalidate baseline comparability. Analysis runs serially (`CARGO_BUILD_JOBS=4` / `RUST_TEST_THREADS=4` recommended on high-core hosts).
+Scanning applies no file-count or byte cap; scope large repos via explicit ownership exclusions rather than truncation, store reports outside scanned trees, and note that ignore/suppression edits invalidate baseline comparability. Independent detector stages execute in parallel while preserving strictly deterministic output ordering.
 
 `scope.ignore-paths` and repeatable `--ignore-path` accept root-relative case-sensitive paths/globs (`\` → `/`; leading `./` or `/` trimmed; no `!` negation; invalid globs fail with config key), compiled once per walk with early directory pruning across Codebase, Dataflow, and `comments`:
 

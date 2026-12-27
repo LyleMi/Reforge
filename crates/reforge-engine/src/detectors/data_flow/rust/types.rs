@@ -24,6 +24,9 @@ pub(super) struct RustIndex {
     pub function_return_types: BTreeMap<usize, String>,
     pub function_param_types: BTreeMap<usize, BTreeMap<String, String>>,
     pub glob_imports: BTreeMap<String, Vec<String>>,
+    pub raw_imports: BTreeMap<String, BTreeMap<String, String>>,
+    pub raw_glob_imports: BTreeMap<String, Vec<String>>,
+    pub workspace_crates: BTreeMap<String, Vec<String>>,
 }
 
 impl RustIndex {
@@ -50,6 +53,11 @@ impl RustIndex {
                 .or_default()
                 .push(function_index);
         }
+    }
+
+    pub(super) fn unique_workspace_crate(&self, crate_name: &str) -> Option<&str> {
+        let keys = self.workspace_crates.get(crate_name)?;
+        (keys.len() == 1).then(|| keys[0].as_str())
     }
 }
 
@@ -182,24 +190,83 @@ fn extract_generic_type_name(
     let outer = node
         .child_by_field_name("type")
         .and_then(|inner| extract_simple_type_name(inner, file, self_type))?;
-    if !matches!(
-        outer.as_str(),
-        "Box" | "Arc" | "Rc" | "Ref" | "RefMut" | "MutexGuard"
-    ) {
-        return Some(outer);
+    let first_inner = node.child_by_field_name("type_arguments").and_then(|args| {
+        let mut cursor = args.walk();
+        args.named_children(&mut cursor).find_map(|arg| {
+            (arg.kind() != "lifetime")
+                .then(|| extract_simple_type_name(arg, file, self_type))
+                .flatten()
+        })
+    });
+    match outer.as_str() {
+        "Box" | "Arc" | "Rc" | "Ref" | "RefMut" | "MutexGuard" | "Cow" | "Pin" | "Cell"
+        | "RefCell" => Some(first_inner.unwrap_or(outer)),
+        "Result" | "Option" => Some(match first_inner {
+            Some(inner) => format!("{outer}<{inner}>"),
+            None => outer,
+        }),
+        _ => Some(outer),
     }
-    let Some(args) = node.child_by_field_name("type_arguments") else {
-        return Some(outer);
-    };
-    let mut cursor = args.walk();
-    for arg in args.named_children(&mut cursor) {
-        if arg.kind() != "lifetime"
-            && let Some(inner) = extract_simple_type_name(arg, file, self_type)
-        {
-            return Some(inner);
+}
+
+pub(super) fn base_type_name(ty: &str) -> &str {
+    ty.split('<').next().unwrap_or(ty)
+}
+
+pub(super) fn unwrap_result(ty: &str) -> Option<String> {
+    ty.strip_prefix("Result<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(str::to_owned)
+}
+
+pub(super) fn unwrap_option(ty: &str) -> Option<String> {
+    ty.strip_prefix("Option<")
+        .and_then(|rest| rest.strip_suffix('>'))
+        .map(str::to_owned)
+}
+
+pub(super) fn unwrap_result_or_option(ty: &str) -> Option<String> {
+    unwrap_result(ty).or_else(|| unwrap_option(ty))
+}
+
+pub(super) fn unwrap_pattern_type(
+    pattern: Node<'_>,
+    file: &ParsedSourceFile,
+    inferred_type: Option<&str>,
+) -> Option<String> {
+    let ty = inferred_type?;
+    let mut current = pattern;
+    loop {
+        match current.kind() {
+            "match_pattern" | "reference_pattern" | "mutable_pattern" | "parenthesized_pattern" => {
+                if let Some(child) = current.named_child(0) {
+                    current = child;
+                } else {
+                    break;
+                }
+            }
+            "tuple_struct_pattern" => {
+                if let Some(variant) = current
+                    .child_by_field_name("type")
+                    .and_then(|node| text(node, file))
+                {
+                    let short = variant.rsplit("::").next().unwrap_or(&variant);
+                    if short == "Some" {
+                        return unwrap_option(ty).or_else(|| unwrap_result_or_option(ty));
+                    }
+                    if short == "Ok" {
+                        return unwrap_result(ty).or_else(|| unwrap_result_or_option(ty));
+                    }
+                    if short == "Err" {
+                        return None;
+                    }
+                }
+                break;
+            }
+            _ => break,
         }
     }
-    Some(outer)
+    Some(ty.to_owned())
 }
 
 pub(super) fn pattern_bindings(pattern: Node<'_>, file: &ParsedSourceFile) -> Vec<(String, usize)> {

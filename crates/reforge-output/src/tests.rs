@@ -1,30 +1,115 @@
-use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
 use reforge_schema::{
-    AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CapabilityReceipt,
-    CoverageLimitation, CoverageStatus, EntityRef, Evidence, Issue, IssueInput, LanguageCoverage,
-    Producer, ReportInput, Subject, SuppressionSummary, Target, default_provenance,
+    AnalysisCoverage, AnalysisProvenance, BaselineComparison, BaselineEntry, BaselineState,
+    CapabilityReceipt, CoverageLimitation, CoverageStatus, EntityRef, Evidence, FlowEndpoint,
+    FlowResolution, FlowStep, FlowWitness, IDENTITY_SCHEME, Issue, IssueInput, IssueKind,
+    LanguageCoverage, Location, Measurement, Producer, REPORT_SCHEMA_VERSION, ReportInput,
+    ReportProvenance, RuleActivation, RuleExecution, RuleMaturity, RuleProvenance, Subject,
+    SuppressionSummary, Target,
 };
-use std::collections::BTreeMap;
+
+use super::*;
+
+fn test_provenance(
+    coverage: &BTreeMap<String, AnalysisCoverage>,
+    issues: &[Issue],
+) -> ReportProvenance {
+    let analyses = coverage
+        .keys()
+        .map(|analysis| {
+            (
+                analysis.clone(),
+                AnalysisProvenance {
+                    config_digest: format!("cfg-{analysis}"),
+                    policy_digest: format!("pol-{analysis}"),
+                },
+            )
+        })
+        .collect();
+    let rules = coverage
+        .values()
+        .flat_map(|analysis| analysis.rules.keys().map(String::as_str))
+        .chain(
+            issues
+                .iter()
+                .flat_map(|issue| issue.evidence.iter().map(|evidence| evidence.rule.as_str())),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|rule| {
+            (
+                rule.to_owned(),
+                RuleProvenance {
+                    semantic_version: "1.0.0".into(),
+                    evaluation_digest: format!("eval-{rule}"),
+                },
+            )
+        })
+        .collect();
+    ReportProvenance {
+        identity_scheme: IDENTITY_SCHEME.into(),
+        scope_digest: "scope-test".into(),
+        analyses,
+        rules,
+    }
+}
+
+fn active_rule(maturity: RuleMaturity) -> RuleExecution {
+    RuleExecution {
+        status: CoverageStatus::Observed,
+        maturity,
+        enabled_source: RuleActivation::Enable,
+        observations: Vec::new(),
+        limitations: Vec::new(),
+    }
+}
 
 #[test]
-fn infers_extensions() {
+fn infers_extensions_without_yaml() {
     assert_eq!(
         OutputFormat::infer(None, Some(Path::new("report.sarif"))),
         OutputFormat::Sarif
     );
     assert_eq!(
+        OutputFormat::infer(None, Some(Path::new("report.json"))),
+        OutputFormat::Json
+    );
+    assert_eq!(
+        OutputFormat::infer(None, Some(Path::new("report.html"))),
+        OutputFormat::Html
+    );
+    assert_eq!(
         OutputFormat::infer(None, Some(Path::new("report.yml"))),
-        OutputFormat::Yaml
+        OutputFormat::Human
     );
 }
 
 #[test]
-fn schema_27_is_a_hard_input_boundary() {
-    ensure_schema_27(&serde_json::json!({ "schema_version": 27 })).unwrap();
-    let error = ensure_schema_27(&serde_json::json!({ "schema_version": 26 }))
+fn load_report_delegates_to_schema_validation() {
+    let report = report_with_issue();
+    let json = serde_json::to_string(&report).unwrap();
+    assert_eq!(load_report_str(&json).unwrap(), report);
+
+    let older = load_report_str(r#"{"schema_version": 27}"#)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("expected schema 27"));
+    assert!(older.contains("older Reforge report schema 27"), "{older}");
+    assert!(
+        older.contains(&format!("expected schema {REPORT_SCHEMA_VERSION}")),
+        "{older}"
+    );
+    assert!(!older.contains("Reforge 0.2"));
+
+    let newer = load_report_str(r#"{"schema_version": 29}"#)
+        .unwrap_err()
+        .to_string();
+    assert!(newer.contains("newer Reforge report schema 29"), "{newer}");
+    assert!(
+        newer.contains(&format!("expected schema {REPORT_SCHEMA_VERSION}")),
+        "{newer}"
+    );
+    assert!(!newer.contains("Reforge 0.2"));
 }
 
 fn report_with_issue() -> Report {
@@ -53,12 +138,15 @@ fn report_with_issue() -> Report {
                     limitations: Vec::new(),
                 },
             )]),
-            rules: BTreeMap::new(),
+            rules: BTreeMap::from([(
+                "reforge.codebase.large_file".into(),
+                active_rule(RuleMaturity::Stable),
+            )]),
             limitations: Vec::new(),
         },
     )]);
     let issues = vec![Issue::new(IssueInput {
-        kind: reforge_schema::IssueKind::Advisory,
+        kind: IssueKind::Advisory,
         analysis: "codebase".into(),
         family: "reforge.codebase.responsibility_decomposition".into(),
         subject: Subject::File {
@@ -83,7 +171,7 @@ fn report_with_issue() -> Report {
             workspace_identity: "rw5-test".into(),
             source_revision: None,
         },
-        provenance: default_provenance(&coverage, &issues),
+        provenance: test_provenance(&coverage, &issues),
         suppression: SuppressionSummary::default(),
         coverage,
         issues,
@@ -104,14 +192,12 @@ fn set_single_baseline(report: &mut Report, state: BaselineState, reason: Option
 }
 
 #[test]
-fn sarif_omits_missing_and_unknown_baseline_states() {
+fn sarif_omits_missing_and_unknown_baseline_states_and_empty_code_flows() {
     let mut report = report_with_issue();
     let without_baseline = sarif(&report);
-    assert!(
-        without_baseline["runs"][0]["results"][0]
-            .get("baselineState")
-            .is_none()
-    );
+    let first_result = &without_baseline["runs"][0]["results"][0];
+    assert!(first_result.get("baselineState").is_none());
+    assert!(first_result.get("codeFlows").is_none());
 
     set_single_baseline(&mut report, BaselineState::Unknown, Some("scope_changed"));
     let unknown = sarif(&report);
@@ -138,21 +224,94 @@ fn sarif_emits_only_standard_baseline_state_values() {
 }
 
 #[test]
-fn human_output_includes_language_capability_receipts() {
+fn human_output_renders_dynamic_schema_baseline_states_suppressions_and_capabilities() {
+    let mut report = report_with_issue();
+    let present_id = report.issues[0].id.clone();
+    let absent_id = "ri7-0123456789abcdef0123".to_owned();
+    let missing_unknown_id = "ri7-fedcba9876543210fedc".to_owned();
+    report.baseline_comparison = Some(BaselineComparison {
+        issues: BTreeMap::from([
+            (
+                present_id,
+                BaselineEntry {
+                    state: BaselineState::Unknown,
+                    reason: Some("scope_changed".into()),
+                },
+            ),
+            (
+                absent_id.clone(),
+                BaselineEntry {
+                    state: BaselineState::Absent,
+                    reason: None,
+                },
+            ),
+            (
+                missing_unknown_id.clone(),
+                BaselineEntry {
+                    state: BaselineState::Unknown,
+                    reason: Some("coverage_changed".into()),
+                },
+            ),
+        ]),
+    });
+    report.suppression = SuppressionSummary {
+        evidence_count: 2,
+        by_rule: BTreeMap::from([("reforge.codebase.large_file".into(), 2)]),
+        unused_config_suppressions: vec!["reforge.codebase.long_function: src/old.rs".into()],
+    };
+
     let mut output = Vec::new();
-    write_report(&mut output, &report_with_issue(), OutputFormat::Human).unwrap();
+    write_report(&mut output, &report, OutputFormat::Human).unwrap();
     let output = String::from_utf8(output).unwrap();
 
+    assert!(
+        output.contains(&format!("report (schema {REPORT_SCHEMA_VERSION})")),
+        "{output}"
+    );
+    assert!(output.contains("baseline: unknown (scope_changed)"), "{output}");
+    assert!(
+        output.contains(&format!("Absent (1): {absent_id}")),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!("- {missing_unknown_id}: unknown (coverage_changed)")),
+        "{output}"
+    );
+    assert!(output.contains("Suppressions:"), "{output}");
+    assert!(output.contains("reforge.codebase.large_file: 2"), "{output}");
+    assert!(
+        output.contains("unused config suppressions (1):"),
+        "{output}"
+    );
+    assert!(
+        output.contains("- reforge.codebase.long_function: src/old.rs"),
+        "{output}"
+    );
     assert!(output.contains("language rust: Partial (1 files, 1 functions)"));
     assert!(output.contains("capability direct_calls: Partial"));
     assert!(output.contains("unresolved_direct_call (1): one call could not be resolved"));
 }
 
 #[test]
+fn human_output_renders_new_and_updated_baseline_states() {
+    for (state, expected) in [
+        (BaselineState::New, "baseline: new"),
+        (BaselineState::Updated, "baseline: updated"),
+    ] {
+        let mut report = report_with_issue();
+        set_single_baseline(&mut report, state, None);
+        let mut output = Vec::new();
+        write_report(&mut output, &report, OutputFormat::Human).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(expected), "{output}");
+    }
+}
+
+#[test]
 fn human_output_summarizes_disabled_rules_without_losing_machine_coverage() {
     let mut report = report_with_issue();
-    let rule_exec = |enabled_source| reforge_schema::RuleExecution {
-        maturity: "preview".into(),
+    let rule_exec = |enabled_source| RuleExecution {
+        maturity: RuleMaturity::Preview,
         enabled_source,
         status: CoverageStatus::Observed,
         observations: Vec::new(),
@@ -161,14 +320,14 @@ fn human_output_summarizes_disabled_rules_without_losing_machine_coverage() {
     report.coverage.get_mut("codebase").unwrap().rules = BTreeMap::from([
         (
             "reforge.codebase.large_file".into(),
-            rule_exec(reforge_schema::RuleActivation::Enable),
+            rule_exec(RuleActivation::Enable),
         ),
         (
             "reforge.codebase.long_function".into(),
-            rule_exec(reforge_schema::RuleActivation::Disabled),
+            rule_exec(RuleActivation::Disabled),
         ),
     ]);
-    report.provenance = default_provenance(&report.coverage, &report.issues);
+    report.provenance = test_provenance(&report.coverage, &report.issues);
 
     let mut output = Vec::new();
     write_report(&mut output, &report, OutputFormat::Human).unwrap();
@@ -176,27 +335,11 @@ fn human_output_summarizes_disabled_rules_without_losing_machine_coverage() {
 
     assert!(output.contains("rule reforge.codebase.large_file"));
     assert!(!output.contains("rule reforge.codebase.long_function"));
-    assert!(output.contains("1 disabled rule(s) omitted"));
+    assert!(output.contains("1 disabled rule(s) omitted; JSON retains full coverage"));
+    assert!(!output.contains("YAML"));
 
     let json = serde_json::to_value(&report).unwrap();
     assert!(json["coverage"]["codebase"]["rules"]["reforge.codebase.long_function"].is_object());
-}
-
-#[test]
-fn ensure_schema_27_handles_older_and_newer_versions_without_stale_version_text() {
-    let older = ensure_schema_27(&serde_json::json!({ "schema_version": 26 }))
-        .unwrap_err()
-        .to_string();
-    assert!(older.contains("older Reforge report schema 26"));
-    assert!(older.contains("expected schema 27"));
-    assert!(!older.contains("Reforge 0.2"));
-
-    let newer = ensure_schema_27(&serde_json::json!({ "schema_version": 28 }))
-        .unwrap_err()
-        .to_string();
-    assert!(newer.contains("newer Reforge report schema 28"));
-    assert!(newer.contains("expected schema 27"));
-    assert!(!newer.contains("Reforge 0.2"));
 }
 
 #[test]
@@ -206,40 +349,40 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
         "flow:relay:src:sink",
         "value relayed across 4 functions",
     );
-    evidence.locations.push(reforge_schema::Location {
+    evidence.locations.push(Location {
         path: "src/a.rs".into(),
         line: Some(12),
         symbol: Some("entry".into()),
     });
-    evidence.measurements.push(reforge_schema::Measurement {
+    evidence.measurements.push(Measurement {
         name: "flow.function_hops".into(),
         value: 4.0,
         threshold: Some(3.0),
         unit: "hops".into(),
     });
-    evidence.witness = Some(reforge_schema::FlowWitness {
-        source: reforge_schema::FlowEndpoint {
+    evidence.witness = Some(FlowWitness {
+        source: FlowEndpoint {
             path: "src/a.rs".into(),
             symbol: "entry".into(),
             language: "rust".into(),
             line: Some(12),
         },
-        sink: reforge_schema::FlowEndpoint {
+        sink: FlowEndpoint {
             path: "src/d.rs".into(),
             symbol: "sink".into(),
             language: "rust".into(),
             line: Some(40),
         },
-        ordered_steps: vec![reforge_schema::FlowStep {
+        ordered_steps: vec![FlowStep {
             path: "src/b.rs".into(),
             symbol: "relay".into(),
             line: Some(20),
             operation: "argument_to_parameter".into(),
-            resolution: reforge_schema::FlowResolution::Exact,
+            resolution: FlowResolution::Exact,
         }],
         function_hops: 4,
         module_hops: 3,
-        resolution: reforge_schema::FlowResolution::Exact,
+        resolution: FlowResolution::Exact,
     });
     let coverage = BTreeMap::from([(
         "dataflow".into(),
@@ -247,12 +390,15 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
             status: CoverageStatus::Observed,
             scanned_files: 2,
             languages: BTreeMap::new(),
-            rules: BTreeMap::new(),
+            rules: BTreeMap::from([(
+                "reforge.dataflow.excessive_relay".into(),
+                active_rule(RuleMaturity::Preview),
+            )]),
             limitations: Vec::new(),
         },
     )]);
     let issues = vec![Issue::new(IssueInput {
-        kind: reforge_schema::IssueKind::Advisory,
+        kind: IssueKind::Advisory,
         analysis: "dataflow".into(),
         family: "reforge.dataflow.dataflow_ownership".into(),
         subject: Subject::Symbol {
@@ -273,7 +419,7 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
             workspace_identity: "rw5-test".into(),
             source_revision: None,
         },
-        provenance: default_provenance(&coverage, &issues),
+        provenance: test_provenance(&coverage, &issues),
         suppression: SuppressionSummary::default(),
         coverage,
         issues,
@@ -287,88 +433,14 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
     assert!(output.contains("measurements: flow.function_hops=4 hops (threshold: 3)"));
     assert!(output.contains("witness: src/a.rs:12::entry (rust) -> src/d.rs:40::sink (rust)"));
     assert!(output.contains("1 steps, 4 function hops, 3 module hops"));
+
+    let sarif_out = sarif(&report);
+    let code_flows = sarif_out["runs"][0]["results"][0]["codeFlows"]
+        .as_array()
+        .unwrap();
+    assert_eq!(code_flows.len(), 1);
 }
 
-#[test]
-fn sarif_emits_related_locations_guards_start_line_and_preserves_messages_and_secondary_rules() {
-    let mut first = Evidence::new(
-        "reforge.codebase.long_function",
-        "sym:fn:a",
-        "function has 120 lines",
-    );
-    first.locations.push(reforge_schema::Location {
-        path: "src/lib.rs".into(),
-        line: Some(0),
-        symbol: Some("big_fn".into()),
-    });
-    first.locations.push(reforge_schema::Location {
-        path: "src/helper.rs".into(),
-        line: Some(42),
-        symbol: Some("helper_fn".into()),
-    });
-    let mut second = Evidence::new(
-        "reforge.codebase.complex_function",
-        "sym:fn:a",
-        "function has complexity 20",
-    );
-    second.locations.push(reforge_schema::Location {
-        path: "src/lib.rs".into(),
-        line: Some(15),
-        symbol: Some("big_fn".into()),
-    });
 
-    let coverage = BTreeMap::from([(
-        "codebase".into(),
-        AnalysisCoverage {
-            status: CoverageStatus::Observed,
-            scanned_files: 2,
-            languages: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            limitations: Vec::new(),
-        },
-    )]);
-    let issues = vec![Issue::new(IssueInput {
-        kind: reforge_schema::IssueKind::Policy,
-        analysis: "codebase".into(),
-        family: "reforge.codebase.function_readability".into(),
-        subject: Subject::Symbol {
-            entity: EntityRef::new("sym:fn:a", "src/lib.rs", Some("big_fn".into())),
-        },
-        title: "Function readability: big_fn in src/lib.rs".into(),
-        guidance: "Reduce the function to named responsibilities.".into(),
-        evidence: vec![first, second],
-    })];
-    let report = Report::new(ReportInput {
-        producer: Producer {
-            name: "reforge.analyze".into(),
-            version: "test".into(),
-            revision: None,
-        },
-        target: Target {
-            root: "/tmp/work".into(),
-            workspace_identity: "rw5-test".into(),
-            source_revision: None,
-        },
-        provenance: default_provenance(&coverage, &issues),
-        suppression: SuppressionSummary::default(),
-        coverage,
-        issues,
-    });
-
-    let out = sarif(&report);
-    let result = &out["runs"][0]["results"][0];
-    assert!(result["locations"][0]["physicalLocation"]["region"]["startLine"].as_u64().unwrap() >= 1);
-    let related = result["relatedLocations"].as_array().unwrap();
-    assert_eq!(related.len(), 2);
-    assert_eq!(related[0]["id"], 1);
-    assert_eq!(related[1]["id"], 2);
-    let message = result["message"]["text"].as_str().unwrap();
-    assert!(message.contains("function has 120 lines"), "{message}");
-    assert!(message.contains("function has complexity 20"), "{message}");
-    assert!(
-        message.contains("Reduce the function to named responsibilities."),
-        "{message}"
-    );
-    let secondary = result["properties"]["secondaryRules"].as_array().unwrap();
-    assert_eq!(secondary.len(), 1);
-}
+#[path = "tests/format_tests.rs"]
+mod format_tests;

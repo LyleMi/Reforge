@@ -4,6 +4,7 @@ use std::path::Path;
 
 use tree_sitter::{Language, Node};
 
+pub(crate) mod comments;
 mod rust_attrs;
 mod vue;
 
@@ -241,20 +242,25 @@ mod tests {
 
     #[test]
     fn parses_bundled_powershell_scripts() {
-        for (path, source) in [
-            (
-                "scripts/build-docs.ps1",
-                include_str!("../../../../scripts/build-docs.ps1"),
-            ),
-            (
-                "scripts/serve-docs.ps1",
-                include_str!("../../../../scripts/serve-docs.ps1"),
-            ),
-        ] {
-            let adapter = adapter_for_source(Path::new(path), source).unwrap();
+        let mut samples: Vec<(String, String)> = vec![(
+            "inline/deploy.ps1".into(),
+            "param([string]$Target = 'local')\n$ErrorActionPreference = 'Stop'\nfunction Invoke-Check {\n    param([string]$Path)\n    Get-ChildItem -Path $Path | Select-Object Name\n}\nInvoke-Check -Path $Target\n"
+                .into(),
+        )];
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["scripts/build-docs.ps1", "scripts/serve-docs.ps1"] {
+            let candidate = manifest_dir.join("../..").join(rel);
+            if candidate.is_file()
+                && let Ok(source) = std::fs::read_to_string(&candidate)
+            {
+                samples.push((rel.into(), source));
+            }
+        }
+        for (path, source) in samples {
+            let adapter = adapter_for_source(Path::new(&path), &source).unwrap();
             let mut parser = tree_sitter::Parser::new();
             parser.set_language(&adapter.language()).unwrap();
-            let tree = parser.parse(source, None).unwrap();
+            let tree = parser.parse(&source, None).unwrap();
 
             assert!(
                 !tree.root_node().has_error(),

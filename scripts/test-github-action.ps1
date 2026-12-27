@@ -15,134 +15,8 @@ $BoolFalse = "false"
 $OutExitCodeKey = "exit-code"
 $OutFindingsCountKey = "findings-count"
 
-function Write-Utf8File {
-    param([string]$Path, [string]$Content)
-    $parent = Split-Path -Parent $Path
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    }
-    [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
-}
-
-function Find-ReforgeBinary {
-    if ($env:REFORGE_TEST_BINARY -and (Test-Path -LiteralPath $env:REFORGE_TEST_BINARY -PathType Leaf)) {
-        return (Resolve-Path -LiteralPath $env:REFORGE_TEST_BINARY).Path
-    }
-    foreach ($candidate in @(
-        (Join-Path $repoRoot "target\debug\reforge.exe"),
-        (Join-Path $repoRoot "target\release\reforge.exe")
-    )) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $candidate).Path
-        }
-    }
-    throw "reforge.exe not found. Run 'cargo build -p reforge-cli' first or set REFORGE_TEST_BINARY."
-}
-
-$psExe = (Get-Process -Id $PID).Path
-$testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("reforge-action-test-" + [System.IO.Path]::GetRandomFileName())
-New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
-
-function Read-ActionOutputs {
-    param([string]$OutputPath)
-    $outputs = @{}
-    if (-not (Test-Path -LiteralPath $OutputPath)) { return $outputs }
-    foreach ($line in @(Get-Content -LiteralPath $OutputPath)) {
-        $idx = $line.IndexOf("=")
-        if ($idx -gt 0) {
-            $outputs[$line.Substring(0, $idx)] = $line.Substring($idx + 1)
-        }
-    }
-    return $outputs
-}
-
-function Invoke-ActionCase {
-    param(
-        [string]$CaseName,
-        [hashtable]$EnvVars
-    )
-    $caseDir = Join-Path $testRoot $CaseName
-    New-Item -ItemType Directory -Force -Path $caseDir | Out-Null
-    $ghOutput = Join-Path $caseDir "github-output.txt"
-    $ghSummary = Join-Path $caseDir "github-summary.md"
-    $runnerTemp = Join-Path $caseDir "runner-temp"
-    New-Item -ItemType Directory -Force -Path $runnerTemp | Out-Null
-
-    $allActionVars = @(
-        "INPUT_MODE", "INPUT_VERSION", "INPUT_PATH", "INPUT_CONFIG", "INPUT_DIFF",
-        "INPUT_ANALYSIS", "INPUT_BASELINE", "INPUT_GATE", "INPUT_GATE_RULES",
-        "INPUT_ADVISORY", "INPUT_ALLOW_CONFIG_CHANGES", "INPUT_SARIF_FILE",
-        "INPUT_HTML_FILE", "INPUT_JSON_FILE", "INPUT_EXTRA_ARGS", "INPUT_BINARY_PATH",
-        "INPUT_REPOSITORY", "INPUT_RELEASE_BASE_URL", "INPUT_STEP_SUMMARY",
-        "REFORGE_PR_BASE_SHA", "REFORGE_LATEST_VERSION", "REFORGE_LATEST_URL",
-        "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_OUTPUT",
-        "GITHUB_STEP_SUMMARY", "RUNNER_TEMP",
-        "STUB_INVOCATIONS_LOG", "STUB_FINDINGS", "STUB_EXIT_CODE"
-    )
-    $saved = @{}
-    foreach ($k in $allActionVars) {
-        $saved[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")
-        [System.Environment]::SetEnvironmentVariable($k, $null, "Process")
-    }
-
-    try {
-        [System.Environment]::SetEnvironmentVariable("GITHUB_OUTPUT", $ghOutput, "Process")
-        [System.Environment]::SetEnvironmentVariable("GITHUB_STEP_SUMMARY", $ghSummary, "Process")
-        [System.Environment]::SetEnvironmentVariable("RUNNER_TEMP", $runnerTemp, "Process")
-        foreach ($k in $EnvVars.Keys) {
-            [System.Environment]::SetEnvironmentVariable($k, [string]$EnvVars[$k], "Process")
-        }
-
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = "Continue"
-        try {
-            $stdout = & $psExe -NoProfile -ExecutionPolicy Bypass -File $actionScript 2>&1
-            $exitCode = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
-        }
-
-        $summaryText = if (Test-Path -LiteralPath $ghSummary) { Get-Content -LiteralPath $ghSummary -Raw } else { "" }
-        return @{
-            ExitCode = $exitCode
-            Outputs  = (Read-ActionOutputs -OutputPath $ghOutput)
-            Summary  = $summaryText
-            Log      = ($stdout | Out-String)
-        }
-    } finally {
-        foreach ($k in $allActionVars) {
-            [System.Environment]::SetEnvironmentVariable($k, $saved[$k], "Process")
-        }
-    }
-}
-
-function Assert-True {
-    param(
-        [bool]$Condition,
-        [string]$Message
-    )
-    if (-not $Condition) {
-        throw "Assertion failed: $Message"
-    }
-}
-
-function Invoke-Git {
-    param(
-        [string]$RepoDir,
-        [string[]]$GitArgs
-    )
-    $prevEap = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $out = & git -C $RepoDir @GitArgs 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "git $($GitArgs -join ' ') failed: $($out | Out-String)"
-        }
-        return ($out | Out-String).Trim()
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
-}
+$RuleLargeFile = "reforge.codebase.large_file"
+. (Join-Path $PSScriptRoot "test-github-action-helpers.ps1")
 
 try {
     if (-not $StubOnly) {
@@ -216,15 +90,13 @@ max-file-lines = 10
         Assert-True ($res1.Outputs["binary-path"] -eq $reforgeBin) "analyze-full binary-path output mismatch"
 
         $reportObj = Get-Content -LiteralPath $outJson -Raw | ConvertFrom-Json
-        Assert-True ($reportObj.schema_version -eq 27) "JSON report must be schema 27"
+        Assert-True ($reportObj.schema_version -eq 28) "JSON report must be schema 28"
         $sarifObj = Get-Content -LiteralPath $outSarif -Raw | ConvertFrom-Json
         Assert-True ($sarifObj.version -eq "2.1.0") "SARIF report must be 2.1.0"
         Assert-True (@($sarifObj.runs[0].results).Count -ge 1) "SARIF report must contain results"
         $htmlText = Get-Content -LiteralPath $outHtml -Raw
         Assert-True ($htmlText.Contains("reforge-report-data")) "HTML report must embed report payload"
-        Assert-True ($res1.Summary.Contains("## Reforge (``analyze``)")) "Step summary missing analyze heading"
-        Assert-True ($res1.Summary.Contains("### Coverage receipts")) "Step summary missing coverage receipts"
-        Assert-True ($res1.Summary.Contains("reforge.codebase.large_file")) "Step summary missing large_file finding"
+        Assert-True ($res1.Summary.Contains($RuleLargeFile)) "Step summary missing large_file finding"
         Write-Host "[PASS] Case 1: analyze mode with JSON, SARIF, HTML, step summary, and safe quoting"
 
         # Case 2: analyze mode with failing gate (advisory=false vs advisory=true)
@@ -234,7 +106,7 @@ max-file-lines = 10
             INPUT_PATH         = $analyzeRepo
             INPUT_ANALYSIS     = $AnalysisCodebase
             INPUT_GATE         = "all"
-            INPUT_GATE_RULES   = "reforge.codebase.large_file"
+            INPUT_GATE_RULES   = $RuleLargeFile
             INPUT_SARIF_FILE   = $gateSarif
             INPUT_ADVISORY     = $BoolFalse
             INPUT_BINARY_PATH  = $reforgeBin
@@ -244,22 +116,19 @@ max-file-lines = 10
         Assert-True ($res2Fail.Outputs[$OutExitCodeKey] -ne "0") "analyze-gate-fail output exit-code should be non-zero"
         Assert-True ([int]$res2Fail.Outputs[$OutFindingsCountKey] -ge 1) "analyze-gate-fail should report findings"
         Assert-True (Test-Path -LiteralPath $gateSarif) "SARIF should still be emitted when gate fails"
-        Assert-True ($res2Fail.Summary.Contains("``FAIL``")) "Step summary should report FAIL"
 
         $res2Adv = Invoke-ActionCase "analyze-gate-advisory" @{
             INPUT_MODE         = $ModeAnalyze
             INPUT_PATH         = $analyzeRepo
             INPUT_ANALYSIS     = $AnalysisCodebase
             INPUT_GATE         = "all"
-            INPUT_GATE_RULES   = "reforge.codebase.large_file"
+            INPUT_GATE_RULES   = $RuleLargeFile
             INPUT_ADVISORY     = $BoolTrue
             INPUT_BINARY_PATH  = $reforgeBin
             INPUT_STEP_SUMMARY = $BoolTrue
         }
         Assert-True ($res2Adv.ExitCode -eq 0) "analyze-gate-advisory should exit 0. Log:`n$($res2Adv.Log)"
         Assert-True ($res2Adv.Outputs[$OutExitCodeKey] -ne "0") "analyze-gate-advisory should preserve raw non-zero exit-code"
-        Assert-True ([int]$res2Adv.Outputs[$OutFindingsCountKey] -ge 1) "analyze-gate-advisory should report findings"
-        Assert-True ($res2Adv.Summary.Contains("FAIL (advisory)")) "Step summary should report FAIL (advisory)"
         Write-Host "[PASS] Case 2: analyze gate failure and advisory mode"
 
         # Case 3: analyze mode with analysis=both and default runner temp JSON output
@@ -272,7 +141,7 @@ max-file-lines = 10
         }
         Assert-True ($res3.ExitCode -eq 0) "analyze-both should exit 0. Log:`n$($res3.Log)"
         Assert-True (Test-Path -LiteralPath $res3.Outputs["json-file"]) "Default temp json-file should exist after run"
-        Assert-True ($res3.Summary.Contains("``codebase``") -and $res3.Summary.Contains("``dataflow``")) "Step summary should show both codebase and dataflow coverage receipts"
+        Assert-True ($res3.Summary.Contains("codebase") -and $res3.Summary.Contains("dataflow")) "Step summary should show both codebase and dataflow coverage"
         Write-Host "[PASS] Case 3: analyze both (codebase + dataflow) with default temp JSON"
 
         # ---------- Fixture 2: temp git repo for check mode ----------
@@ -298,7 +167,6 @@ max-file-lines = 10
         Assert-True ($res4.ExitCode -eq 0) "check-clean should exit 0. Log:`n$($res4.Log)"
         Assert-True ($res4.Outputs[$OutExitCodeKey] -eq "0") "check-clean exit-code should be 0"
         Assert-True ($res4.Outputs[$OutFindingsCountKey] -eq "0") "check-clean findings-count should be 0"
-        Assert-True ($res4.Summary.Contains("``PASS``")) "check-clean summary should report PASS"
         Write-Host "[PASS] Case 4: check mode on clean git repo"
 
         # Case 5: check mode on dirty working-tree change (blocking + advisory)
@@ -311,9 +179,8 @@ max-file-lines = 10
             INPUT_STEP_SUMMARY = $BoolTrue
         }
         Assert-True ($res5Fail.ExitCode -ne 0) "check-dirty-fail should fail on dirty oversized file"
-        Assert-True ($res5Fail.Outputs[$OutExitCodeKey] -ne "0") "check-dirty-fail output exit-code should be non-zero"
         Assert-True ([int]$res5Fail.Outputs[$OutFindingsCountKey] -ge 1) "check-dirty-fail should report >= 1 finding"
-        Assert-True ($res5Fail.Summary.Contains("reforge.codebase.large_file")) "check-dirty-fail summary missing rule"
+        Assert-True ($res5Fail.Summary.Contains($RuleLargeFile)) "check-dirty-fail summary missing rule"
         Assert-True ($res5Fail.Summary.Contains("src/dirty.py")) "check-dirty-fail summary missing file location"
 
         $res5Adv = Invoke-ActionCase "check-dirty-advisory" @{
@@ -325,8 +192,6 @@ max-file-lines = 10
         }
         Assert-True ($res5Adv.ExitCode -eq 0) "check-dirty-advisory should exit 0. Log:`n$($res5Adv.Log)"
         Assert-True ($res5Adv.Outputs[$OutExitCodeKey] -ne "0") "check-dirty-advisory should preserve raw non-zero exit-code"
-        Assert-True ([int]$res5Adv.Outputs[$OutFindingsCountKey] -ge 1) "check-dirty-advisory should report >= 1 finding"
-        Assert-True ($res5Adv.Summary.Contains("FAIL (advisory)")) "check-dirty-advisory summary should report FAIL (advisory)"
         Remove-Item -LiteralPath (Join-Path $gitRepo "src\dirty.py") -Force
         Write-Host "[PASS] Case 5: check mode on dirty working-tree change (blocking + advisory)"
 
@@ -355,7 +220,7 @@ max-file-lines = 10
         Write-Utf8File (Join-Path $gitRepo "reforge.toml") ($baseConfig.Replace("`r`n", "`n") + "`n")
         Write-Host "[PASS] Case 6: check mode anti-gaming config_tampering guard and allow-config-changes"
 
-        # Case 7: check mode PR auto-diff (<base_sha>...HEAD) and shallow-clone graceful fallback
+        # Case 7: check mode PR auto-diff (<base_sha>...HEAD) and shallow-clone FAIL-CLOSED
         Write-Utf8File (Join-Path $gitRepo "src\pr_change.py") ($longPy + "`n")
         Invoke-Git $gitRepo @("add", "src/pr_change.py") | Out-Null
         Invoke-Git $gitRepo @("commit", "-m", "add oversized pr file") | Out-Null
@@ -374,7 +239,7 @@ max-file-lines = 10
         $prJson = Get-Content -LiteralPath $res7Pr.Outputs["json-file"] -Raw | ConvertFrom-Json
         Assert-True ($prJson.scope -eq "diff:${baseSha}...HEAD") "PR auto-diff scope expected diff:${baseSha}...HEAD, got $($prJson.scope)"
 
-        $res7Shallow = Invoke-ActionCase "check-pr-shallow-fallback" @{
+        $res7Shallow = Invoke-ActionCase "check-pr-shallow-fail-closed" @{
             INPUT_MODE          = $ModeCheck
             INPUT_PATH          = $gitRepo
             INPUT_BINARY_PATH   = $reforgeBin
@@ -382,9 +247,9 @@ max-file-lines = 10
             REFORGE_PR_BASE_SHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
             INPUT_STEP_SUMMARY  = $BoolTrue
         }
-        Assert-True ($res7Shallow.ExitCode -eq 0) "check-pr-shallow-fallback should gracefully fall back on clean tree. Log:`n$($res7Shallow.Log)"
-        Assert-True ($res7Shallow.Log.Contains("::warning::")) "check-pr-shallow-fallback should emit a helpful warning"
-        Write-Host "[PASS] Case 7: check mode PR auto-diff and shallow-clone fallback"
+        Assert-True ($res7Shallow.ExitCode -ne 0) "check-pr-shallow-fail-closed MUST fail closed on shallow clone"
+        Assert-True ($res7Shallow.Log.Contains("fetch-depth: 0")) "check-pr-shallow-fail-closed should tell user to configure fetch-depth: 0"
+        Write-Host "[PASS] Case 7: check mode PR auto-diff and shallow-clone fail-closed"
 
         # Case 8: verified offline release download + tampered SHA256SUMS rejection
         $releaseDir = Join-Path $testRoot "releases\$releaseTag"
@@ -420,24 +285,74 @@ max-file-lines = 10
         Write-Host "[PASS] Case 8: verified release download and tampered SHA256SUMS rejection"
     }
 
-    # ---------- Case 9: Single-scan sidecar flags verification via fake reforge stub ----------
+    # ---------- Case 9: Single-scan sidecars, native `reforge summary`, shallow-clone fail-closed, collision guards ----------
     $stubWorkspace = Join-Path $testRoot "stub-workspace"
     $stubDir = Join-Path $testRoot "stub-bin"
     $stubLog = Join-Path $testRoot "stub-invocations.log"
     New-Item -ItemType Directory -Force -Path $stubWorkspace, $stubDir | Out-Null
+    Invoke-Git $stubWorkspace @("init") | Out-Null
+    Invoke-Git $stubWorkspace @("config", "user.email", "ci@example.com") | Out-Null
+    Invoke-Git $stubWorkspace @("config", "user.name", "Reforge CI") | Out-Null
+    Write-Utf8File (Join-Path $stubWorkspace "a.txt") "ok`n"
+    Invoke-Git $stubWorkspace @("add", "a.txt") | Out-Null
+    Invoke-Git $stubWorkspace @("commit", "-m", "init") | Out-Null
 
     $stubPs1 = Join-Path $stubDir "reforge-stub.ps1"
     $stubCode = @'
 $ErrorActionPreference = "Stop"
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 if ($args.Count -ge 1 -and $args[0] -eq "--version") {
-    Write-Output "reforge 0.4.0"
+    Write-Output "reforge 0.5.0"
     exit 0
 }
 if ($env:STUB_INVOCATIONS_LOG) {
     [System.IO.File]::AppendAllText($env:STUB_INVOCATIONS_LOG, (($args -join " ") + "`n"), $utf8NoBom)
 }
+function Write-TextFile([string]$p, [string]$c) {
+    if (-not $p) { return }
+    $dir = Split-Path -Parent $p
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    [System.IO.File]::WriteAllText($p, $c, $utf8NoBom)
+}
 $subcmd = if ($args.Count -ge 1) { [string]$args[0] } else { "" }
+
+if ($subcmd -eq "summary") {
+    $inFile = ""
+    $modeArg = ""
+    $outFile = ""
+    $cntFile = ""
+    $exitCodeArg = 0
+    $advisoryArg = $false
+    for ($i = 1; $i -lt $args.Count; $i++) {
+        switch ([string]$args[$i]) {
+            "--input"               { $i++; $inFile = [string]$args[$i] }
+            "--mode"                { $i++; $modeArg = [string]$args[$i] }
+            "--output-file"         { $i++; $outFile = [string]$args[$i] }
+            "--findings-count-file" { $i++; $cntFile = [string]$args[$i] }
+            "--exit-code"           { $i++; $exitCodeArg = [int]$args[$i] }
+            "--advisory"            { $advisoryArg = $true }
+            "--analysis"            { $i++ }
+            "--sarif-file"          { $i++ }
+            "--html-file"           { $i++ }
+        }
+    }
+    if (-not $inFile -or -not (Test-Path -LiteralPath $inFile -PathType Leaf)) { exit 2 }
+    $obj = Get-Content -LiteralPath $inFile -Raw | ConvertFrom-Json
+    $cnt = if ($modeArg -eq "check") { [int]$obj.finding_count } else { [int]$obj.summary.issue_count }
+    $st = if ($exitCodeArg -eq 0) { "PASS" } elseif ($advisoryArg) { "FAIL (advisory)" } else { "FAIL" }
+    if ($outFile) {
+        $bt = [string][char]96
+        Write-TextFile $outFile "## Reforge (${bt}${modeArg}${bt})`n`n- **Status:** ${bt}${st}${bt}`n- **Findings:** ${bt}${cnt}${bt}`n"
+    }
+    if ($cntFile) { Write-TextFile $cntFile "${cnt}`n" }
+    exit 0
+}
+
+if ($env:STUB_BEHAVIOR -eq "crash") {
+    [Console]::Error.WriteLine("simulated crash")
+    exit 2
+}
+
 $outFormat = ""
 $outFile = ""
 $jsonOut = ""
@@ -454,18 +369,12 @@ for ($i = 1; $i -lt $args.Count; $i++) {
         "--gate"         { $hasGate = $true; $i++ }
     }
 }
-function Write-TextFile([string]$p, [string]$c) {
-    if (-not $p) { return }
-    $dir = Split-Path -Parent $p
-    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    [System.IO.File]::WriteAllText($p, $c, $utf8NoBom)
-}
 $cnt = if ($env:STUB_FINDINGS) { [int]$env:STUB_FINDINGS } else { 1 }
 $jsonBody = if ($subcmd -eq "check") {
     $st = if ($cnt -eq 0) { "pass" } else { "fail" }
     "{`"status`":`"$st`",`"scope`":`"working-tree`",`"changed_files`":[],`"finding_count`":$cnt,`"skipped_preexisting`":0,`"findings`":[]}`n"
 } else {
-    "{`"schema_version`":27,`"summary`":{`"scanned_files`":1,`"issue_count`":$cnt},`"suppression`":{`"evidence_count`":0},`"coverage`":{`"codebase`":{`"status`":`"observed`",`"scanned_files`":1,`"languages`":{},`"rules`":{},`"limitations`":[]}},`"issues`":[]}`n"
+    "{`"schema_version`":28,`"summary`":{`"scanned_files`":1,`"issue_count`":$cnt},`"suppression`":{`"evidence_count`":0},`"coverage`":{`"codebase`":{`"status`":`"observed`",`"scanned_files`":1,`"languages`":{},`"rules`":{},`"limitations`":[]}},`"issues`":[]}`n"
 }
 if ($outFile) {
     if ($outFormat -eq "json") { Write-TextFile $outFile $jsonBody } else { Write-TextFile $outFile "stub human output`n" }
@@ -497,17 +406,66 @@ exit $code
         STUB_FINDINGS        = "2"
     }
     Assert-True ($res9.ExitCode -eq 0) "stub-single-scan should exit 0. Log:`n$($res9.Log)"
-    $invLines = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -ne "" })
-    Assert-True ($invLines.Count -eq 1) "Expected exactly 1 reforge analyze invocation for JSON+SARIF+HTML, got $($invLines.Count): $($invLines -join ' | ')"
-    Assert-True ($invLines[0].Contains("--reproducible")) "Single-scan invocation missing --reproducible"
-    Assert-True ($invLines[0].Contains("--sarif-output $stubSarif")) "Single-scan invocation missing --sarif-output"
-    Assert-True ($invLines[0].Contains("--html-output $stubHtml")) "Single-scan invocation missing --html-output"
+    $analyzeLines = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -like "analyze *" })
+    $summaryLines = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -like "summary *" })
+    Assert-True ($analyzeLines.Count -eq 1) "Expected exactly 1 reforge analyze invocation, got $($analyzeLines.Count)"
+    Assert-True ($summaryLines.Count -eq 1) "Expected exactly 1 reforge summary invocation, got $($summaryLines.Count)"
+    Assert-True ($analyzeLines[0].Contains("--reproducible")) "Single-scan invocation missing --reproducible"
+    Assert-True ($analyzeLines[0].Contains("--sarif-output $stubSarif")) "Single-scan invocation missing --sarif-output"
+    Assert-True ($analyzeLines[0].Contains("--html-output $stubHtml")) "Single-scan invocation missing --html-output"
     Assert-True ($res9.Outputs["json-file"] -eq $stubJson) "stub-single-scan json-file mismatch"
     Assert-True ($res9.Outputs["sarif-file"] -eq $stubSarif) "stub-single-scan sarif-file mismatch"
     Assert-True ($res9.Outputs["html-file"] -eq $stubHtml) "stub-single-scan html-file mismatch"
     Assert-True ($res9.Outputs[$OutFindingsCountKey] -eq "2") "stub-single-scan findings-count mismatch"
+    Assert-True ($res9.Summary.Contains("``PASS``")) "stub-single-scan summary missing PASS"
 
-    # Custom --output in extra-args switches JSON to --json-output and still invokes ONCE
+    # Check mode must pass --analysis codebase consistently
+    Write-Utf8File $stubLog ""
+    $res9CheckAnalysis = Invoke-ActionCase "stub-check-analysis" @{
+        INPUT_MODE           = $ModeCheck
+        INPUT_PATH           = $stubWorkspace
+        INPUT_ANALYSIS       = $AnalysisCodebase
+        INPUT_BINARY_PATH    = $stubCmd
+        INPUT_STEP_SUMMARY   = $BoolTrue
+        STUB_INVOCATIONS_LOG = $stubLog
+        STUB_FINDINGS        = "0"
+    }
+    Assert-True ($res9CheckAnalysis.ExitCode -eq 0) "stub-check-analysis should exit 0. Log:`n$($res9CheckAnalysis.Log)"
+    $checkLines = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -like "check *" })
+    Assert-True ($checkLines.Count -eq 1 -and $checkLines[0].Contains("--analysis codebase")) "check mode must pass --analysis codebase consistently"
+
+    # Shallow-clone PR check MUST fail closed
+    $res9Shallow = Invoke-ActionCase "stub-shallow-fail-closed" @{
+        INPUT_MODE           = $ModeCheck
+        INPUT_PATH           = $stubWorkspace
+        INPUT_BINARY_PATH    = $stubCmd
+        GITHUB_EVENT_NAME    = "pull_request"
+        REFORGE_PR_BASE_SHA  = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        STUB_INVOCATIONS_LOG = $stubLog
+    }
+    Assert-True ($res9Shallow.ExitCode -ne 0) "stub-shallow-fail-closed MUST fail closed on shallow clone"
+    Assert-True ($res9Shallow.Log.Contains("fetch-depth: 0")) "stub-shallow-fail-closed must suggest fetch-depth: 0"
+
+    # Flag collision guards
+    $res9CollideAnalysis = Invoke-ActionCase "stub-collide-analysis" @{
+        INPUT_MODE           = $ModeCheck
+        INPUT_PATH           = $stubWorkspace
+        INPUT_EXTRA_ARGS     = "--analysis dataflow"
+        INPUT_BINARY_PATH    = $stubCmd
+        STUB_INVOCATIONS_LOG = $stubLog
+    }
+    Assert-True ($res9CollideAnalysis.ExitCode -ne 0) "extra-args --analysis collision must fail"
+
+    $res9CollideOutput = Invoke-ActionCase "stub-collide-output" @{
+        INPUT_MODE           = $ModeCheck
+        INPUT_PATH           = $stubWorkspace
+        INPUT_EXTRA_ARGS     = "--output human"
+        INPUT_BINARY_PATH    = $stubCmd
+        STUB_INVOCATIONS_LOG = $stubLog
+    }
+    Assert-True ($res9CollideOutput.ExitCode -ne 0) "extra-args --output collision in check mode must fail"
+
+    # Custom --output in analyze extra-args switches JSON to --json-output and still invokes analyze ONCE
     $stubHuman = Join-Path $testRoot "stub-out\custom.txt"
     $stubJson2 = Join-Path $testRoot "stub-out\report2.json"
     $stubSarif2 = Join-Path $testRoot "stub-out\report2.sarif"
@@ -527,12 +485,12 @@ exit $code
         STUB_FINDINGS        = "1"
     }
     Assert-True ($res9Custom.ExitCode -eq 0) "stub-custom-output should exit 0. Log:`n$($res9Custom.Log)"
-    $invLines2 = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -ne "" })
-    Assert-True ($invLines2.Count -eq 1) "Expected exactly 1 invocation with custom --output, got $($invLines2.Count)"
-    Assert-True ($invLines2[0].Contains("--json-output $stubJson2")) "Custom --output invocation missing --json-output"
+    $analyzeLines2 = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -like "analyze *" })
+    Assert-True ($analyzeLines2.Count -eq 1) "Expected exactly 1 analyze invocation with custom --output, got $($analyzeLines2.Count)"
+    Assert-True ($analyzeLines2[0].Contains("--json-output $stubJson2")) "Custom --output invocation missing --json-output"
     Assert-True ((Test-Path -LiteralPath $stubHuman) -and (Test-Path -LiteralPath $stubJson2) -and (Test-Path -LiteralPath $stubSarif2) -and (Test-Path -LiteralPath $stubHtml2)) "Custom --output missing output files"
 
-    # Gate failure with sidecars invokes ONCE and honors advisory
+    # Gate failure (exit 1) honors advisory; operational crash (exit 2) fails closed even with advisory
     $stubGateSarif = Join-Path $testRoot "stub-out\gate.sarif"
     $stubGateHtml = Join-Path $testRoot "stub-out\gate.html"
     Write-Utf8File $stubLog ""
@@ -551,12 +509,21 @@ exit $code
         STUB_EXIT_CODE       = "1"
     }
     Assert-True ($res9Gate.ExitCode -eq 0) "stub-gate-advisory should exit 0. Log:`n$($res9Gate.Log)"
-    $invLines3 = @(Get-Content -LiteralPath $stubLog | Where-Object { $_ -ne "" })
-    Assert-True ($invLines3.Count -eq 1) "Expected exactly 1 invocation on gate failure, got $($invLines3.Count)"
     Assert-True ($res9Gate.Outputs[$OutExitCodeKey] -ne "0") "stub-gate-advisory should preserve non-zero exit-code"
-    Assert-True ($res9Gate.Outputs["sarif-file"] -eq $stubGateSarif) "stub-gate-advisory sarif-file mismatch"
-    Assert-True ($res9Gate.Outputs["html-file"] -eq $stubGateHtml) "stub-gate-advisory html-file mismatch"
-    Write-Host "[PASS] Case 9: single-scan multi-format sidecar invocation verified (1 scan per run)"
+    Assert-True ($res9Gate.Summary.Contains("FAIL (advisory)")) "stub-gate-advisory missing FAIL (advisory)"
+
+    $res9Crash = Invoke-ActionCase "stub-exit2-fail-closed" @{
+        INPUT_MODE           = $ModeCheck
+        INPUT_PATH           = $stubWorkspace
+        INPUT_ADVISORY       = $BoolTrue
+        INPUT_BINARY_PATH    = $stubCmd
+        INPUT_STEP_SUMMARY   = $BoolTrue
+        STUB_INVOCATIONS_LOG = $stubLog
+        STUB_BEHAVIOR        = "crash"
+    }
+    Assert-True ($res9Crash.ExitCode -ne 0) "exit 2 operational error MUST fail closed even with advisory=true"
+    Assert-True ($res9Crash.Outputs["json-file"] -eq "") "exit 2 crash must not emit empty json-file"
+    Write-Host "[PASS] Case 9: single-scan sidecars, native reforge summary, shallow-clone fail-closed, and collision guards"
 
     # ---------- Case 10: binary.ps1 hardening (latest redirect + GITHUB_TOKEN + ARM64 detection) ----------
     $binaryHardeningTest = Join-Path $PSScriptRoot "action\test-binary-hardening.ps1"

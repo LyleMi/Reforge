@@ -1,13 +1,22 @@
+use std::path::Path;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=REFORGE_BUILD_REVISION");
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
-    if let Ok(head) = std::fs::read_to_string("../../.git/HEAD")
-        && let Some(reference) = head.trim().strip_prefix("ref: ")
-    {
-        println!("cargo:rerun-if-changed=../../.git/{reference}");
-        println!("cargo:rerun-if-changed=../../.git/packed-refs");
+    let git_head = Path::new("../../.git/HEAD");
+    if git_head.is_file() {
+        println!("cargo:rerun-if-changed=../../.git/HEAD");
+        if let Ok(head) = std::fs::read_to_string(git_head)
+            && let Some(reference) = head.trim().strip_prefix("ref: ")
+        {
+            let ref_path = format!("../../.git/{reference}");
+            if Path::new(&ref_path).is_file() {
+                println!("cargo:rerun-if-changed={ref_path}");
+            }
+            if Path::new("../../.git/packed-refs").is_file() {
+                println!("cargo:rerun-if-changed=../../.git/packed-refs");
+            }
+        }
     }
 
     let revision = std::env::var("REFORGE_BUILD_REVISION")

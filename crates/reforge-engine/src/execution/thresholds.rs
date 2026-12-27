@@ -105,7 +105,7 @@ impl ThresholdSettings {
         similarity: SimilarityThresholdSettings {
             min_similar_functions: 2,
             min_function_tokens: 60,
-            function_similarity: 0.88,
+            function_similarity: 0.80,
         },
         structure: StructureThresholdSettings {
             max_function_lines: 60,

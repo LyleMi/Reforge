@@ -3,7 +3,8 @@ use reforge_schema::{ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW};
 use super::RuleSpecSeed;
 use crate::lang::{JAVASCRIPT_LANGUAGE, PYTHON_LANGUAGE, TYPESCRIPT_LANGUAGE};
 use crate::model::{
-    IssueFamily as F, MetricId as M, ObservationSource as O, Rule as K, SubjectKind as S,
+    IssueFamily as F, MetricId as M, ObservationSource as O, Rule as K, RuleMaturity,
+    SubjectKind as S,
 };
 
 const ALL_PARSED: &[&str] = &[
@@ -96,6 +97,24 @@ const BOUNDARY_LANGS: &[&str] = &[
     TYPESCRIPT_LANGUAGE,
     "tsx",
 ];
+const DEVIANT_GUARD_LANGS: &[&str] = &[
+    PYTHON_LANGUAGE,
+    JAVASCRIPT_LANGUAGE,
+    TYPESCRIPT_LANGUAGE,
+    "tsx",
+];
+const ANTI_GAMING_LANGS: &[&str] = &[
+    "rust",
+    JAVASCRIPT_LANGUAGE,
+    TYPESCRIPT_LANGUAGE,
+    "tsx",
+    PYTHON_LANGUAGE,
+    "go",
+    "java",
+    "csharp",
+    "kotlin",
+    "php",
+];
 const PATHS: &[&str] = &["language_neutral_paths"];
 
 const fn seed(
@@ -112,7 +131,28 @@ const fn seed(
         observation_source: seed_observation_source(kind, issue.1),
         languages: detector.0,
         measurements: detector.1,
+        maturity: seed_maturity(kind),
         description: rule_description(kind),
+    }
+}
+
+const fn seed_maturity(kind: K) -> RuleMaturity {
+    match kind {
+        K::LargeFile
+        | K::LargeDirectory
+        | K::LongFunction
+        | K::ComplexFunction
+        | K::DeepNesting
+        | K::ManyParameters
+        | K::LargeType
+        | K::LargePublicSurface
+        | K::ImportHeavyFile
+        | K::DuplicateFile
+        | K::DependencyCycle
+        | K::RedefinedName
+        | K::AntiGaming
+        | K::ArchitectureContract => RuleMaturity::Stable,
+        _ => RuleMaturity::Preview,
     }
 }
 
@@ -308,7 +348,7 @@ pub(super) const RULE_SPEC_SEEDS: &[RuleSpecSeed] = &[
     seed(K::VocabularyDrift, ANALYSIS_CODEBASE, (F::LiteralOwnership, S::Group), (TYPED_PARSED, &[M::GroupSize])),
     seed(K::SplitResourceOwnership, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Group), (TYPED_PARSED, &[M::GroupSize])),
     seed(K::IgnoredBoundaryInput, ANALYSIS_CODEBASE, (F::DeadCode, S::Symbol), (BOUNDARY_LANGS, &[])),
-    seed(K::DeviantEntryGuard, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Symbol), (TYPED_PARSED, &[])),
-    seed(K::AntiGaming, ANALYSIS_CODEBASE, (F::FunctionReadability, S::Symbol), (TYPED_PARSED, &[])),
+    seed(K::DeviantEntryGuard, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Symbol), (DEVIANT_GUARD_LANGS, &[])),
+    seed(K::AntiGaming, ANALYSIS_CODEBASE, (F::FunctionReadability, S::Symbol), (ANTI_GAMING_LANGS, &[])),
     seed(K::ArchitectureContract, ANALYSIS_CODEBASE, (F::BoundaryIntegrity, S::Symbol), (ALL_PARSED, &[])),
 ];

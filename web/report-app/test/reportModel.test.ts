@@ -10,7 +10,7 @@ import {
 import type { Issue, Report } from "../src/reportTypes";
 
 const report = (overrides: Partial<Report> = {}): Report => ({
-  schema_version: 27,
+  schema_version: 28,
   producer: { name: "reforge.analyze", version: "test" },
   target: { root: "/work", workspace_identity: "rw5-test" },
   provenance: { identity_scheme: "reforge-identity-v7", scope_digest: "scope", analyses: {}, rules: {} },
@@ -61,13 +61,21 @@ describe("report locale", () => {
   });
 });
 
-describe("schema 27 report model", () => {
-  it("accepts compact schema 27 and rejects old, incomplete, or transitional reports", () => {
-    expect(validateReport(report()).schema_version).toBe(27);
-    expect(() => validateReport({ schema_version: 26 })).toThrow(/requires schema 27/);
+describe("schema 28 report model", () => {
+  it("accepts compact schema 28 and rejects old, incomplete, or transitional reports", () => {
+    expect(validateReport(report()).schema_version).toBe(28);
+    expect(() => validateReport({ schema_version: 27 })).toThrow(/requires schema 28/);
     expect(() => validateReport({ ...report(), extensions: {} })).toThrow(/must not contain extensions/);
     expect(() => validateReport({ ...report(), summary: undefined })).toThrow(/envelope is incomplete/);
     expect(() => validateReport({ ...report(), suppression: undefined })).toThrow(/envelope is incomplete/);
+    expect(() => validateReport({
+      ...report(),
+      suppression: { evidence_count: 0, by_rule: {}, unused_config_suppressions: [123 as unknown as string] },
+    })).toThrow(/envelope is incomplete/);
+    expect(validateReport({
+      ...report(),
+      suppression: { evidence_count: 0, by_rule: {}, unused_config_suppressions: ["reforge.codebase.large_file @ src/old.rs"] },
+    }).suppression.unused_config_suppressions).toEqual(["reforge.codebase.large_file @ src/old.rs"]);
   });
 
   it("renders canonical subjects in English and Chinese", () => {
@@ -191,6 +199,24 @@ describe("schema 27 report model", () => {
     });
     expect(() => validateReport(malformedReport)).toThrow(/malformed flow witness/);
     expect(() => indexIssues(malformedReport)).not.toThrow();
+
+    const missingLanguageReport = report({
+      coverage: { dataflow: { status: "observed", scanned_files: 2 } },
+      issues: [sampleIssue({
+        id: "ri7-missing-lang",
+        analysis: "dataflow",
+        evidence: [{
+          id: "re7-missing-lang",
+          rule: "reforge.dataflow.adapter_flow_bypass",
+          message: "missing endpoint language",
+          witness: {
+            ...validWitness,
+            source: { path: "src/route.ts", symbol: "searchUser", line: 12 } as unknown as typeof validWitness.source,
+          },
+        }],
+      })],
+    });
+    expect(() => validateReport(missingLanguageReport)).toThrow(/malformed flow witness/);
   });
 
   it("indexes and filters unknown issue maturity cleanly", () => {

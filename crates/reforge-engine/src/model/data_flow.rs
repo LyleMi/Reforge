@@ -51,6 +51,26 @@ pub enum FlowEdgeKind {
     SinkBinding,
 }
 
+impl FlowEdgeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Assignment => "assignment",
+            Self::ArgumentToParameter => "argument_to_parameter",
+            Self::ReturnToResult => "return_to_result",
+            Self::FieldRead => "field_read",
+            Self::FieldWrite => "field_write",
+            Self::Mutation => "mutation",
+            Self::Construction => "construction",
+            Self::Transformation => "transformation",
+            Self::Capture => "capture",
+            Self::Branch => "branch",
+            Self::Merge => "merge",
+            Self::SourceBinding => "source_binding",
+            Self::SinkBinding => "sink_binding",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlowResolution {
@@ -138,4 +158,31 @@ pub struct FlowProgram {
     pub mutations: Vec<String>,
     pub transformations: Vec<String>,
     pub unresolved: Vec<FlowUnresolvedRecord>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_edge_kind_as_str_matches_serde() {
+        for kind in [
+            FlowEdgeKind::Assignment,
+            FlowEdgeKind::ArgumentToParameter,
+            FlowEdgeKind::ReturnToResult,
+            FlowEdgeKind::FieldRead,
+            FlowEdgeKind::FieldWrite,
+            FlowEdgeKind::Mutation,
+            FlowEdgeKind::Construction,
+            FlowEdgeKind::Transformation,
+            FlowEdgeKind::Capture,
+            FlowEdgeKind::Branch,
+            FlowEdgeKind::Merge,
+            FlowEdgeKind::SourceBinding,
+            FlowEdgeKind::SinkBinding,
+        ] {
+            let serialized = serde_json::to_value(kind).unwrap();
+            assert_eq!(serialized.as_str(), Some(kind.as_str()), "{kind:?}");
+        }
+    }
 }

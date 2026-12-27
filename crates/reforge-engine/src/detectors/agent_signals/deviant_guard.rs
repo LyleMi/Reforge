@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use crate::detectors::facts::boundaries::dominant_write_guards;
 use crate::detectors::facts::context::TENANT_SCOPE_COLUMNS;
@@ -6,13 +7,12 @@ use crate::detectors::facts::{
     BoundaryEntry, HttpMethod, ResourceAccess, ResourceKind, WorkspaceFacts,
 };
 use crate::evidence_analysis::DetectedEvidenceInput;
-use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, RelatedLocation, Rule};
 
 struct DeviantEmission<'a> {
     path: &'a str,
     line: usize,
     message: String,
-    span_lines: Option<usize>,
     related: Vec<RelatedLocation>,
     subject_kind: &'a str,
     subject_name: &'a str,
@@ -89,7 +89,6 @@ fn detect_get_with_write_outliers(entries: &[BoundaryEntry], out: &mut Vec<Detec
                 "GET route `{}` (`{}`) performs a {write_kind}, deviating from {clean_count} read-only GET sibling routes",
                 entry.route_path, entry.handler_name
             ),
-            span_lines: Some(entry.span_lines()),
             related,
             subject_kind: "route",
             subject_name: &entry.handler_name,
@@ -135,7 +134,6 @@ fn detect_missing_majority_guards(entries: &[BoundaryEntry], out: &mut Vec<Detec
                     entry.route_path,
                     entry.handler_name
                 ),
-                span_lines: Some(entry.span_lines()),
                 related: vec![RelatedLocation {
                     path: entry.path.clone(),
                     line: entry.line,
@@ -155,10 +153,9 @@ fn detect_missing_majority_guards(entries: &[BoundaryEntry], out: &mut Vec<Detec
 
 fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<DetectedEvidence>) {
     let mut by_table = BTreeMap::<&str, Vec<&ResourceAccess>>::new();
-    for access in resources
-        .iter()
-        .filter(|access| access.kind == ResourceKind::SqlTable)
-    {
+    for access in resources.iter().filter(|access| {
+        access.kind == ResourceKind::SqlTable && is_supported_deviant_guard_path(&access.path)
+    }) {
         by_table
             .entry(access.name.as_str())
             .or_default()
@@ -202,7 +199,6 @@ fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<
                     message: format!(
                         "SQL query on `{table}` omits majority scope column `{scope_col}` present in {with_col}/{total} sibling queries"
                     ),
-                    span_lines: None,
                     related: vec![RelatedLocation {
                         path: outlier.path.clone(),
                         line: outlier.line,
@@ -221,24 +217,21 @@ fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<
     }
 }
 
+fn is_supported_deviant_guard_path(path: &str) -> bool {
+    matches!(
+        Path::new(path).extension().and_then(|ext| ext.to_str()),
+        Some("py" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "tsx" | "vue")
+    )
+}
+
 fn deviant_detection(item: DeviantEmission<'_>) -> DetectedEvidence {
-    let metrics = item
-        .span_lines
-        .map(|span| {
-            vec![DetectedMeasurement::measurement(
-                MetricId::FunctionLoc,
-                span,
-                "lines",
-            )]
-        })
-        .unwrap_or_default();
     DetectedEvidence::from(
         DetectedEvidenceInput::new(
             Rule::DeviantEntryGuard,
             item.path,
             Some(item.line),
             item.message,
-            metrics,
+            Vec::new(),
         )
         .with_related_locations(item.related)
         .with_symbol_subject(

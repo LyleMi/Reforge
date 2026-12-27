@@ -158,13 +158,17 @@ fn fan_out_microfixture(
     case: usize,
     sinks: usize,
 ) -> Vec<crate::detectors::similarity::ParsedSourceFile> {
+    let imports = (0..sinks)
+        .map(|sink| format!("from sink_{case}_{sink} import sink_{case}_{sink}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let calls = (0..sinks)
         .map(|sink| format!("    sink_{case}_{sink}(value)"))
         .collect::<Vec<_>>()
         .join("\n");
     let mut files = vec![parsed(
         &format!("/project/src/root_{case}.py"),
-        &format!("def root_{case}(value):\n{calls}\n"),
+        &format!("{imports}\ndef root_{case}(value):\n{calls}\n"),
     )];
     files.extend((0..sinks).map(|sink| {
         parsed(

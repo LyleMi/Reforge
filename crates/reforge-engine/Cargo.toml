@@ -13,7 +13,7 @@ description = "Execution engine for Reforge Codebase and Dataflow analyses"
 build = "build.rs"
 
 [features]
-default = ["extended-comments"]
+default = []
 extended-comments = [
     "dep:tree-sitter-c",
     "dep:tree-sitter-cpp",

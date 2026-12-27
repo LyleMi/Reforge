@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reforge_engine::api::{self, Analysis, AnalyzeOptions, Config};
 use reforge_output::{OutputFormat, load_report, write_report};
@@ -16,7 +16,9 @@ mod check;
 mod comments;
 mod configuration;
 mod gate;
+mod hook;
 mod map;
+mod summary;
 use configuration::*;
 
 const CONFIG_NAME: &str = "reforge.toml";
@@ -48,6 +50,10 @@ enum Command {
     Init(InitCommand),
     /// Inspect or validate configuration.
     Config(ConfigCommand),
+    /// Run built-in cross-platform coding-agent lifecycle hooks.
+    Hook(hook::HookCommand),
+    /// Render Markdown step summaries from Reforge JSON reports.
+    Summary(summary::SummaryCommand),
 }
 
 #[derive(Debug, Args)]
@@ -153,10 +159,20 @@ struct RulesCommand {
     output: TextFormatArg,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum InitProfile {
+    AgentGuard,
+    Starter,
+    Full,
+}
+
 #[derive(Debug, Args)]
 struct InitCommand {
     #[arg(default_value = ".")]
     path: PathBuf,
+    /// Rule profile to write into reforge.toml (default: agent-guard).
+    #[arg(long, value_enum, default_value_t = InitProfile::AgentGuard)]
+    profile: InitProfile,
     #[arg(long)]
     force: bool,
 }
@@ -213,7 +229,6 @@ enum FormatArg {
     Human,
     Html,
     Json,
-    Yaml,
     Sarif,
 }
 
@@ -221,7 +236,6 @@ enum FormatArg {
 enum TextFormatArg {
     Human,
     Json,
-    Yaml,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -239,7 +253,11 @@ struct EffectiveConfigView {
 
 #[derive(Debug)]
 pub enum CliError {
+    /// CLI usage/argument error (exit code 2).
     Clap(clap::Error),
+    /// Findings or gate failure after a valid check/analysis (exit code 1).
+    GateFailure(anyhow::Error),
+    /// Invalid configuration, missing file, git, IO, or runtime error (exit code 2).
     Runtime(anyhow::Error),
 }
 
@@ -247,7 +265,8 @@ impl CliError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Clap(error) => ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2)),
-            Self::Runtime(_) => ExitCode::FAILURE,
+            Self::GateFailure(_) => ExitCode::from(1),
+            Self::Runtime(_) => ExitCode::from(2),
         }
     }
 
@@ -262,9 +281,13 @@ impl CliError {
                 }
                 code
             }
+            Self::GateFailure(error) => {
+                let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+                ExitCode::from(1)
+            }
             Self::Runtime(error) => {
                 let _ = writeln!(std::io::stderr(), "Error: {error:?}");
-                ExitCode::FAILURE
+                ExitCode::from(2)
             }
         }
     }
@@ -274,7 +297,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Clap(error) => write!(f, "{error}"),
-            Self::Runtime(error) => write!(f, "{error}"),
+            Self::GateFailure(error) | Self::Runtime(error) => write!(f, "{error}"),
         }
     }
 }
@@ -283,7 +306,7 @@ impl std::error::Error for CliError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Clap(error) => Some(error),
-            Self::Runtime(error) => Some(error.as_ref()),
+            Self::GateFailure(error) | Self::Runtime(error) => Some(error.as_ref()),
         }
     }
 }
@@ -310,18 +333,20 @@ where
         }
         Err(error) => return Err(CliError::Clap(error)),
     };
-    dispatch(cli).map_err(CliError::Runtime)
+    dispatch(cli)
 }
 
-fn dispatch(cli: Cli) -> Result<()> {
+fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
     match cli.command {
         Command::Check(command) => check::run(command),
-        Command::Map(command) => map::run(command),
-        Command::Comments(command) => comments::run(command),
+        Command::Map(command) => map::run(command).map_err(CliError::Runtime),
+        Command::Comments(command) => comments::run(command).map_err(CliError::Runtime),
         Command::Analyze(command) => analyze(command),
-        Command::Rules(command) => rules(command),
-        Command::Init(command) => init(command),
-        Command::Config(command) => config(command),
+        Command::Rules(command) => rules(command).map_err(CliError::Runtime),
+        Command::Init(command) => init(command).map_err(CliError::Runtime),
+        Command::Config(command) => config(command).map_err(CliError::Runtime),
+        Command::Hook(command) => hook::run(command).map_err(CliError::Runtime),
+        Command::Summary(command) => summary::run(command).map_err(CliError::Runtime),
     }
 }
 
@@ -335,24 +360,9 @@ fn validate_analyze_args(command: &AnalyzeCommand) -> Result<()> {
     Ok(())
 }
 
-fn analyze(command: AnalyzeCommand) -> Result<()> {
-    validate_analyze_args(&command)?;
-    let (_config_path, mut config) =
-        load_config(command.scope.config.as_deref(), &command.scope.path)?;
-    for value in &command.overrides {
-        apply_override(&mut config, value)?;
-    }
-    validate_config(&config)?;
-    let engine_config = command
-        .scope
-        .engine_config_with_analyses(&config, &command.analysis)?;
-    if command.flow_ir_output.is_some() && !engine_config.enabled().contains(&Analysis::Dataflow) {
-        bail!("--flow-ir-output requires the dataflow analysis");
-    }
-    let loaded_baseline = command.baseline.as_deref().map(load_report).transpose()?;
-    let mut report = run_analysis(&command, engine_config)?;
-    let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
-    let failures = gate_failures(&report, command.gate)?;
+fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
+    let (report, baseline) = execute_analyze(&command).map_err(CliError::Runtime)?;
+    let failures = gate_failures(&report, command.gate).map_err(CliError::Runtime)?;
     let selected_failures = gate::selected_rule_failures(
         &report,
         baseline.as_ref(),
@@ -363,15 +373,50 @@ fn analyze(command: AnalyzeCommand) -> Result<()> {
         command.output.map(Into::into),
         command.output_file.as_deref(),
     );
-    write_destination(command.output_file.as_deref(), &report, format)?;
-    write_sidecar_outputs(&command, &report)?;
+    write_destination(command.output_file.as_deref(), &report, format).map_err(CliError::Runtime)?;
+    write_sidecar_outputs(&command, &report).map_err(CliError::Runtime)?;
     if !selected_failures.is_empty() {
-        bail!("repository gate failed:\n{}", selected_failures.join("\n"));
+        return Err(CliError::GateFailure(anyhow!(
+            "repository gate failed:\n{}",
+            selected_failures.join("\n")
+        )));
     }
     if failures > 0 {
-        bail!("analysis gate failed with {failures} issue(s)");
+        return Err(CliError::GateFailure(anyhow!(
+            "analysis gate failed with {failures} issue(s)"
+        )));
     }
     Ok(())
+}
+
+fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>)> {
+    validate_analyze_args(command)?;
+    let (_config_path, mut config) =
+        load_config(command.scope.config.as_deref(), &command.scope.path)?;
+    for value in &command.overrides {
+        apply_override(&mut config, value)?;
+    }
+    validate_config(&config)?;
+    if command.gate.is_some() && command.gate_rules.is_empty() {
+        let enforced_empty = value_at(&config, "rules.enforce")
+            .and_then(toml::Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if enforced_empty {
+            bail!(
+                "--gate invoked with zero enforceable rules; configure `rules.enforce` in reforge.toml or pass at least one `--gate-rule <RULE_ID>`"
+            );
+        }
+    }
+    let engine_config = command
+        .scope
+        .engine_config_with_analyses(&config, &command.analysis)?;
+    if command.flow_ir_output.is_some() && !engine_config.enabled().contains(&Analysis::Dataflow) {
+        bail!("--flow-ir-output requires the dataflow analysis");
+    }
+    let loaded_baseline = command.baseline.as_deref().map(load_report).transpose()?;
+    let mut report = run_analysis(command, engine_config)?;
+    let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
+    Ok((report, baseline))
 }
 
 fn write_sidecar_outputs(command: &AnalyzeCommand, report: &Report) -> Result<()> {
@@ -398,13 +443,19 @@ fn run_analysis(command: &AnalyzeCommand, config: Config) -> Result<Report> {
     })
 }
 
+pub(crate) fn compare_reports(
+    report: &Report,
+    baseline: &Report,
+) -> Result<reforge_schema::BaselineComparison> {
+    report.compare_to(baseline)
+}
+
 fn attach_loaded_baseline(
     report: &mut Report,
     baseline: Option<Report>,
 ) -> Result<Option<Report>> {
     if let Some(baseline) = baseline {
-        report.validate_baseline(&baseline)?;
-        report.baseline_comparison = Some(report.compare_to(&baseline));
+        report.baseline_comparison = Some(compare_reports(report, &baseline)?);
         return Ok(Some(baseline));
     }
     Ok(None)
@@ -462,7 +513,11 @@ fn rules(command: RulesCommand) -> Result<()> {
     } else {
         command.analysis.iter().copied().map(Into::into).collect()
     };
-    let entries = api::rules(&analyses);
+    let mut entries = api::rules(&analyses);
+    if command.analysis.is_empty() {
+        entries.extend(check::check_local_rule_entries());
+        entries.sort_by(|left, right| left["rule"].as_str().cmp(&right["rule"].as_str()));
+    }
     render_values(&entries, command.output)
 }
 
@@ -475,7 +530,7 @@ fn init(command: InitCommand) -> Result<()> {
         );
     }
     ensure_parent_dir(&path)?;
-    std::fs::write(&path, default_config())?;
+    std::fs::write(&path, init_config(command.profile))?;
     println!("Wrote {}", path.display());
     Ok(())
 }
@@ -532,7 +587,6 @@ impl From<FormatArg> for OutputFormat {
             FormatArg::Human => Self::Human,
             FormatArg::Html => Self::Html,
             FormatArg::Json => Self::Json,
-            FormatArg::Yaml => Self::Yaml,
             FormatArg::Sarif => Self::Sarif,
         }
     }

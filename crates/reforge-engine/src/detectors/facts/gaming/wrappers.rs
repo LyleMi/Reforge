@@ -8,12 +8,15 @@ use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, LanguageFamily, METHOD_DECLARATION,
     METHOD_DEFINITION, child_by_kind,
 };
-use crate::scan::asmdef::is_test_source;
+use crate::index::is_test_path;
 use crate::scan::paths::relative_path;
 
+use super::wrapper_visibility::{
+    VisibilityContext, collect_js_module_exports, extract_private_helper_name,
+};
 use super::{GamingFinding, GamingKind};
 
-const FRAGMENTED_HELPER_MAX_LINES: usize = 6;
+const FRAGMENTED_HELPER_MAX_LINES: usize = 3;
 const FRAGMENTED_SPLIT_MIN_HELPERS: usize = 5;
 const TRIVIAL_WRAPPER_MAX_LINES: usize = 12;
 
@@ -39,7 +42,12 @@ pub(crate) fn extract_trivial_wrappers(
     out: &mut Vec<GamingFinding>,
 ) {
     for parsed in parsed_sources {
-        if is_test_source(&parsed.file.path) {
+        if is_test_path(&parsed.file.path)
+            || matches!(
+                parsed.family,
+                LanguageFamily::Ruby | LanguageFamily::Bash | LanguageFamily::PowerShell
+            )
+        {
             continue;
         }
         let rel = relative_path(root, &parsed.file.display_path);
@@ -61,102 +69,6 @@ pub(crate) fn extract_trivial_wrappers(
         let mut stats = FileSplitStats::default();
         walk_wrappers(parsed.tree.root_node(), &ctx, &mut stats, out);
         emit_fragmented_split(&rel, &stats, out);
-    }
-}
-
-fn collect_js_module_exports(root: Node<'_>, source: &str) -> (bool, BTreeSet<String>) {
-    let mut is_module = false;
-    let mut exported = BTreeSet::new();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        let kind = child.kind();
-        if kind == "import_statement" {
-            is_module = true;
-        } else if kind == "export_statement" {
-            is_module = true;
-            if let Ok(text) = child.utf8_text(source.as_bytes()) {
-                collect_js_export_statement_names(text, &mut exported);
-            }
-        } else if let Ok(text) = child.utf8_text(source.as_bytes()) {
-            collect_commonjs_export_names(text, &mut exported);
-        }
-    }
-    (is_module, exported)
-}
-
-fn collect_js_export_statement_names(text: &str, exported: &mut BTreeSet<String>) {
-    let trimmed = text.trim();
-    if let Some(rest) = trimmed.strip_prefix("export default ") {
-        let ident = rest
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
-            .next()
-            .unwrap_or("");
-        if !ident.is_empty() {
-            exported.insert(ident.to_string());
-        }
-    }
-    if let Some(open) = trimmed.find('{')
-        && let Some(close) = trimmed[open + 1..].find('}')
-    {
-        for spec in trimmed[open + 1..open + 1 + close].split(',') {
-            let local = spec.split_whitespace().next().unwrap_or("").trim();
-            if !local.is_empty() {
-                exported.insert(local.to_string());
-            }
-        }
-    }
-}
-
-fn collect_commonjs_export_names(text: &str, exported: &mut BTreeSet<String>) {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("exports.") {
-            collect_exports_dot_line(rest, exported);
-        } else if trimmed.starts_with("module.exports")
-            && let Some((_, rhs)) = trimmed.split_once('=')
-        {
-            collect_module_exports_rhs(rhs, exported);
-        }
-    }
-}
-
-fn collect_exports_dot_line(rest: &str, exported: &mut BTreeSet<String>) {
-    let Some((lhs, rhs)) = rest.split_once('=') else {
-        return;
-    };
-    insert_js_ident(lhs.trim(), exported);
-    let rhs_ident = rhs
-        .trim()
-        .trim_end_matches(';')
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
-        .next()
-        .unwrap_or("");
-    insert_js_ident(rhs_ident, exported);
-}
-
-fn collect_module_exports_rhs(rhs: &str, exported: &mut BTreeSet<String>) {
-    let rhs_trimmed = rhs.trim().trim_end_matches(';');
-    let Some(open) = rhs_trimmed.find('{') else {
-        insert_js_ident(rhs_trimmed.trim(), exported);
-        return;
-    };
-    let Some(close) = rhs_trimmed[open + 1..].find('}') else {
-        return;
-    };
-    for entry in rhs_trimmed[open + 1..open + 1 + close].split(',') {
-        for part in entry.split(':') {
-            insert_js_ident(part.trim(), exported);
-        }
-    }
-}
-
-fn insert_js_ident(ident: &str, exported: &mut BTreeSet<String>) {
-    if !ident.is_empty()
-        && ident
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
-    {
-        exported.insert(ident.to_string());
     }
 }
 
@@ -215,7 +127,7 @@ fn inspect_callable_node(
     let count = ctx.identifier_counts.get(&name).copied().unwrap_or(0);
     if !matches!(node.kind(), METHOD_DECLARATION | METHOD_DEFINITION) {
         stats.total_private += 1;
-        if span <= FRAGMENTED_HELPER_MAX_LINES && count <= 2 {
+        if count <= 2 && is_fragmented_micro_helper(node, ctx.source, ctx.family, span) {
             stats.tiny_single_caller.push((name.clone(), start_row + 1));
         }
     }
@@ -225,6 +137,57 @@ fn inspect_callable_node(
     {
         out.push(finding);
     }
+}
+
+/// Only count ultra-tiny single-statement micro-stubs (e.g., 1-3 line helpers with
+/// a single non-branching statement) as fragmented splits so clean multi-statement
+/// helper extractions from `long_function` refactorings are never punished.
+fn is_fragmented_micro_helper(
+    node: Node<'_>,
+    source: &str,
+    family: LanguageFamily,
+    span: usize,
+) -> bool {
+    if span > FRAGMENTED_HELPER_MAX_LINES {
+        return false;
+    }
+    let Some(body_node) = node.child_by_field_name("body").or_else(|| {
+        (family == LanguageFamily::Kotlin)
+            .then(|| child_by_kind(node, "function_body"))
+            .flatten()
+    }) else {
+        return false;
+    };
+    let Ok(body_text) = body_node.utf8_text(source.as_bytes()) else {
+        return false;
+    };
+    let inner = body_text
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| body_text.trim().strip_prefix('='))
+        .unwrap_or(body_text.trim());
+    let mut code_lines = 0usize;
+    for raw_line in inner.lines() {
+        let trimmed = raw_line.trim();
+        if is_ignored_body_line(trimmed) {
+            continue;
+        }
+        code_lines += 1;
+        if code_lines > 1 || has_control_flow_keyword(trimmed) {
+            return false;
+        }
+    }
+    code_lines == 1
+}
+
+fn has_control_flow_keyword(trimmed: &str) -> bool {
+    [
+        "if ", "if(", "match ", "for ", "for(", "while ", "while(", "loop ", "loop{", "switch ",
+        "switch(", "try ", "try{", "try:",
+    ]
+    .iter()
+    .any(|kw| trimmed.starts_with(kw))
 }
 
 fn is_callable_kind(kind: &str) -> bool {
@@ -245,6 +208,9 @@ fn inspect_trivial_wrapper(
     start_row: usize,
 ) -> Option<GamingFinding> {
     let stmt = single_forwarding_call_stmt(node, ctx.source, ctx.family)?;
+    if is_delegation_or_generic_specialization(&stmt) {
+        return None;
+    }
     let params = extract_param_names(node, ctx.source, ctx.family);
     if !forwards_exact_params(&stmt, &params) {
         return None;
@@ -260,73 +226,32 @@ fn inspect_trivial_wrapper(
     })
 }
 
-fn private_helper_name(node: Node<'_>, ctx: &WrapperScanContext<'_>) -> Option<String> {
-    let source = ctx.source;
-    let parent_exempt = node
-        .parent()
-        .is_some_and(|parent| matches!(parent.kind(), "decorated_definition" | "export_statement"));
-    if parent_exempt || is_inside_rust_trait_impl(node, source) {
-        return None;
-    }
-    let trimmed = node.utf8_text(source.as_bytes()).ok()?.trim();
-    if trimmed.starts_with("pub") || trimmed.starts_with("export ") || trimmed.starts_with('@') {
-        return None;
-    }
-    let name = node
-        .child_by_field_name("name")
-        .or_else(|| {
-            (ctx.family == LanguageFamily::Kotlin)
-                .then(|| child_by_kind(node, "simple_identifier"))
-                .flatten()
-        })?
-        .utf8_text(source.as_bytes())
-        .ok()?
-        .trim();
-    if name.starts_with("__") || name.chars().next().is_some_and(char::is_uppercase) {
-        return None;
-    }
-
-    let is_private = match ctx.family {
-        LanguageFamily::Rust => node.kind() == FUNCTION_ITEM,
-        LanguageFamily::Go => node.kind() == FUNCTION_DECLARATION,
-        LanguageFamily::Kotlin => has_kotlin_private_modifier(node, source) || name.starts_with('_'),
-        LanguageFamily::JavaScriptTypeScript => {
-            if ctx.js_exported_names.contains(name) {
-                return None;
-            }
-            if name.starts_with('_') {
-                true
-            } else {
-                node.kind() == FUNCTION_DECLARATION && ctx.js_is_module
-            }
-        }
-        _ => name.starts_with('_'),
+fn is_delegation_or_generic_specialization(stmt: &str) -> bool {
+    let Some(open_idx) = stmt.find('(') else {
+        return false;
     };
-    is_private.then(|| name.to_string())
-}
-
-fn has_kotlin_private_modifier(node: Node<'_>, source: &str) -> bool {
-    child_by_kind(node, "modifiers")
-        .and_then(|modifiers| modifiers.utf8_text(source.as_bytes()).ok())
-        .is_some_and(|text| text.split_whitespace().any(|token| token == "private"))
-}
-
-fn is_inside_rust_trait_impl(node: Node<'_>, source: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        if parent.kind() == "impl_item" {
-            let header = parent
-                .utf8_text(source.as_bytes())
-                .ok()
-                .and_then(|text| text.split('{').next())
-                .unwrap_or("");
-            if header.contains(" for ") {
-                return true;
-            }
-        }
-        current = parent.parent();
+    let callee = stmt[..open_idx].trim();
+    // Standard field/object delegation (`self.inner.foo(...)`, `this.inner.foo(...)`, `$this->inner->foo(...)`).
+    if callee.starts_with("self.")
+        || callee.starts_with("this.")
+        || callee.starts_with("$this->")
+    {
+        return true;
     }
-    false
+    // Generic specialization (`parse::<Config>(x)`, `parse<Config>(x)`, Go `parse[Config](x)`).
+    callee.contains("::<")
+        || (callee.contains('<') && callee.contains('>'))
+        || (callee.contains('[') && callee.contains(']'))
+}
+
+fn private_helper_name(node: Node<'_>, ctx: &WrapperScanContext<'_>) -> Option<String> {
+    let visibility = VisibilityContext {
+        source: ctx.source,
+        family: ctx.family,
+        js_is_module: ctx.js_is_module,
+        js_exported_names: &ctx.js_exported_names,
+    };
+    extract_private_helper_name(node, &visibility)
 }
 
 fn single_forwarding_call_stmt(
@@ -335,14 +260,17 @@ fn single_forwarding_call_stmt(
     family: LanguageFamily,
 ) -> Option<String> {
     let body_node = node.child_by_field_name("body").or_else(|| {
-        (family == LanguageFamily::Kotlin)
-            .then(|| child_by_kind(node, "function_body"))
-            .flatten()
+        match family {
+            LanguageFamily::Kotlin => child_by_kind(node, "function_body"),
+            LanguageFamily::CSharp => child_by_kind(node, "arrow_expression_clause"),
+            _ => None,
+        }
     })?;
     let body_text = body_node.utf8_text(source.as_bytes()).ok()?.trim();
     let inner = body_text
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| body_text.strip_prefix("=>"))
         .or_else(|| body_text.strip_prefix('='))
         .unwrap_or(body_text);
 
@@ -476,9 +404,12 @@ fn forwards_exact_params(stmt: &str, params: &[String]) -> bool {
 
 fn extract_param_names(node: Node<'_>, source: &str, family: LanguageFamily) -> Vec<String> {
     let Some(params_node) = node.child_by_field_name("parameters").or_else(|| {
-        (family == LanguageFamily::Kotlin)
-            .then(|| child_by_kind(node, "function_value_parameters"))
-            .flatten()
+        match family {
+            LanguageFamily::Kotlin => child_by_kind(node, "function_value_parameters"),
+            LanguageFamily::Java | LanguageFamily::Php => child_by_kind(node, "formal_parameters"),
+            LanguageFamily::CSharp => child_by_kind(node, "parameter_list"),
+            _ => None,
+        }
     }) else {
         return Vec::new();
     };
@@ -491,20 +422,40 @@ fn extract_param_names(node: Node<'_>, source: &str, family: LanguageFamily) -> 
     split_top_level_commas(text)
         .into_iter()
         .filter_map(|raw| {
-            let clean = raw
-                .split([':', '='])
-                .next()?
-                .trim()
-                .trim_start_matches("mut ")
-                .trim_start_matches("val ")
-                .trim_start_matches("var ")
-                .trim_start_matches('*');
-            let clean = if family == LanguageFamily::Go {
-                clean.split_whitespace().next().unwrap_or("")
-            } else {
-                clean
+            let clean = match family {
+                LanguageFamily::Java | LanguageFamily::CSharp => raw
+                    .split('=')
+                    .next()?
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim(),
+                LanguageFamily::Php => raw
+                    .split('=')
+                    .next()?
+                    .split_whitespace()
+                    .find(|tok| tok.starts_with('$') || tok.starts_with("&$") || tok.starts_with("...$"))
+                    .unwrap_or("")
+                    .trim_start_matches(['&', '.']),
+                _ => {
+                    let base = raw
+                        .split([':', '='])
+                        .next()?
+                        .trim()
+                        .trim_start_matches("mut ")
+                        .trim_start_matches("val ")
+                        .trim_start_matches("var ")
+                        .trim_start_matches('*');
+                    if family == LanguageFamily::Go {
+                        base.split_whitespace().next().unwrap_or("")
+                    } else {
+                        base
+                    }
+                }
             };
-            if clean.is_empty() || matches!(clean, "self" | "&self" | "&mut self" | "cls") {
+            if clean.is_empty()
+                || matches!(clean, "self" | "&self" | "&mut self" | "cls" | "this")
+            {
                 return None;
             }
             Some(clean.to_string())

@@ -29,10 +29,12 @@ pub(crate) fn display_path(path: &Path) -> String {
     normalize_path_text(&path.to_string_lossy())
 }
 
-/// Identifies the logical repository independently of its checkout directory.
+/// Identifies the logical repository independently of its checkout directory
+/// and remote transport (SSH, HTTPS, CI tokens).
 pub(crate) fn workspace_identity(root: &Path) -> String {
     let root = strip_verbatim_prefix(root);
     let identity = git(&root, &["config", "--get", "remote.origin.url"])
+        .map(|url| canonicalize_remote_url(&url))
         .or_else(|| {
             git(&root, &["rev-parse", "--show-toplevel"]).and_then(|top| {
                 Path::new(&top)
@@ -55,6 +57,72 @@ pub(crate) fn workspace_identity(root: &Path) -> String {
     );
     let hash = hex::encode(digest.finalize());
     format!("rw5-{}", &hash[..20])
+}
+
+pub(crate) fn canonicalize_remote_url(raw: &str) -> String {
+    let mut normalized = raw.trim().replace('\\', "/");
+    loop {
+        let trimmed = normalized.trim_end_matches('/');
+        if let Some(without_git) = trimmed.strip_suffix(".git") {
+            normalized = without_git.to_string();
+        } else {
+            normalized = trimmed.to_string();
+            break;
+        }
+    }
+
+    if let Some((scheme, rest)) = normalized.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if scheme_lower == "file" {
+            return rest.trim_end_matches('/').to_string();
+        }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(authority);
+        let host = strip_default_port(host_port, &scheme_lower).to_ascii_lowercase();
+        let path = path.trim_start_matches('/');
+        return if path.is_empty() {
+            host
+        } else {
+            format!("{host}/{path}")
+        };
+    }
+
+    if let Some((left, right)) = normalized.split_once(':')
+        && !left.contains('/')
+        && !(left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic())
+    {
+        let host = left
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(left)
+            .to_ascii_lowercase();
+        let path = right.trim_start_matches('/');
+        return if path.is_empty() {
+            host
+        } else {
+            format!("{host}/{path}")
+        };
+    }
+
+    normalized
+}
+
+fn strip_default_port<'a>(host_port: &'a str, scheme: &str) -> &'a str {
+    let Some((host, port)) = host_port.rsplit_once(':') else {
+        return host_port;
+    };
+    // Avoid splitting an unbracketed IPv6 literal without a port.
+    if host.contains(':') && !host.ends_with(']') {
+        return host_port;
+    }
+    let is_default = matches!(
+        (scheme, port),
+        ("ssh", "22") | ("https", "443") | ("http", "80") | ("git", "9418")
+    );
+    if is_default { host } else { host_port }
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -91,6 +159,40 @@ mod tests {
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\src")),
             PathBuf::from(r"\\server\share\src")
+        );
+    }
+
+    #[test]
+    fn canonicalizes_ssh_https_and_ci_token_remote_urls_identically() {
+        let variants = [
+            "https://github.com/org/repo.git",
+            "https://github.com/org/repo",
+            "https://github.com/org/repo/",
+            "https://github.com/org/repo.git/",
+            "https://github.com:443/org/repo.git",
+            "https://x-access-token:ghs_secret_123@github.com/org/repo.git",
+            "https://user:p@ss@GitHub.COM/org/repo.git",
+            "http://github.com:80/org/repo.git",
+            "git@github.com:org/repo.git",
+            "git@GitHub.com:org/repo",
+            "ssh://git@github.com/org/repo.git",
+            "ssh://git@github.com:22/org/repo.git",
+            "git://github.com/org/repo.git",
+        ];
+        for url in variants {
+            assert_eq!(
+                canonicalize_remote_url(url),
+                "github.com/org/repo",
+                "failed for {url}"
+            );
+        }
+        assert_eq!(
+            canonicalize_remote_url("ssh://git@git.internal:2222/team/app.git"),
+            "git.internal:2222/team/app"
+        );
+        assert_eq!(
+            canonicalize_remote_url(r"C:\work\myrepo.git"),
+            "C:/work/myrepo"
         );
     }
 }

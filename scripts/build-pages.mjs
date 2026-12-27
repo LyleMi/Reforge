@@ -23,7 +23,8 @@ run("mdbook", ["build", "--dest-dir", site]);
 await cp(resolve(root, "playground"), resolve(site, "playground"), { recursive: true });
 await mkdir(resolve(site, "sample"), { recursive: true });
 
-run(binary, ["analyze", ".", "--config", ".github/pages/reforge.toml", "--output", "html", "--output-file", resolve(site, "sample/index.html"), "--reproducible"]);
+const OUTPUT_FILE_FLAG = "--output-file";
+run(binary, ["analyze", ".", "--config", ".github/pages/reforge.toml", "--output", "html", OUTPUT_FILE_FLAG, resolve(site, "sample/index.html"), "--reproducible"]);
 run("node", ["scripts/validate-pages-sample.mjs", resolve(site, "sample/index.html")]);
 
 const playgroundScenarios = Object.keys(playgroundScenarioDefinitions);
@@ -31,12 +32,13 @@ const validationDirectory = await mkdtemp(resolve(tmpdir(), "reforge-playground-
 
 for (const scenario of playgroundScenarios) {
   const fixture = resolve(root, "playground/fixtures", scenario);
-  const report = resolve(site, "playground/reports", scenario, "index.html");
+  const reportHtml = resolve(site, "playground/reports", scenario, "index.html");
+  const reportJson = resolve(site, "playground/reports", scenario, "report.json");
   const beforeReport = resolve(validationDirectory, `${scenario}-before.json`);
-  await mkdir(resolve(report, ".."), { recursive: true });
-  run(binary, ["analyze", resolve(fixture, "before"), "--config", resolve(fixture, "reforge.toml"), "--output", "json", "--output-file", beforeReport, "--reproducible"]);
-  run(binary, ["analyze", resolve(fixture, "after"), "--config", resolve(fixture, "reforge.toml"), "--output", "html", "--output-file", report, "--reproducible"]);
-  run("node", ["scripts/validate-playground-report.mjs", beforeReport, report, scenario]);
+  await mkdir(resolve(reportHtml, ".."), { recursive: true });
+  run(binary, ["analyze", resolve(fixture, "before"), "--config", resolve(fixture, "reforge.toml"), "--output", "json", OUTPUT_FILE_FLAG, beforeReport, "--reproducible"]);
+  run(binary, ["analyze", resolve(fixture, "after"), "--config", resolve(fixture, "reforge.toml"), "--output", "html", OUTPUT_FILE_FLAG, reportHtml, "--json-output", reportJson, "--reproducible"]);
+  run("node", ["scripts/validate-playground-report.mjs", beforeReport, reportHtml, reportJson, scenario]);
 }
 await rm(validationDirectory, { recursive: true, force: true });
 

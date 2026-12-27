@@ -10,8 +10,11 @@ cargo fmt --all -- --check
 echo "==> Rust lint"
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-echo "==> Rust tests"
+echo "==> Rust tests (all features)"
 cargo test --locked --workspace --all-targets --all-features
+
+echo "==> Rust tests (lean default without extended-comments)"
+cargo test --locked --workspace --no-default-features
 
 echo "==> Rust workspace build"
 cargo build --locked --workspace
@@ -40,6 +43,9 @@ scripts/check-self-audit.sh target/release/reforge target/self-audit
 
 echo "==> Package contents"
 cargo package --locked --allow-dirty -p reforge-schema
+cargo package --locked --allow-dirty --no-verify -p reforge-output
+cargo package --locked --allow-dirty --no-verify -p reforge-engine
+cargo package --locked --allow-dirty --no-verify -p reforge-cli
 cargo package --locked --allow-dirty --list -p reforge-output > target/reforge-output-package-files.txt
 cargo package --locked --allow-dirty --list -p reforge-engine > target/reforge-engine-package-files.txt
 cargo package --locked --allow-dirty --list -p reforge-cli > target/reforge-cli-package-files.txt

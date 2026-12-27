@@ -233,6 +233,137 @@ const gamma = (rows) => {
     Ok(())
 }
 
+#[test]
+fn clusters_three_function_chain_regardless_of_input_order() -> Result<()> {
+    // Construct A, B, C where A~B (>=0.80) and B~C (>=0.80) but A!~C (<0.80).
+    // Forward-only grouping drops {A, B, C} when A precedes B!
+    let make_candidate = |name: &str, tokens: Vec<TokenId>| FunctionCandidate {
+        family: LanguageFamily::Rust,
+        category: FunctionCategory::Function,
+        name: name.to_string(),
+        path: "src/lib.rs".to_string(),
+        line: 1,
+        token_counts: extraction::token_counts(&tokens),
+        tokens,
+    };
+    // All three have length 20 (length_ratio = 1.0):
+    // A~B shares 17/20 = 0.85 >= 0.80, B~C shares 17/20 = 0.85 >= 0.80, A~C shares 14/20 = 0.70 < 0.80.
+    let mut a_tokens = (1..=17).collect::<Vec<TokenId>>();
+    a_tokens.extend([101, 102, 103]);
+    let b_tokens = (1..=20).collect::<Vec<TokenId>>();
+    let mut c_tokens = (1..=14).collect::<Vec<TokenId>>();
+    c_tokens.extend([201, 202, 203, 18, 19, 20]);
+
+    let opts = SimilarFunctionOptions {
+        min_group_size: 3,
+        min_tokens: 10,
+        threshold: 0.80,
+        include_test_similarity: true,
+    };
+
+    for order in [
+        vec![
+            make_candidate("a", a_tokens.clone()),
+            make_candidate("b", b_tokens.clone()),
+            make_candidate("c", c_tokens.clone()),
+        ],
+        vec![
+            make_candidate("a", a_tokens.clone()),
+            make_candidate("c", c_tokens.clone()),
+            make_candidate("b", b_tokens.clone()),
+        ],
+        vec![
+            make_candidate("b", b_tokens),
+            make_candidate("a", a_tokens),
+            make_candidate("c", c_tokens),
+        ],
+    ] {
+        let mut progress = NoopSimilarityProgress;
+        let (detections, _) = group_candidates(&order, &opts, &mut progress);
+        assert_eq!(
+            detections.len(),
+            1,
+            "3-function star cluster {{A, B, C}} must not be dropped regardless of order"
+        );
+        assert_eq!(detections[0].metrics[0].value, 3);
+    }
+    Ok(())
+}
+
+#[test]
+fn alpha_renaming_and_callee_preservation_separate_unrelated_skeletons() -> Result<()> {
+    let source = r#"
+fn format_user(user: &User) -> String {
+    let name = sanitize_name(&user.name);
+    let email = normalize_email(&user.email);
+    let badge = lookup_badge(&user.tier);
+    format_profile(name, email, badge)
+}
+
+fn compute_tax(order: &Order) -> Decimal {
+    let base = calculate_subtotal(&order.items);
+    let rate = lookup_tax_rate(&order.region);
+    let credit = resolve_discount(&order.coupon);
+    apply_tax_rate(base, rate, credit)
+}
+
+fn schedule_job(task: &Task) -> Receipt {
+    let queue = select_queue(&task.priority);
+    let delay = compute_backoff(&task.retries);
+    let lease = acquire_lease(&task.shard);
+    enqueue_dispatch(queue, delay, lease)
+}
+"#;
+    let mut strict = options();
+    strict.threshold = 0.85;
+    let detections = scan_similar_functions(&[SourceFile::new("src/lib.rs", source)], &strict)?;
+    assert!(
+        detections.is_empty(),
+        "unrelated functions calling distinct domain helpers must not score >= 0.85: {detections:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn python_class_methods_are_classified_as_methods_separately_from_free_functions() -> Result<()> {
+    let source = r#"
+def free_one(items):
+    total = 0
+    for item in items:
+        if item.score > 10:
+            total += item.score * 2
+        else:
+            total += item.score
+    return total
+
+def free_two(records):
+    sum_val = 1
+    for record in records:
+        if record.score > 20:
+            sum_val += record.score * 2
+        else:
+            sum_val += record.score
+    return sum_val
+
+class Scorer:
+    def method_one(self, rows):
+        acc = 2
+        for row in rows:
+            if row.score > 30:
+                acc += row.score * 2
+            else:
+                acc += row.score
+        return acc
+"#;
+    // 2 free functions + 1 class method => neither bucket reaches min_group_size=3.
+    let detections = scan_similar_functions(&[SourceFile::new("src/app.py", source)], &options())?;
+    assert!(
+        detections.is_empty(),
+        "Python class methods must be classified as Method, not merged with free Function bucket: {detections:#?}"
+    );
+    Ok(())
+}
+
 pub(super) fn javascript_three_similar_functions() -> &'static str {
     r#"
 function alpha(items) {

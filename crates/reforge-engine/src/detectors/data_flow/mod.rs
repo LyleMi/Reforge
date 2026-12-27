@@ -1,7 +1,6 @@
 mod compose;
 mod coverage;
 mod dynamic;
-mod frontend;
 mod model;
 mod observe;
 mod policy;
@@ -14,9 +13,9 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::detectors::similarity::ParsedSourceFile;
+use crate::lang::LanguageFamily;
 use crate::model::{DetectedEvidence, FlowAnalysisSummary, ParseFailure};
 use crate::scan::config::DataFlowConfig;
-use frontend::{JavaScriptTypeScriptFrontend, PythonFrontend, RustFrontend, SemanticFrontend};
 
 #[derive(Debug, Default)]
 pub(crate) struct DataFlowScan {
@@ -34,6 +33,20 @@ pub(crate) fn scan_data_flow(
     scan_data_flow_with_ir(root, files, parse_failures, config, false)
 }
 
+pub(super) fn is_test_path(root: &Path, path: &Path) -> bool {
+    let root_norm = crate::pathing::normalize_path_text(&root.to_string_lossy());
+    let path_norm = crate::pathing::normalize_path_text(&path.to_string_lossy());
+    let root_trimmed = root_norm.trim_end_matches('/');
+    let relative = if !root_trimmed.is_empty() && root_trimmed != "." {
+        path_norm
+            .strip_prefix(&format!("{root_trimmed}/"))
+            .unwrap_or(&path_norm)
+    } else {
+        path_norm.as_str()
+    };
+    crate::index::is_test_path(Path::new(relative))
+}
+
 pub(crate) fn scan_data_flow_with_ir(
     root: &Path,
     files: &[ParsedSourceFile],
@@ -41,20 +54,15 @@ pub(crate) fn scan_data_flow_with_ir(
     config: &DataFlowConfig,
     materialize_flow_ir: bool,
 ) -> Result<DataFlowScan> {
-    let mut graph = model::FlowGraph::default();
-    for frontend in [
-        &RustFrontend as &dyn SemanticFrontend,
-        &JavaScriptTypeScriptFrontend,
-        &PythonFrontend,
-    ] {
-        frontend.extend_graph(root, files, &mut graph);
-    }
+    let mut graph = rust::build_graph(root, files);
+    dynamic::extend_graph(root, files, &mut graph, LanguageFamily::JavaScriptTypeScript);
+    dynamic::extend_graph(root, files, &mut graph, LanguageFamily::Python);
     graph.finish();
-    let observe_result = observe::evaluate(&graph, config);
+    let observe_result = observe::evaluate(root, &graph, config);
     let policy_result = if !config.boundaries.is_empty() {
         policy::evaluate_policies(
             root,
-            &graph,
+            &mut graph,
             &config.boundaries,
             config.max_function_hops,
             config.work_budget,

@@ -4,20 +4,22 @@
 
 ## Supported grammars
 
-| Language | Extensions / filenames |
-| --- | --- |
-| Rust | `.rs` |
-| JS / JSX / TS / TSX | `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts` |
-| Python | `.py`, `.pyi`, `.pyw` |
-| Go / Java / C# / Kotlin | `.go`, `.java`, `.cs`, `.csx`, `.kt`, `.kts` |
-| PHP / Ruby | `.php`, `.phtml`, `.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`, `Vagrantfile` |
-| Bash / PowerShell | `.sh`, `.bash`, `.ps1`, `.psm1`, `.psd1` |
-| C / C++ | `.c`, `.h` (C); `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.C`, `.H` (C++) |
-| Swift / Dart / Lua / Scala / R | `.swift`, `.dart`, `.lua`, `.scala`, `.sc`, `.r`, `.R` |
-| SQL / HTML / CSS | `.sql`, `.html`, `.htm`, `.css` |
-| JSON / JSONC / YAML / TOML | `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml` |
+The **12 core analyzer grammars** are compiled in by default. Build or install with `--features extended-comments` to enable the **13 additional cleanup-only grammars** (kept opt-in to keep the default `reforge` binary small and fast):
 
-**Boundaries:** Python docstrings, comment-like string literals, SQL `COMMENT ON`, and HTML embedded `<script>`/`<style>` text are always retained (even with `--all`). Unsupported grammars (e.g. Vue/Svelte, JSONC trailing commas) and parse/encoding errors are skipped and listed in receipts.
+| Bundle | Language | Extensions / filenames |
+| --- | --- | --- |
+| Default (core) | Rust | `.rs` |
+| Default (core) | JS / JSX / TS / TSX | `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts` |
+| Default (core) | Python | `.py`, `.pyi`, `.pyw` |
+| Default (core) | Go / Java / C# / Kotlin | `.go`, `.java`, `.cs`, `.csx`, `.kt`, `.kts` |
+| Default (core) | PHP / Ruby | `.php`, `.phtml`, `.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`, `Vagrantfile` |
+| Default (core) | Bash / PowerShell | `.sh`, `.bash`, `.ps1`, `.psm1`, `.psd1` |
+| `--features extended-comments` | C / C++ | `.c`, `.h` (C); `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.C`, `.H` (C++) |
+| `--features extended-comments` | Swift / Dart / Lua / Scala / R | `.swift`, `.dart`, `.lua`, `.scala`, `.sc`, `.r`, `.R` |
+| `--features extended-comments` | SQL / HTML / CSS | `.sql`, `.html`, `.htm`, `.css` |
+| `--features extended-comments` | JSON / JSONC / YAML / TOML | `.json`, `.jsonc`, `.yaml`, `.yml`, `.toml` |
+
+**Boundaries:** Python docstrings, comment-like string literals, SQL `COMMENT ON`, and HTML embedded `<script>`/`<style>` text are always retained (even with `--all`). Unsupported or disabled grammars (e.g. Vue/Svelte, or extended grammars in a default build) and parse/encoding errors are skipped and listed in receipts.
 
 ## Inventory (`pick`) & cleanup (`clean`)
 
@@ -41,7 +43,7 @@ reforge comments clean . --all --apply                              # remove ALL
 Same-flag repeats OR; distinct selectors AND; empty selectors error. Scope honors `reforge.toml` `[scope]` and CLI overrides (`--config`, `--include-hidden`, `--include-generated`, `--no-gitignore`, `--exclude-tests`, repeatable `--ignore-path`).
 
 - **`clean` contract:** requires `--all`, `--id`, `--text`, or `--contains`. Default stdout is unified diff; summary and skipped receipts write to stderr. Default mode protects doc comments, licenses, tool directives (`reforge:`, `@ts-ignore`, ESLint, source maps, Python lint/type/encoding, Go build directives, shebangs, PowerShell `#Requires`, formatters), `TODO`/`FIXME`, generated notices, and safety/rationale notes. `--all` removes protected comments too (`protected_comments = 0`) and is mutually exclusive with other selectors and `--plan`.
-- **Saved plans (v1 protected, v2 `removal_mode: "all"`):** separate review from execution (`--output json --output-file cleanup.json`, then `--plan cleanup.json [--apply]`). Rejects selection/scope flags, verifies workspace root, file hashes, removal mode, and recomputed edits; outputs require `.json`/`.diff`/`.patch`/`.txt` and never overwrite existing files.
+- **Saved plans (v1 protected, v2 `removal_mode: "all"`):** separate review from execution (`--output json --output-file cleanup.json`, then `--plan cleanup.json [--apply]`). Rejects selection/scope flags, verifies workspace root, file hashes, removal mode, and recomputed edits; outputs create parent directories cleanly, write `--output-file` only after `--apply` succeeds, require `.json`/`.diff`/`.patch`/`.txt`, and never overwrite existing files.
 
 ## Write guarantees & Codebase integration
 

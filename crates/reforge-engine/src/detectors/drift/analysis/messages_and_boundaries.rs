@@ -2,7 +2,7 @@
 use std::path::Path;
 
 use crate::detectors::similarity::SourceFile;
-use crate::scan::asmdef::is_test_source;
+use crate::index::is_test_path;
 
 use super::constants::{
     CONFIG_BOUNDARY_WORDS, FS_BOUNDARY_WORDS, HTTP_BOUNDARY_WORDS, LOG_BOUNDARY_WORDS, WORD_CONFIG,
@@ -30,7 +30,7 @@ pub(in crate::detectors::drift) fn boundary_inventories(
     files: &[SourceFile],
 ) -> BTreeMap<Option<String>, BoundaryInventory> {
     let mut inventories: BTreeMap<Option<String>, BoundaryInventory> = BTreeMap::new();
-    for file in files.iter().filter(|file| !is_test_source(&file.path)) {
+    for file in files.iter().filter(|file| !is_test_path(&file.path)) {
         let words = path_words(&file.path);
         let entry = inventories.entry(package_prefix(&file.path)).or_default();
         entry.http |= has_boundary_word(&words, BypassKind::Http);
@@ -49,10 +49,27 @@ pub(in crate::detectors::drift) fn package_prefix(path: &Path) -> Option<String>
             _ => None,
         })
         .collect::<Vec<_>>();
-    components
-        .windows(2)
-        .find(|pair| matches!(pair[0].as_ref(), "crates" | "tools"))
-        .map(|pair| format!("{}/{}", pair[0], pair[1]))
+    if let Some(pair) = components.windows(2).find(|pair| {
+        matches!(
+            pair[0].as_ref(),
+            "crates" | "tools" | "packages" | "apps" | "services" | "libs" | "modules"
+        )
+    }) {
+        return Some(format!("{}/{}", pair[0], pair[1]));
+    }
+    if let Some(src_idx) = components.iter().position(|part| part.as_ref() == "src") {
+        if src_idx == 0 {
+            return Some("src".to_string());
+        }
+        return Some(
+            components[..=src_idx]
+                .iter()
+                .map(|part| part.as_ref())
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+    None
 }
 
 pub(in crate::detectors::drift) fn is_boundary_file(path: &Path, kind: BypassKind) -> bool {

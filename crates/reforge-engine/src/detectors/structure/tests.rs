@@ -295,3 +295,145 @@ run_steps() {
     );
     Ok(())
 }
+
+#[test]
+fn happy_path_only_tests_ignores_imports_comments_and_fixture_none_but_respects_real_negative_assertions()
+-> Result<()> {
+    let happy_only_rs = r#"
+use anyhow::Error;
+// Note: empty and invalid error handling cases omitted here
+
+struct Request {
+    name: String,
+    note: Option<String>,
+}
+
+#[test]
+fn creates_first_user() {
+    let req = Request { name: "alice".into(), note: None };
+    assert_eq!(create_user(req).unwrap(), "alice");
+}
+
+#[test]
+fn creates_second_user() {
+    let req = Request { name: "bob".into(), note: None };
+    assert_eq!(create_user(req).unwrap(), "bob");
+}
+
+#[test]
+fn creates_third_user() {
+    let req = Request { name: "carol".into(), note: None };
+    assert_eq!(create_user(req).unwrap(), "carol");
+}
+"#;
+    let detections = scan_structure(
+        &[SourceFile::new("tests/user_tests.rs", happy_only_rs)],
+        &options(),
+    )?;
+    assert!(
+        detections
+            .iter()
+            .any(|d| d.kind == Rule::HappyPathOnlyTests),
+        "Error import, comment text, and Option::None in fixture must not disable happy_path_only_tests: {detections:#?}"
+    );
+
+    let with_negative_rs = format!(
+        "{happy_only_rs}\n#[test]\nfn fourth_case() {{\n    assert!(create_user_raw(\"\").is_err());\n}}\n"
+    );
+    let clean = scan_structure(
+        &[SourceFile::new("tests/user_tests.rs", &with_negative_rs)],
+        &options(),
+    )?;
+    assert!(
+        clean
+            .iter()
+            .all(|d| d.kind != Rule::HappyPathOnlyTests),
+        "real .is_err() assertion must satisfy happy_path_only_tests: {clean:#?}"
+    );
+
+    let happy_only_ts = r#"
+import { ApiError } from "./errors";
+// null and empty cases omitted
+test("creates alpha", () => {
+  const payload = { id: "a", extra: null };
+  expect(save(payload)).toBe("ok");
+});
+test("creates beta", () => {
+  const payload = { id: "b", extra: null };
+  expect(save(payload)).toBe("ok");
+});
+test("creates gamma", () => {
+  const payload = { id: "c", extra: null };
+  expect(save(payload)).toBe("ok");
+});
+"#;
+    let ts_detections = scan_structure(
+        &[SourceFile::new("tests/orders.test.ts", happy_only_ts)],
+        &options(),
+    )?;
+    assert!(
+        ts_detections
+            .iter()
+            .any(|d| d.kind == Rule::HappyPathOnlyTests),
+        "TS ApiError import, comment, and null setup field must not disable happy_path_only_tests: {ts_detections:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_literal_catches_domain_magic_strings_and_skips_interpolated_templates_and_fstrings()
+-> Result<()> {
+    let rust_source = r#"
+fn role_a() -> &'static str { "admin" }
+fn role_b() -> &'static str { "admin" }
+fn state_a() -> &'static str { "pending" }
+fn state_b() -> &'static str { "pending" }
+fn env_a() -> &'static str { "production" }
+fn env_b() -> &'static str { "production" }
+"#;
+    let detections = scan_structure(&[SourceFile::new("src/domain.rs", rust_source)], &options())?;
+    for magic in ["admin", "pending", "production"] {
+        assert!(
+            detections
+                .iter()
+                .any(|d| d.kind == Rule::RepeatedLiteral && d.message.contains(magic)),
+            "domain magic string `{magic}` must be detected: {detections:#?}"
+        );
+    }
+
+    let js_source = r#"
+function a(user) { return `Hello ${user}`; }
+function b(user) { return `Hello ${user}`; }
+function c() { return `Repeated Static Template`; }
+function d() { return `Repeated Static Template`; }
+"#;
+    let js_detections = scan_structure(&[SourceFile::new("src/greet.js", js_source)], &options())?;
+    assert!(
+        js_detections
+            .iter()
+            .all(|d| !d.message.contains("${user}")),
+        "interpolated JS template strings must be skipped: {js_detections:#?}"
+    );
+    assert!(
+        js_detections
+            .iter()
+            .any(|d| d.kind == Rule::RepeatedLiteral
+                && d.message.contains("Repeated Static Template")),
+        "static template strings should still be detected: {js_detections:#?}"
+    );
+
+    let py_source = r#"
+def a(user):
+    return f"Hello {user}"
+def b(user):
+    return f"Hello {user}"
+"#;
+    let py_detections = scan_structure(&[SourceFile::new("src/greet.py", py_source)], &options())?;
+    assert!(
+        py_detections
+            .iter()
+            .all(|d| d.kind != Rule::RepeatedLiteral),
+        "interpolated Python f-strings must be skipped: {py_detections:#?}"
+    );
+    Ok(())
+}

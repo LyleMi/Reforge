@@ -10,7 +10,7 @@ impl StructureSignalCollector<'_, '_> {
     pub(in crate::detectors::structure) fn collect_literal_occurrence(&mut self, node: Node<'_>) {
         if is_literal_node(node)
             && !has_literal_ancestor(node)
-            && !is_interpolated_shell_string(node, self.traversal.family)
+            && !is_interpolated_string(node, self.traversal.family)
             && !has_repeated_literal_noise_ancestor(node, self.traversal)
             && let Ok(text) = node.utf8_text(self.traversal.source.as_bytes())
             && let Some(literal) = normalize_literal(text)
@@ -52,24 +52,48 @@ pub(in crate::detectors::structure) fn has_literal_ancestor(mut node: Node<'_>) 
     false
 }
 
-/// Skip shell double-quoted strings containing variable or command expansions
-/// (e.g. `"$json_file"` in Bash or `"$Path"` in PowerShell), which are
-/// idiomatic variable references rather than repeated static string literals.
-fn is_interpolated_shell_string(node: Node<'_>, family: LanguageFamily) -> bool {
-    if !matches!(family, LanguageFamily::Bash | LanguageFamily::PowerShell) {
-        return false;
-    }
+/// Skip dynamically interpolated strings (Bash/PowerShell variable expansions,
+/// JS/TS template strings with `${...}`, Python f-strings with `{...}`, Ruby/Kotlin/
+/// C#/PHP interpolations), while keeping static strings and non-interpolated template
+/// literals eligible for repeated-literal detection.
+fn is_interpolated_string(node: Node<'_>, family: LanguageFamily) -> bool {
     let mut cursor = node.walk();
-    node.named_children(&mut cursor).any(|child| {
-        matches!(
-            child.kind(),
-            "simple_expansion"
-                | "expansion"
-                | "command_substitution"
-                | "variable"
-                | "sub_expression"
-        )
-    })
+    match family {
+        LanguageFamily::Bash | LanguageFamily::PowerShell => {
+            node.named_children(&mut cursor).any(|child| {
+                matches!(
+                    child.kind(),
+                    "simple_expansion"
+                        | "expansion"
+                        | "command_substitution"
+                        | "variable"
+                        | "sub_expression"
+                )
+            })
+        }
+        LanguageFamily::JavaScriptTypeScript => {
+            node.kind() == "template_string"
+                && node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "template_substitution")
+        }
+        LanguageFamily::Python | LanguageFamily::Ruby | LanguageFamily::CSharp => node
+            .named_children(&mut cursor)
+            .any(|child| child.kind() == "interpolation"),
+        LanguageFamily::Kotlin => node.named_children(&mut cursor).any(|child| {
+            matches!(
+                child.kind(),
+                "interpolated_expression" | "interpolated_identifier" | "interpolation"
+            )
+        }),
+        LanguageFamily::Php => {
+            node.kind() == "encapsed_string"
+                && node
+                    .named_children(&mut cursor)
+                    .any(|child| matches!(child.kind(), "variable_name" | "subscript_expression" | "member_access_expression"))
+        }
+        _ => false,
+    }
 }
 
 /// Filter out AST positions where repeated string tokens are structural syntax,
@@ -86,6 +110,7 @@ pub(in crate::detectors::structure) fn has_repeated_literal_noise_ancestor(
             || is_attribute_or_annotation_node(kind)
             || is_pattern_match_node(kind)
             || is_subscript_or_key_position(current, parent)
+            || is_ast_field_lookup_arg(parent, traversal.source)
         {
             return true;
         }
@@ -133,6 +158,18 @@ fn is_pattern_match_node(kind: &str) -> bool {
         kind,
         "match_pattern" | "switch_case" | "case_clause" | "case_item"
     )
+}
+
+fn is_ast_field_lookup_arg(parent: Node<'_>, source: &str) -> bool {
+    if !matches!(parent.kind(), "arguments" | "argument_list") {
+        return false;
+    }
+    let Some(call) = parent.parent() else {
+        return false;
+    };
+    call.child_by_field_name("function")
+        .and_then(|callee| callee.utf8_text(source.as_bytes()).ok())
+        .is_some_and(|text| text.ends_with("child_by_field_name"))
 }
 
 fn is_subscript_or_key_position(child: Node<'_>, parent: Node<'_>) -> bool {
@@ -221,21 +258,38 @@ fn normalize_numeric_literal(trimmed: &str) -> Option<String> {
 }
 
 /// Principled, language-agnostic filtering of non-domain literals:
-/// - Standard character-encoding / primitive type-name tokens (`utf-8`, `utf-16`, `ascii`)
-/// - Plain lowercase / `snake_case` identifier tags (single token without whitespace,
-///   slashes, colons, dots, dashes, or uppercase — typically JSON keys, AST node kinds,
-///   enum discriminants, or unit labels).
+/// - Standard character-encoding and language primitive type-name tokens (`utf-8`, `string`, `number`, `function`, `boolean`, etc.)
+/// - Multi-segment `snake_case` structural identifier tags (containing `_`, e.g.
+///   `mod_item`, `custom_ast_node`, `schema_version`), while preserving single-word
+///   domain magic strings such as `"admin"`, `"pending"`, and `"production"`.
 fn is_structural_token_literal(literal: &str) -> bool {
     let trimmed = literal.trim();
     let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "utf-8" | "utf-16" | "utf-32" | "ascii" | "latin-1" | "iso-8859-1"
+        "utf-8"
+            | "utf-16"
+            | "utf-32"
+            | "ascii"
+            | "latin-1"
+            | "iso-8859-1"
+            | "string"
+            | "number"
+            | "boolean"
+            | "object"
+            | "function"
+            | "undefined"
+            | "symbol"
+            | "bigint"
+            | "unknown"
+            | "value"
+            | "default"
     ) {
         return true;
     }
-    // Single lowercase or snake_case identifier token (e.g. `mod_item`, `schema_version`, `lines`).
-    trimmed.len() <= 32
+    // Multi-segment snake_case structural identifier token (e.g. `mod_item`, `schema_version`).
+    trimmed.contains('_')
+        && trimmed.len() <= 32
         && trimmed
             .chars()
             .next()

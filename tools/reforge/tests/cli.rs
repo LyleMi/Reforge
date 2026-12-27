@@ -158,13 +158,13 @@ fn reproducible_json_is_byte_identical() {
 }
 
 #[test]
-fn all_five_report_formats_are_emitted_from_the_same_command() {
+fn all_four_report_formats_are_emitted_from_the_same_command() {
     let root = fixture("formats");
+    let schema_label = format!("schema {}", reforge_schema::REPORT_SCHEMA_VERSION);
     for (format, extension) in [
         ("human", "txt"),
         ("html", "html"),
         ("json", "json"),
-        ("yaml", "yaml"),
         ("sarif", "sarif"),
     ] {
         let destination = root.join(format!("report.{extension}"));
@@ -198,14 +198,22 @@ fn all_five_report_formats_are_emitted_from_the_same_command() {
                     );
                 }
             }
-            "yaml" => {
-                let _: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
-            }
             "html" => assert!(String::from_utf8_lossy(&bytes).contains("<title>Reforge report")),
-            "human" => assert!(String::from_utf8_lossy(&bytes).contains("schema 27")),
+            "human" => assert!(String::from_utf8_lossy(&bytes).contains(&schema_label)),
             _ => unreachable!(),
         }
     }
+    // Removed YAML output format must be rejected with exit code 2.
+    let yaml_rejected = binary()
+        .args([
+            "analyze",
+            root.to_str().unwrap(),
+            "--output",
+            "yaml",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(yaml_rejected.status.code(), Some(2));
     std::fs::remove_dir_all(root).unwrap();
 }
 

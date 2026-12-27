@@ -4,20 +4,16 @@ members = [
     "crates/reforge-schema",
     "crates/reforge-output",
     "crates/reforge-engine",
-    "crates/reforge-unity-engine",
     "tools/reforge",
-    "tools/reforge-unity",
-    "tools/reforge-workflow",
-    "tools/reforge-calibrate",
 ]
 default-members = [
     "tools/reforge",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/LyleMi/Reforge"
 homepage = "https://lylemi.github.io/Reforge/"
@@ -31,13 +27,11 @@ clap = { version = "4.5", features = ["derive"] }
 globset = "0.4"
 hex = "0.4"
 ignore = "0.4"
-reforge-engine = { version = "0.4.0", path = "crates/reforge-engine" }
-reforge-output = { version = "0.4.0", path = "crates/reforge-output" }
-reforge-schema = { version = "0.4.0", path = "crates/reforge-schema" }
-reforge-unity-engine = { version = "0.4.0", path = "crates/reforge-unity-engine" }
+reforge-engine = { version = "0.5.0", path = "crates/reforge-engine" }
+reforge-output = { version = "0.5.0", path = "crates/reforge-output" }
+reforge-schema = { version = "0.5.0", path = "crates/reforge-schema" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
 sha2 = "0.11"
 toml = "1.1"
 tree-sitter = "0.27.0"
@@ -69,3 +63,8 @@ tree-sitter-typescript = "0.23.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

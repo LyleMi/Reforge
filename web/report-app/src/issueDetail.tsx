@@ -2,6 +2,24 @@ import React, { useEffect, useRef, useState } from "react";
 import { t, translatedLabel, type Locale, type MessageKey } from "./locale";
 import type { Evidence, Issue, Measurement } from "./reportTypes";
 
+const INCLUSIVE_MINIMUM_METRICS = new Set([
+  "file.clustered_function_percent",
+  "file.module_function_count",
+  "flow.relay_ratio_percent",
+  "flow.function_hops",
+  "flow.module_hops",
+  "flow.sink_count",
+  "flow.module_count",
+  "group.size",
+]);
+
+export function measurementExceedsThreshold(item: Measurement): boolean {
+  if (item.threshold === undefined || item.threshold <= 0) return false;
+  return INCLUSIVE_MINIMUM_METRICS.has(item.name)
+    ? item.value >= item.threshold
+    : item.value > item.threshold;
+}
+
 const locationLabel = (path: string, line?: number) => (line ? `${path}:${line}` : path);
 
 async function copyText(text: string): Promise<boolean> {
@@ -18,11 +36,15 @@ async function copyText(text: string): Promise<boolean> {
   textarea.setAttribute("readonly", "");
   textarea.style.position = "fixed";
   textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-  textarea.select();
-  const ok = document.execCommand("copy");
-  document.body.removeChild(textarea);
-  return ok;
+  try {
+    document.body.appendChild(textarea);
+    textarea.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+  }
 }
 
 function useCopyStatus() {
@@ -116,7 +138,7 @@ function TechnicalDetails({
 function MeasurementRow({ item, locale }: { item: Measurement; locale: Locale }) {
   const hasRatio = item.threshold !== undefined && item.threshold > 0;
   const fillRatio = hasRatio ? Math.min(1, Math.max(0, item.value / item.threshold!)) : 0;
-  const exceeds = hasRatio && item.value > item.threshold!;
+  const exceeds = measurementExceedsThreshold(item);
   return (
     <>
       <dt>

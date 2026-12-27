@@ -13,9 +13,31 @@ pub fn render_markdown(map: &WorkspaceMap) -> String {
         s.flagged_route_count
     ));
     out.push_str(&format!(
-        "- **CLI flags**: {} ({} unused) | **Overlapping vocabularies**: {} | **Constant conflicts**: {} | **Dependency cycles**: {}\n\n",
+        "- **CLI flags**: {} ({} unused) | **Overlapping vocabularies**: {} | **Constant conflicts**: {} | **Dependency cycles**: {}\n",
         s.cli_flag_count, s.unused_cli_flag_count, s.overlapping_vocabulary_count, s.constant_conflict_count, s.dependency_cycle_count
     ));
+    let cov = &map.coverage;
+    let status = match cov.status {
+        reforge_schema::CoverageStatus::Observed => "observed",
+        reforge_schema::CoverageStatus::Partial => "partial",
+        reforge_schema::CoverageStatus::Unsupported => "unsupported",
+        reforge_schema::CoverageStatus::NotApplicable => "not_applicable",
+    };
+    out.push_str(&format!(
+        "- **Coverage**: `{status}` ({} analyzed / {} discovered, {} parsed, {} parse failures, {} source failures)\n",
+        cov.analyzed_files,
+        cov.discovered_files,
+        cov.parsed_files,
+        cov.parse_failures,
+        cov.source_failures
+    ));
+    for limitation in &cov.limitations {
+        out.push_str(&format!(
+            "  - Limitation `{}` ({}): {}\n",
+            limitation.code, limitation.count, limitation.message
+        ));
+    }
+    out.push('\n');
 
     render_resources(&mut out, map);
     render_boundaries(&mut out, map);

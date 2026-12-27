@@ -25,8 +25,22 @@ pub struct MapOptions {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MapCoverage {
+    pub status: reforge_schema::CoverageStatus,
+    pub discovered_files: usize,
+    pub analyzed_files: usize,
+    pub parsed_files: usize,
+    pub parse_failures: usize,
+    pub source_failures: usize,
+    pub languages: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<reforge_schema::CoverageLimitation>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkspaceMap {
     pub summary: MapSummary,
+    pub coverage: MapCoverage,
     pub resources: Vec<ResourceMapEntry>,
     pub boundaries: Vec<BoundaryMapEntry>,
     pub unused_cli_flags: Vec<UnusedFlagEntry>,
@@ -121,6 +135,7 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
     let unused_cli_flags = summarize_unused_flags(&facts);
     let vocabularies = summarize_vocabularies(&facts);
     let constant_conflicts = summarize_constant_conflicts(&facts);
+    let coverage = build_map_coverage(&snapshot);
     let dependency_hubs = summarize_dependency_hubs(&snapshot.dependency_graph.nodes);
     let dependency_cycles = normalize_dependency_cycles(snapshot.dependency_cycles);
     let largest_files = summarize_largest_files(snapshot.file_locs);
@@ -139,6 +154,7 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
 
     Ok(WorkspaceMap {
         summary,
+        coverage,
         resources,
         boundaries,
         unused_cli_flags,
@@ -148,6 +164,54 @@ pub fn build_map(options: &MapOptions) -> Result<WorkspaceMap> {
         dependency_hubs,
         largest_files,
     })
+}
+
+fn build_map_coverage(snapshot: &crate::scan::MapSnapshot) -> MapCoverage {
+    let mut languages = BTreeMap::<String, usize>::new();
+    let mut unparsed_langs = BTreeSet::<&'static str>::new();
+    let mut unparsed_files = 0usize;
+    for source in &snapshot.codebase_sources {
+        if let Some(lang) = crate::lang::language_name_for_path(&source.path) {
+            *languages.entry(lang.to_string()).or_default() += 1;
+            if crate::lang::adapter_for_path(&source.path).is_none() {
+                unparsed_langs.insert(lang);
+                unparsed_files += 1;
+            }
+        }
+    }
+    let mut limitations = crate::model::source_failure_limitations(snapshot.source_failures.iter());
+    if !snapshot.parse_failures.is_empty() {
+        limitations.push(reforge_schema::CoverageLimitation {
+            code: "parse_failure".into(),
+            count: snapshot.parse_failures.len(),
+            message: "source files could not be parsed".into(),
+        });
+    }
+    if unparsed_files > 0 {
+        let langs = unparsed_langs.into_iter().collect::<Vec<_>>().join(", ");
+        limitations.push(reforge_schema::CoverageLimitation {
+            code: "unsupported_language".into(),
+            count: unparsed_files,
+            message: format!(
+                "AST-level map extraction does not support {unparsed_files} source file(s) in: {langs}"
+            ),
+        });
+    }
+    let status = if limitations.is_empty() {
+        reforge_schema::CoverageStatus::Observed
+    } else {
+        reforge_schema::CoverageStatus::Partial
+    };
+    MapCoverage {
+        status,
+        discovered_files: snapshot.stats.source_files_discovered,
+        analyzed_files: snapshot.stats.source_files_analyzed,
+        parsed_files: snapshot.parsed_sources.len(),
+        parse_failures: snapshot.parse_failures.len(),
+        source_failures: snapshot.source_failures.len(),
+        languages,
+        limitations,
+    }
 }
 
 fn summarize_dependency_hubs(nodes: &[crate::model::DependencyGraphNode]) -> Vec<DependencyHubEntry> {
@@ -368,8 +432,8 @@ fn summarize_constant_conflicts(facts: &WorkspaceFacts) -> Vec<ConstantConflictE
     let mut by_name = BTreeMap::<&str, Vec<(String, usize, &str)>>::new();
     for constant in &facts.constants {
         by_name.entry(constant.name.as_str()).or_default().push((
-            normalize_map_path(&constant.path),
-            constant.line,
+            normalize_map_path(&constant.location.path),
+            constant.location.line,
             constant.value.as_str(),
         ));
     }

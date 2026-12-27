@@ -42,13 +42,18 @@ jobs:
             }
           }
 
-          foreach ($manifest in @(".codex-plugin/plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json")) {
+          foreach ($manifest in @(
+            ".codex-plugin/plugin.json",
+            ".claude-plugin/plugin.json",
+            ".antigravity-plugin/plugin.json",
+            "web/report-app/package.json"
+          )) {
             if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
-              throw "missing required plugin manifest: $manifest"
+              throw "missing required manifest: $manifest"
             }
-            $plugin = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
-            if ($plugin.version -ne $packageVersion) {
-              throw "$manifest version '$($plugin.version)' does not match CLI version $packageVersion"
+            $pkg = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+            if ($pkg.version -ne $packageVersion) {
+              throw "$manifest version '$($pkg.version)' does not match CLI version $packageVersion"
             }
           }
 
@@ -63,8 +68,8 @@ jobs:
           if ($null -eq $bundle.binaries -or $null -eq $bundle.binaries.reforge -or $bundle.binaries.reforge.version -ne $packageVersion) {
             throw "$bundlePath binaries.reforge.version '$($bundle.binaries.reforge.version)' does not match CLI version $packageVersion"
           }
-          if ($bundle.report_schema -ne 27) {
-            throw "$bundlePath report_schema '$($bundle.report_schema)' does not match schema 27"
+          if ($bundle.report_schema -ne 28) {
+            throw "$bundlePath report_schema '$($bundle.report_schema)' does not match schema 28"
           }
 
           $marketplacePath = ".claude-plugin/marketplace.json"
@@ -102,6 +107,15 @@ jobs:
             throw "action.yml default version '$actionVersion' does not match v$packageVersion"
           }
 
+          $actionRunSh = Get-Content -LiteralPath "scripts/action-run.sh" -Raw
+          if (-not $actionRunSh.Contains("printf 'v$packageVersion'")) {
+            throw "scripts/action-run.sh fallback version does not match v$packageVersion"
+          }
+          $actionRunPs1 = Get-Content -LiteralPath "scripts/action-run.ps1" -Raw
+          if (-not $actionRunPs1.Contains("return `"v$packageVersion`"")) {
+            throw "scripts/action-run.ps1 fallback version does not match v$packageVersion"
+          }
+
           $templatePath = "skills/SKILL.template.md"
           if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
             throw "missing required skill template: $templatePath"
@@ -110,8 +124,8 @@ jobs:
           if (-not $template.Contains("CLI_VERSION=$packageVersion ") -or -not $template.Contains(('version `{0}`' -f $packageVersion))) {
             throw "$templatePath does not match CLI version $packageVersion"
           }
-          if (-not $template.Contains('report schema `27`') -or -not $template.Contains('artifact schema `6`')) {
-            throw "$templatePath does not declare report schema 27 and artifact schema 6"
+          if (-not $template.Contains('REPORT_SCHEMA=28') -or -not $template.Contains('report schema `28`')) {
+            throw "$templatePath does not declare report schema 28"
           }
 
           $coreSkillPath = "skills/reforge-analyze/SKILL.md"
@@ -119,46 +133,94 @@ jobs:
             throw "missing required core skill: $coreSkillPath"
           }
           $coreSkill = Get-Content -LiteralPath $coreSkillPath -Raw
-          if (-not $coreSkill.Contains(('CLI `{0}`,' -f $packageVersion)) -or -not $coreSkill.Contains('report schema `27`') -or -not $coreSkill.Contains('artifact schema `6`')) {
-            throw "$coreSkillPath does not match CLI $packageVersion / report schema 27 / artifact schema 6"
+          if (-not $coreSkill.Contains(('CLI `{0}`,' -f $packageVersion)) -or -not $coreSkill.Contains('report schema `28`')) {
+            throw "$coreSkillPath does not match CLI $packageVersion / report schema 28"
           }
 
-          foreach ($expectedWorkflowSkill in @("reforge-plan", "reforge-apply", "reforge-verify")) {
-            $expectedPath = "tools/reforge-workflow/skills/$expectedWorkflowSkill/SKILL.md"
-            if (-not (Test-Path -LiteralPath $expectedPath -PathType Leaf)) {
-              throw "missing required workflow skill: $expectedPath"
-            }
+          $agyHooks = Get-Content -LiteralPath "hooks.json" -Raw | ConvertFrom-Json
+          if ($agyHooks.'reforge-check'.Stop[0].command -ne "reforge hook stop --agent agy") {
+            throw "hooks.json does not invoke 'reforge hook stop --agent agy'"
           }
-          $workflowSkills = @(Get-ChildItem -Path "tools/reforge-workflow/skills/*/SKILL.md" -File)
-          if ($workflowSkills.Count -eq 0) {
-            throw "no workflow skills found under tools/reforge-workflow/skills/*/SKILL.md"
+          $claudeHooks = Get-Content -LiteralPath "hooks/hooks.json" -Raw | ConvertFrom-Json
+          if ($claudeHooks.hooks.Stop[0].hooks[0].command -ne "reforge hook stop --agent claude") {
+            throw "hooks/hooks.json does not invoke 'reforge hook stop --agent claude'"
           }
-          foreach ($skillFile in $workflowSkills) {
-            $content = Get-Content -LiteralPath $skillFile.FullName -Raw
-            if (-not $content.Contains(('CLI `{0}`,' -f $packageVersion)) -or -not $content.Contains('report schema `27`') -or -not $content.Contains('artifact schema `6`')) {
-              throw "$($skillFile.FullName) does not match CLI $packageVersion / report schema 27 / artifact schema 6"
-            }
+          $dshHooks = Get-Content -LiteralPath "hooks/dsh-hooks.json" -Raw | ConvertFrom-Json
+          if ($dshHooks.hooks.Stop[0].hooks[0].command -ne "reforge hook stop --agent dsh") {
+            throw "hooks/dsh-hooks.json does not invoke 'reforge hook stop --agent dsh'"
           }
 
-          $investigatorPath = "tools/reforge-workflow/agents/reforge-investigator.toml"
-          if (-not (Test-Path -LiteralPath $investigatorPath -PathType Leaf)) {
-            throw "missing required investigator agent config: $investigatorPath"
-          }
-          $investigator = Get-Content -LiteralPath $investigatorPath -Raw
-          if (-not $investigator.Contains("Require CLI $packageVersion and")) {
-            throw "$investigatorPath does not require CLI $packageVersion"
-          }
-
-  calibration:
-    name: calibration gate
+  lint:
+    name: release lint gate
     needs: preflight
-    uses: ./.github/workflows/calibration.yml
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run lean default tests
+        run: cargo test --locked --workspace --no-default-features
+
+  msrv:
+    name: release msrv gate (1.88)
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check workspace on MSRV
+        run: cargo check --locked --workspace --all-targets --all-features
+
+  self-audit:
+    name: release self-audit gate
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release analyzer
+        run: cargo build --locked --release -p reforge-cli
+
+      - name: Run self-audit gate
+        run: scripts/check-self-audit.sh target/release/reforge target/self-audit
 
   build:
-    name: build (${{ matrix.os }})
+    name: build (${{ matrix.artifact }})
     needs:
       - preflight
-      - calibration
+      - lint
+      - msrv
+      - self-audit
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -166,6 +228,9 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: reforge-linux-x86_64
+            binary: reforge
+          - os: ubuntu-24.04-arm
+            artifact: reforge-linux-aarch64
             binary: reforge
           - os: windows-latest
             artifact: reforge-windows-x86_64
@@ -187,8 +252,11 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
+      - name: Run tests (all features)
         run: cargo test --locked --workspace --all-targets --all-features
+
+      - name: Run tests (lean default)
+        run: cargo test --locked --workspace --no-default-features
 
       - name: Build core binary
         run: cargo build --locked --release -p reforge-cli
@@ -214,7 +282,8 @@ jobs:
       - name: Smoke test packaged binary
         shell: pwsh
         run: |
-          $version = (& "target/release/${{ matrix.binary }}" --version | Out-String).Trim()
+          $bin = "target/release/${{ matrix.binary }}"
+          $version = (& $bin --version | Out-String).Trim()
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           $packageVersion = ($metadata.packages | Where-Object name -eq "reforge-cli").version
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$packageVersion") {
@@ -223,6 +292,10 @@ jobs:
           if ($version -ne "reforge $packageVersion") {
             throw "unexpected packaged version: $version"
           }
+          & $bin hook stop --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "reforge hook stop --help failed" }
+          & $bin summary --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "reforge summary --help failed" }
           if (-not (Test-Path "dist/skills/reforge-analyze/SKILL.md")) {
             throw "core skill is missing from the release artifact"
           }

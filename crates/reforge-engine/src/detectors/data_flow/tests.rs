@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::detectors::similarity::{SourceFile, parse_source_file};
+use crate::index::{ParsedSourceFile, SourceFile, parse_source_file};
 use crate::model::{FlowEdgeKind, Rule};
 use crate::scan::config::{DataFlowBoundaryConfig, DataFlowConfig, DataFlowSinkConfig};
 
@@ -10,12 +10,14 @@ use super::{scan_data_flow, scan_data_flow_with_ir};
 const PROJECT_ROOT: &str = "/project";
 const ACCEPTING_SINK: &str = "pub fn send(value: String) { let _accepted = value; }";
 
+mod dynamic;
 mod identity;
 mod observation;
 mod observe_fixtures;
 mod resolution;
+mod rust_hardening;
 
-fn parsed(path: &str, source: &str) -> crate::detectors::similarity::ParsedSourceFile {
+fn parsed(path: &str, source: &str) -> ParsedSourceFile {
     parse_source_file(SourceFile {
         path: PathBuf::from(path),
         display_path: path.to_string(),

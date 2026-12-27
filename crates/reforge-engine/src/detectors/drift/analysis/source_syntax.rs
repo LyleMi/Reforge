@@ -4,19 +4,16 @@ use super::constants::CONFIG_KEY_WORDS;
 use super::naming::{contains_any, strip_line_comment};
 
 pub(in crate::detectors::drift) fn function_or_class_name(line: &str) -> Option<String> {
-    let line = strip_line_comment(line)
-        .trim()
-        .trim_start_matches("export ");
-    let line = line.trim_start_matches("pub ").trim_start_matches("async ");
+    let line = strip_declaration_modifiers(strip_line_comment(line).trim());
 
     if let Some(rest) = line.strip_prefix("func ") {
-        return identifier_before(go_function_name_start(rest), '(');
+        return identifier_before_any(go_function_name_start(rest), &['(', '[', ' ']);
     }
     for (prefix, delimiters) in [
-        ("def ", &['('][..]),
-        ("class ", &['(', ':', '{'][..]),
-        ("fn ", &['('][..]),
-        ("function ", &['('][..]),
+        ("def ", &['(', ' '][..]),
+        ("class ", &['(', ':', '{', '<', ' '][..]),
+        ("fn ", &['(', '<', ' '][..]),
+        ("function ", &['(', '<', ' '][..]),
     ] {
         if let Some(rest) = line.strip_prefix(prefix) {
             return identifier_before_any(rest, delimiters);
@@ -24,6 +21,47 @@ pub(in crate::detectors::drift) fn function_or_class_name(line: &str) -> Option<
     }
 
     callable_binding_name(line)
+}
+
+fn strip_declaration_modifiers(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub(")
+            && let Some((_, after)) = rest.split_once(')')
+        {
+            line = after;
+            continue;
+        }
+        let next = [
+            "export default ",
+            "export ",
+            "pub ",
+            "default ",
+            "async ",
+            "unsafe ",
+            "static ",
+            "abstract ",
+            "final ",
+            "sealed ",
+            "public ",
+            "private ",
+            "protected ",
+            "internal ",
+            "data ",
+        ]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("const ")
+                .filter(|rest| rest.trim_start().starts_with("fn ") || rest.trim_start().starts_with("unsafe "))
+        });
+        if let Some(rest) = next {
+            line = rest;
+        } else {
+            return trimmed;
+        }
+    }
 }
 
 fn go_function_name_start(rest: &str) -> &str {
@@ -52,27 +90,27 @@ fn callable_binding_name(line: &str) -> Option<String> {
 }
 
 pub(in crate::detectors::drift) fn type_start(line: &str) -> Option<(String, bool)> {
-    let trimmed = strip_line_comment(line)
-        .trim()
-        .trim_start_matches("export ");
-    let trimmed = trimmed.trim_start_matches("pub ");
+    let trimmed = strip_declaration_modifiers(strip_line_comment(line).trim());
 
     if let Some(rest) = trimmed.strip_prefix("struct ") {
-        return identifier_before(rest, '{').map(|name| (name, true));
+        if trimmed.ends_with(';') {
+            return None;
+        }
+        return identifier_before_any(rest, &['{', '<', ' ', '(']).map(|name| (name, true));
     }
     if let Some(rest) = trimmed.strip_prefix("interface ") {
-        return identifier_before(rest, '{').map(|name| (name, true));
+        return identifier_before_any(rest, &['{', '<', ' ']).map(|name| (name, true));
     }
     if let Some(rest) = trimmed.strip_prefix("type ") {
-        if rest.contains(" struct ") {
-            return identifier_before(rest, ' ').map(|name| (name, true));
+        if rest.contains(" struct ") || rest.ends_with(" struct") || rest.contains(" struct{") {
+            return identifier_before_any(rest, &[' ', '[']).map(|name| (name, true));
         }
-        if rest.contains("= {") {
-            return identifier_before(rest, '=').map(|name| (name, true));
+        if rest.contains("= {") || rest.contains("={") {
+            return identifier_before_any(rest, &['=', '<', ' ']).map(|name| (name, true));
         }
     }
     if let Some(rest) = trimmed.strip_prefix("class ") {
-        return identifier_before_any(rest, &['(', ':', '{']).map(|name| {
+        return identifier_before_any(rest, &['(', ':', '{', '<', ' ']).map(|name| {
             let braced = trimmed.contains('{');
             (name, braced)
         });
@@ -145,18 +183,39 @@ pub(in crate::detectors::drift) fn field_name_from_segment(segment: &str) -> Opt
         return Some(name);
     }
 
-    let cleaned = segment
-        .trim_start_matches("pub ")
-        .trim_start_matches("readonly ")
-        .trim_start_matches("private ")
-        .trim_start_matches("protected ")
-        .trim_start_matches("public ")
-        .trim_start_matches("static ")
-        .trim();
+    let cleaned = strip_field_visibility(segment);
 
     typed_field_name(cleaned)
         .or_else(|| declaration_field_name(cleaned))
         .map(|name| normalize_word(&name))
+}
+
+fn strip_field_visibility(mut segment: &str) -> &str {
+    loop {
+        let trimmed = segment.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub(")
+            && let Some((_, after)) = rest.split_once(')')
+        {
+            segment = after;
+            continue;
+        }
+        let next = [
+            "pub ",
+            "readonly ",
+            "private ",
+            "protected ",
+            "public ",
+            "static ",
+            "internal ",
+        ]
+        .iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix));
+        if let Some(rest) = next {
+            segment = rest;
+        } else {
+            return trimmed.trim();
+        }
+    }
 }
 
 fn normalized_field_segment(segment: &str) -> &str {
@@ -224,10 +283,6 @@ fn looks_like_type_token(token: &str) -> bool {
         && stripped.chars().all(|ch| {
             ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '[' | ']' | '<' | '>' | '*')
         })
-}
-
-pub(in crate::detectors::drift) fn identifier_before(rest: &str, delimiter: char) -> Option<String> {
-    identifier_before_any(rest, &[delimiter])
 }
 
 pub(in crate::detectors::drift) fn identifier_before_any(

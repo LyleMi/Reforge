@@ -7,6 +7,8 @@ use super::context::{
     contains_bounded_token, read_quoted_span, strip_code_line_literals_and_comments_for_family,
 };
 
+const SQL_FROM: &str = "from ";
+
 const SQL_STOP_TABLES: &[&str] = &[
     "select",
     "where",
@@ -262,32 +264,31 @@ fn collect_multiline_backtick(lines: &[&str], start_line: usize, start_col: usiz
 }
 
 fn push_sql_accesses(candidate: SqlCandidate<'_>, out: &mut Vec<ResourceAccess>) {
-    let skip_from_read = has_sql_keyword(candidate.lower, "delete from ");
+    let mut emitted = BTreeSet::<(AccessMode, String)>::new();
     for (keyword, mode) in [
         ("insert into ", AccessMode::Write),
         ("update ", AccessMode::Write),
         ("delete from ", AccessMode::Write),
-        ("from ", AccessMode::Read),
+        (SQL_FROM, AccessMode::Read),
         ("join ", AccessMode::Read),
     ] {
-        if keyword == "from " && skip_from_read {
-            continue;
+        for table in extract_sql_tables_after(&candidate, keyword, mode) {
+            if !emitted.insert((mode, table.clone())) {
+                continue;
+            }
+            let mut filter_columns = candidate.filters.clone();
+            if keyword == "insert into " {
+                filter_columns.extend(extract_insert_columns(candidate.lower));
+            }
+            out.push(ResourceAccess {
+                kind: ResourceKind::SqlTable,
+                name: table,
+                access: mode,
+                path: candidate.path.to_string(),
+                line: candidate.line_no,
+                filter_columns,
+            });
         }
-        let Some(table) = extract_sql_table_after(&candidate, keyword, mode) else {
-            continue;
-        };
-        let mut filter_columns = candidate.filters.clone();
-        if keyword == "insert into " {
-            filter_columns.extend(extract_insert_columns(candidate.lower));
-        }
-        out.push(ResourceAccess {
-            kind: ResourceKind::SqlTable,
-            name: table,
-            access: mode,
-            path: candidate.path.to_string(),
-            line: candidate.line_no,
-            filter_columns,
-        });
     }
 }
 
@@ -318,7 +319,7 @@ fn extract_insert_columns(window_lower: &str) -> BTreeSet<String> {
 }
 
 fn looks_like_sql_text(raw: &str, lower: &str, has_exec_context: bool) -> bool {
-    if lower.trim_start().starts_with("from ") && lower.contains(" import ") {
+    if lower.trim_start().starts_with(SQL_FROM) && lower.contains(" import ") {
         return false;
     }
     is_insert_sql(lower)
@@ -349,7 +350,7 @@ fn is_update_sql(lower: &str) -> bool {
 }
 
 fn is_clause_sql(lower: &str, has_exec_context: bool) -> bool {
-    let has_pair = (has_sql_keyword(lower, "from ") && has_sql_keyword(lower, "where "))
+    let has_pair = (has_sql_keyword(lower, SQL_FROM) && has_sql_keyword(lower, "where "))
         || (has_sql_keyword(lower, "join ") && has_sql_keyword(lower, "on "));
     has_pair && (has_exec_context || has_sql_predicate_operator(lower))
 }
@@ -359,7 +360,7 @@ fn select_looks_like_sql(raw: &str, lower: &str, has_exec_context: bool) -> bool
         return false;
     };
     let after_select = &lower[select_pos + "select ".len()..];
-    let Some(from_rel) = find_sql_keyword(after_select, "from ") else {
+    let Some(from_rel) = find_sql_keyword(after_select, SQL_FROM) else {
         return false;
     };
     let projection = after_select[..from_rel].trim();
@@ -398,35 +399,117 @@ fn has_sql_keyword(lower: &str, keyword: &str) -> bool {
 }
 
 fn find_sql_keyword(lower: &str, keyword: &str) -> Option<usize> {
-    let bytes = lower.as_bytes();
-    lower.match_indices(keyword).find_map(|(idx, _)| {
-        let before_ok =
-            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-        before_ok.then_some(idx)
-    })
+    find_all_sql_keywords(lower, keyword).into_iter().next()
 }
 
-fn extract_sql_table_after(
+fn find_all_sql_keywords(lower: &str, keyword: &str) -> Vec<usize> {
+    let bytes = lower.as_bytes();
+    lower
+        .match_indices(keyword)
+        .filter_map(|(idx, _)| {
+            let before_ok =
+                idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+            before_ok.then_some(idx)
+        })
+        .collect()
+}
+
+fn extract_sql_tables_after(
     candidate: &SqlCandidate<'_>,
     keyword: &str,
     mode: AccessMode,
-) -> Option<String> {
+) -> Vec<String> {
     let lower = candidate.lower;
-    let pos = find_sql_keyword(lower, keyword)?;
-    if keyword == "update " && !update_has_set_assignment(&lower[pos..]) {
-        return None;
-    }
-    if keyword == "from "
+    if keyword == SQL_FROM
         && !candidate.has_exec_context
         && !candidate.raw.contains("FROM ")
         && !has_sql_predicate_operator(lower)
     {
-        return None;
+        return Vec::new();
     }
-    if mode == AccessMode::Read && lower.trim_start().starts_with("from ") && lower.contains(" import ") {
-        return None;
+    if mode == AccessMode::Read
+        && lower.trim_start().starts_with(SQL_FROM)
+        && lower.contains(" import ")
+    {
+        return Vec::new();
     }
-    parse_table_token(lower[pos + keyword.len()..].trim_start())
+
+    let mut tables = Vec::new();
+    for pos in find_all_sql_keywords(lower, keyword) {
+        if keyword == "update " && !update_has_set_assignment(&lower[pos..]) {
+            continue;
+        }
+        // Do not emit a Read for the `FROM` that belongs to `DELETE FROM <table>`.
+        if keyword == SQL_FROM && is_preceded_by_delete_keyword(lower, pos) {
+            continue;
+        }
+        let after = lower[pos + keyword.len()..].trim_start();
+        if keyword == SQL_FROM {
+            collect_from_clause_tables(after, &mut tables);
+        } else if let Some(table) = parse_table_token(after) {
+            tables.push(table);
+        }
+    }
+    tables
+}
+
+fn is_preceded_by_delete_keyword(lower: &str, from_pos: usize) -> bool {
+    let before = lower[..from_pos].trim_end();
+    before.ends_with("delete")
+        && before
+            .len()
+            .checked_sub("delete".len() + 1)
+            .and_then(|idx| before.as_bytes().get(idx))
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+}
+
+/// Extract one or more comma-separated table names after `FROM`, stopping at
+/// SQL clauses (`WHERE`, `JOIN`, `GROUP`, `ORDER`, `LIMIT`, `SET`, `;`, `)`).
+fn collect_from_clause_tables(after_from: &str, out: &mut Vec<String>) {
+    let mut rest = after_from.trim_start();
+    loop {
+        if rest.is_empty() || rest.starts_with('(') {
+            break;
+        }
+        let Some(table) = parse_table_token(rest) else {
+            break;
+        };
+        out.push(table);
+        let token_len = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '"' | '`')))
+            .unwrap_or(rest.len());
+        rest = rest[token_len..].trim_start();
+        // Skip optional alias (`AS alias` or bare `alias`) before checking for comma-joined tables.
+        if let Some(after_as) = strip_sql_word(rest, "as") {
+            let alias_len = after_as
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .unwrap_or(after_as.len());
+            rest = after_as[alias_len..].trim_start();
+        } else if let Some(next_word) = leading_ident(rest)
+            && !SQL_STOP_TABLES.contains(&next_word)
+        {
+            rest = rest[next_word.len()..].trim_start();
+        }
+        let Some(after_comma) = rest.strip_prefix(',') else {
+            break;
+        };
+        rest = after_comma.trim_start();
+    }
+}
+
+fn strip_sql_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(word)?;
+    rest.chars()
+        .next()
+        .is_some_and(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
+fn leading_ident(text: &str) -> Option<&str> {
+    let end = text
+        .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .unwrap_or(text.len());
+    (end > 0).then_some(&text[..end])
 }
 
 fn parse_table_token(after: &str) -> Option<String> {

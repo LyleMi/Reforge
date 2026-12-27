@@ -13,6 +13,35 @@ usage() {
     printf '%s\n' "Usage: install.sh [--version TAG] [--bin-dir PATH] [--agent codex|claude|agy|dsh|all] [--skip-skill]"
 }
 
+should_send_github_token() {
+    uri=$1
+    case "$uri" in
+        https://*) scheme=https; rest=${uri#https://} ;;
+        http://*) scheme=http; rest=${uri#http://} ;;
+        *) return 1 ;;
+    esac
+    authority=${rest%%/*}
+    authority=${authority%%\?*}
+    authority=${authority%%#*}
+    case "$authority" in
+        *@*) return 1 ;;
+        \[::1\]|\[::1\]:*) return 0 ;;
+    esac
+    host=$(printf '%s' "${authority%%:*}" | tr '[:upper:]' '[:lower:]')
+    case "$host" in
+        github.com)
+            [ "$scheme" = https ]
+            return $?
+            ;;
+        localhost|127.0.0.1)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
@@ -67,7 +96,7 @@ if [ -z "$version" ]; then
         version=$REFORGE_LATEST_VERSION
     else
         latest_uri=${REFORGE_LATEST_URL:-"https://github.com/$repository/releases/latest"}
-        if [ -n "${GITHUB_TOKEN:-}" ]; then
+        if [ -n "${GITHUB_TOKEN:-}" ] && should_send_github_token "$latest_uri"; then
             latest_url=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -o /dev/null -w '%{url_effective}' "$latest_uri")
         else
             latest_url=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$latest_uri")
@@ -92,10 +121,6 @@ case "$(uname -m)" in
     arm64|aarch64) architecture=aarch64 ;;
     *) printf '%s\n' "error: unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-if [ "$platform" = linux ] && [ "$architecture" != x86_64 ]; then
-    printf '%s\n' "error: Linux releases currently support x86_64 only" >&2
-    exit 1
-fi
 
 asset="reforge-$platform-$architecture.tar.gz"
 tmp_base=${TMPDIR:-/tmp}

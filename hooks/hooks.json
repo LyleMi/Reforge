@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/reforge-claude-stop.sh\"",
+            "command": "reforge hook stop --agent claude",
             "timeout": 30
           }
         ]

@@ -1,9 +1,9 @@
 {
   "bundle_version": 1,
-  "cli_version": "0.4.0",
-  "report_schema": 27,
+  "cli_version": "0.5.0",
+  "report_schema": 28,
   "binaries": {
-    "reforge": { "version": "0.4.0", "class": "core" }
+    "reforge": { "version": "0.5.0", "class": "core" }
   },
   "default_skills": ["reforge-analyze"]
 }

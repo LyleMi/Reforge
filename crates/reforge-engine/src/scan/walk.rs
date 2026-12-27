@@ -1,16 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 
-use crate::detectors::similarity::{
-    ParsedSourceFile, SimilarFunctionProgress, SourceFile, parse_source_file,
-};
+use crate::detectors::similarity::SimilarFunctionProgress;
 use crate::detectors::structure::is_supported_structure_source;
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::execution::EffectiveConfig;
+use crate::index::{ParsedSourceFile, SourceFile, is_test_path, parse_source_file};
 use crate::model::{
     ChurnFileMetric, DetectedEvidence, DetectedMeasurement, DirectoryRawMetric, FileRawMetric,
     FunctionRawMetric, MetricId, ParseFailure, ParseFailureReason, RawMetrics, Rule, SourceFailure,
@@ -18,14 +17,13 @@ use crate::model::{
 };
 use crate::pathing::{display_path, strip_verbatim_prefix};
 
-use super::asmdef::{AsmdefCache, is_csharp_test_source, is_test_path_with_cache};
 use super::coverage::detected_language;
+use super::detection_control::{CommentStyle, extract_line_comment_segments};
 use super::plan::is_supported_source;
 use super::progress::{ProgressEvent, ProgressSink};
 use super::{ExecutionPlan, WorkspaceIndex, WorkspacePlan};
 
 mod outline;
-mod parse_cache;
 mod source;
 
 use outline::extract_lightweight_outline;
@@ -54,8 +52,7 @@ pub(super) fn report_scan_start(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct WorkspaceScanOptions<'a> {
-    pub(super) root: &'a Path,
+pub(super) struct WorkspaceScanOptions {
     pub(super) execution: ExecutionPlan,
     pub(super) total_source_files: Option<usize>,
 }
@@ -83,7 +80,7 @@ enum ScannedFileOutcome {
 pub(super) fn scan_sources(
     mut source_plan: WorkspacePlan,
     args: &EffectiveConfig,
-    options: WorkspaceScanOptions<'_>,
+    options: WorkspaceScanOptions,
     progress: &mut dyn ProgressSink,
     scan: &mut WorkspaceIndex,
 ) -> Result<()> {
@@ -97,7 +94,7 @@ pub(super) fn scan_sources(
         execution: options.execution,
     };
     let files = &source_plan.source_files;
-    let outcomes = scan_files_parallel(options.root, files, file_options)?;
+    let outcomes = scan_files_parallel(files, file_options)?;
 
     for (index, (path, outcome)) in files.iter().zip(outcomes).enumerate() {
         record_file_outcome(scan, outcome);
@@ -108,6 +105,7 @@ pub(super) fn scan_sources(
         scan_directories(
             &source_plan.directory_source_files,
             args.max_dir_files,
+            options.execution.wants(Rule::LargeDirectory),
             &mut scan.raw_metrics,
             &mut scan.detections,
         );
@@ -147,15 +145,12 @@ fn record_file_outcome(scan: &mut WorkspaceIndex, outcome: ScannedFileOutcome) {
 }
 
 fn scan_files_parallel(
-    root: &Path,
     files: &[PathBuf],
     options: FileScanOptions,
 ) -> Result<Vec<ScannedFileOutcome>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let cache = Mutex::new(parse_cache::ParseCache::default());
-    let asmdef_cache = Mutex::new(AsmdefCache::new(root));
     let worker_count = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
@@ -168,7 +163,7 @@ fn scan_files_parallel(
                 if !is_supported_source(path) {
                     return Ok(ScannedFileOutcome::Skipped);
                 }
-                scan_single_file(path, options, &cache, &asmdef_cache)
+                scan_single_file(path, options)
             })
             .collect();
     }
@@ -188,7 +183,7 @@ fn scan_files_parallel(
                             let outcome = if !is_supported_source(&files[idx]) {
                                 Ok(ScannedFileOutcome::Skipped)
                             } else {
-                                scan_single_file(&files[idx], options, &cache, &asmdef_cache)
+                                scan_single_file(&files[idx], options)
                             };
                             local.push((idx, outcome));
                         }
@@ -210,17 +205,12 @@ fn scan_files_parallel(
     ordered.into_iter().map(|(_, outcome)| outcome).collect()
 }
 
-fn scan_single_file(
-    path: &Path,
-    options: FileScanOptions,
-    cache: &Mutex<parse_cache::ParseCache>,
-    asmdef_cache: &Mutex<AsmdefCache>,
-) -> Result<ScannedFileOutcome> {
+fn scan_single_file(path: &Path, options: FileScanOptions) -> Result<ScannedFileOutcome> {
     let source_file = match load_source_file(path) {
         Ok(file) => file,
         Err(failure) => return Ok(ScannedFileOutcome::SourceFailure(failure)),
     };
-    analyze_loaded_source_file(source_file, options, cache, asmdef_cache)
+    analyze_loaded_source_file(source_file, options)
 }
 
 fn load_source_file(path: &Path) -> std::result::Result<SourceFile, SourceFailure> {
@@ -241,41 +231,35 @@ fn load_source_file(path: &Path) -> std::result::Result<SourceFile, SourceFailur
 fn analyze_loaded_source_file(
     source_file: SourceFile,
     options: FileScanOptions,
-    cache: &Mutex<parse_cache::ParseCache>,
-    asmdef_cache: &Mutex<AsmdefCache>,
 ) -> Result<ScannedFileOutcome> {
-    let is_test = is_test_path_with_cache(&source_file.path, asmdef_cache)
-        || is_csharp_test_source(&source_file.path, &source_file.source);
+    let is_test = is_test_path(&source_file.path);
+
+    let (parsed, parse_failure) = if options.execution.should_parse_path(&source_file.path) {
+        let parsed = parse_source_file(source_file.clone())?;
+        let failure = (parsed.is_none() && is_supported_structure_source(&source_file.path))
+            .then(|| ParseFailure {
+                path: source_file.display_path.clone(),
+                language: detected_language(&source_file.path).unwrap_or_else(|| "unknown".into()),
+                reason: ParseFailureReason::SyntaxError,
+            });
+        (parsed, failure)
+    } else {
+        (None, None)
+    };
+
     let (file_metric, detections) = collect_file_observations(
         &source_file.display_path,
         &source_file.source,
+        parsed.as_ref(),
         is_test,
         options,
     );
 
-    let (source_file, parsed, parse_failure) =
-        if should_parse_for_plan(&source_file.path, options.execution) {
-            let (source_file, parsed) = parse_with_shared_cache(source_file, cache)?;
-            let failure = (parsed.is_none() && is_supported_structure_source(&source_file.path))
-                .then(|| ParseFailure {
-                    path: source_file.display_path.clone(),
-                    language: detected_language(&source_file.path)
-                        .unwrap_or_else(|| "unknown".into()),
-                    reason: ParseFailureReason::SyntaxError,
-                });
-            (source_file, parsed, failure)
-        } else {
-            (source_file, None, None)
-        };
-
-    let (functions, types) = if !options.execution.collect_raw_metrics {
-        parsed.as_ref().map_or_else(
-            || (Vec::new(), Vec::new()),
-            |parsed| extract_lightweight_outline(parsed, is_test, options.execution.codebase),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    // Always extract function/type outline identically regardless of `--metrics-output`.
+    let (functions, types) = parsed.as_ref().map_or_else(
+        || (Vec::new(), Vec::new()),
+        |parsed| extract_lightweight_outline(parsed, is_test, options.execution.codebase),
+    );
 
     Ok(ScannedFileOutcome::Analyzed {
         file_metric,
@@ -286,40 +270,6 @@ fn analyze_loaded_source_file(
         parsed,
         parse_failure,
     })
-}
-
-fn should_parse_for_plan(path: &Path, execution: ExecutionPlan) -> bool {
-    if !is_supported_structure_source(path) {
-        return false;
-    }
-    if execution.codebase || execution.collect_raw_metrics {
-        return true;
-    }
-    execution.dataflow
-        && matches!(
-            crate::lang::language_name_for_path(path),
-            Some("rust" | "javascript" | "typescript" | "tsx" | "python")
-        )
-}
-
-fn parse_with_shared_cache(
-    file: SourceFile,
-    cache: &Mutex<parse_cache::ParseCache>,
-) -> Result<(SourceFile, Option<ParsedSourceFile>)> {
-    let key = parse_cache::cache_key(&file);
-    let file = {
-        let guard = cache.lock().expect("parse cache mutex poisoned");
-        match guard.lookup(&key, file) {
-            Ok(hit) => return Ok(hit),
-            Err(miss) => miss,
-        }
-    };
-    let parsed = parse_source_file(file.clone())?;
-    {
-        let mut guard = cache.lock().expect("parse cache mutex poisoned");
-        guard.insert(key, Arc::clone(&file.source), parsed.clone());
-    }
-    Ok((file, parsed))
 }
 
 fn report_file_scan_progress(
@@ -369,6 +319,7 @@ impl SimilarFunctionProgress for ScanSimilarityProgress<'_> {
 fn collect_file_observations(
     display_path: &str,
     source: &str,
+    parsed: Option<&ParsedSourceFile>,
     is_test: bool,
     options: FileScanOptions,
 ) -> (FileRawMetric, Vec<DetectedEvidence>) {
@@ -383,7 +334,7 @@ fn collect_file_observations(
     };
     let mut detections = Vec::new();
 
-    if options.execution.codebase && line_count > options.max_file_lines {
+    if options.execution.wants(Rule::LargeFile) && line_count > options.max_file_lines {
         detections.push(DetectedEvidence::from(
             DetectedEvidenceInput::new(
                 Rule::LargeFile,
@@ -401,29 +352,80 @@ fn collect_file_observations(
         ));
     }
 
-    if options.execution.codebase {
-        for (index, line) in source.lines().enumerate() {
-            if has_debt_marker(line) {
-                detections.push(DetectedEvidence::from(
-                    DetectedEvidenceInput::new(
-                        Rule::DebtMarker,
-                        display_path,
-                        Some(index + 1),
-                        "technical-debt marker found",
-                        Vec::new(),
-                    )
-                    .with_file_subject(),
-                ));
-            }
+    if options.execution.wants(Rule::DebtMarker) {
+        for line in debt_marker_lines(display_path, source, parsed) {
+            detections.push(DetectedEvidence::from(
+                DetectedEvidenceInput::new(
+                    Rule::DebtMarker,
+                    display_path,
+                    Some(line),
+                    "technical-debt marker found",
+                    Vec::new(),
+                )
+                .with_file_subject(),
+            ));
         }
     }
 
     (file_metric, detections)
 }
 
+fn debt_marker_lines(
+    display_path: &str,
+    source: &str,
+    parsed: Option<&ParsedSourceFile>,
+) -> Vec<usize> {
+    let mut lines = BTreeSet::new();
+    if let Some(parsed) = parsed {
+        let parsed_source = parsed.file.source.as_ref();
+        for node in crate::lang::comments::collect_comment_nodes(&parsed.tree) {
+            let start_line = node.start_position().row + 1;
+            let text = &parsed_source[node.byte_range()];
+            for (offset, line_text) in text.lines().enumerate() {
+                if contains_debt_keyword(line_text) {
+                    lines.insert(start_line + offset);
+                }
+            }
+        }
+    } else {
+        let style = CommentStyle::for_path(display_path);
+        let mut block_closer: Option<&'static str> = None;
+        for (index, line) in source.lines().enumerate() {
+            let segments = extract_line_comment_segments(line, style, &mut block_closer);
+            if segments
+                .iter()
+                .any(|segment| contains_debt_keyword(segment))
+            {
+                lines.insert(index + 1);
+            }
+        }
+    }
+    lines.into_iter().collect()
+}
+
+fn contains_debt_keyword(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    for keyword in ["todo", "fixme"] {
+        let mut offset = 0;
+        while let Some(pos) = lower[offset..].find(keyword) {
+            let start = offset + pos;
+            let end = start + keyword.len();
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            offset = end;
+        }
+    }
+    false
+}
+
 fn scan_directories(
     directory_source_files: &BTreeMap<PathBuf, usize>,
     max_dir_files: usize,
+    emit_large_directory: bool,
     raw_metrics: &mut RawMetrics,
     detections: &mut Vec<DetectedEvidence>,
 ) {
@@ -432,7 +434,7 @@ fn scan_directories(
             path: display_path(directory),
             source_files: *file_count,
         });
-        if *file_count > max_dir_files {
+        if emit_large_directory && *file_count > max_dir_files {
             detections.push(DetectedEvidence::from(
                 DetectedEvidenceInput::new(
                     Rule::LargeDirectory,
@@ -452,22 +454,6 @@ fn scan_directories(
             ));
         }
     }
-}
-
-fn has_debt_marker(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let is_comment = trimmed.starts_with("//")
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with('*')
-        || trimmed.starts_with("<!--");
-
-    if !is_comment {
-        return false;
-    }
-
-    let normalized = trimmed.to_ascii_lowercase();
-    normalized.contains("todo") || normalized.contains("fixme")
 }
 
 fn pluralize(count: usize, noun: &str) -> String {
@@ -508,11 +494,12 @@ mod walk_tests {
                 dataflow: false,
                 materialize_flow_ir: false,
                 collect_raw_metrics: false,
+                parse_all_codebase: true,
                 selected_rules: [false; Rule::ALL.len()],
             },
         };
-        let first = scan_files_parallel(&root, &files, options).unwrap();
-        let second = scan_files_parallel(&root, &files, options).unwrap();
+        let first = scan_files_parallel(&files, options).unwrap();
+        let second = scan_files_parallel(&files, options).unwrap();
 
         let extract_names = |outcomes: Vec<ScannedFileOutcome>| {
             outcomes
@@ -539,5 +526,72 @@ mod walk_tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn debt_marker_catches_inline_comments_and_ignores_multiplication_and_strings() {
+        let rust_source = "\
+fn calc(width: usize, todo_count: usize) -> usize {
+    let label = \"// TODO: inside string\";
+    let x = width
+        * todo_count; // trailing note
+    let y = x + 1; // TODO: optimize
+    /*
+     * FIXME: check overflow
+     */
+    y + label.len()
+}
+";
+        let file = SourceFile::new("src/calc.rs", rust_source);
+        let parsed = parse_source_file(file.clone()).unwrap();
+        let lines = debt_marker_lines(&file.display_path, &file.source, parsed.as_ref());
+        assert_eq!(lines, vec![5, 7]);
+
+        let py_source = "msg = '# TODO not a comment'\nval = 2 * todo_weight  # FIXME: clamp\n";
+        let py_file = SourceFile::new("src/calc.py", py_source);
+        let py_parsed = parse_source_file(py_file.clone()).unwrap();
+        assert_eq!(
+            debt_marker_lines(&py_file.display_path, &py_file.source, py_parsed.as_ref()),
+            vec![2]
+        );
+
+        // Unparsed fallback (C file without Tree-sitter core adapter).
+        let c_source = "int f(int a, int todo_b) {\n  int x = a\n    * todo_b;\n  return x; // TODO: check\n}\n";
+        assert_eq!(debt_marker_lines("src/calc.c", c_source, None), vec![4]);
+    }
+
+    #[test]
+    fn skips_ast_parsing_and_debt_or_large_file_emission_when_unselected() {
+        let mut selected = [false; Rule::ALL.len()];
+        selected[Rule::LargeFile as usize] = true;
+        let plan = ExecutionPlan {
+            codebase: true,
+            dataflow: false,
+            materialize_flow_ir: false,
+            collect_raw_metrics: false,
+            parse_all_codebase: false,
+            selected_rules: selected,
+        };
+        assert!(!plan.should_parse_path(Path::new("src/app.rs")));
+
+        let source = SourceFile::new("src/big.rs", "// TODO: marker\nfn a() {}\nfn b() {}\n");
+        let outcome = analyze_loaded_source_file(
+            source,
+            FileScanOptions {
+                max_file_lines: 1,
+                execution: plan,
+            },
+        )
+        .unwrap();
+        match outcome {
+            ScannedFileOutcome::Analyzed {
+                parsed, detections, ..
+            } => {
+                assert!(parsed.is_none());
+                assert_eq!(detections.len(), 1);
+                assert_eq!(detections[0].kind, Rule::LargeFile);
+            }
+            _ => panic!("expected analyzed outcome"),
+        }
     }
 }

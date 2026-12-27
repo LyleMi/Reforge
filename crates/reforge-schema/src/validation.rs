@@ -3,30 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 
 use crate::{
-    ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW, ANALYSIS_UNITY, AnalysisCoverage, BaselineComparison,
-    BaselineEntry, BaselineState, CoverageLimitation, CoverageStatus, EntityRef, Evidence,
-    IDENTITY_SCHEME, Issue, IssueKind, Report, ReportProvenance, RuleExecution, Subject,
-    SuppressionSummary, canonical_path, content_fingerprint, issue_id,
+    AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CoverageLimitation,
+    CoverageStatus, EntityRef, Evidence, FlowWitness, IDENTITY_SCHEME, Issue,
+    REPORT_SCHEMA_VERSION, ReportProvenance, RuleActivation, Subject, SuppressionSummary,
+    canonical_path, content_fingerprint, issue_id,
 };
 
-pub(crate) fn coverage_is_downgraded(
-    current: &AnalysisCoverage,
-    previous: &AnalysisCoverage,
-) -> bool {
-    current.status.rank() < previous.status.rank()
-        || previous.languages.iter().any(|(language, before)| {
-            current
-                .languages
-                .get(language)
-                .is_none_or(|after| after.status.rank() < before.status.rank())
-        })
-        || previous.rules.iter().any(|(rule, before)| {
-            current
-                .rules
-                .get(rule)
-                .is_none_or(|after| after.status.rank() < before.status.rank())
-        })
-}
+mod comparison;
+pub(crate) use comparison::{comparison_entry, coverage_is_downgraded};
 
 pub(crate) fn validate_provenance(
     provenance: &ReportProvenance,
@@ -67,157 +51,11 @@ pub(crate) fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str
     Ok(())
 }
 
-pub(crate) fn comparison_entry(
-    current: &Report,
-    baseline: &Report,
-    issue: &Issue,
-    comparable_state: BaselineState,
-) -> BaselineEntry {
-    match comparison_unknown_reason(ComparisonInputs {
-        current,
-        baseline,
-        issue,
-    }) {
-        Some(reason) => BaselineEntry {
-            state: BaselineState::Unknown,
-            reason: Some(if issue.kind == IssueKind::Policy {
-                format!("policy_issue:{reason}")
-            } else {
-                reason
-            }),
-        },
-        None => BaselineEntry {
-            state: comparable_state,
-            reason: None,
-        },
-    }
-}
-
-struct ComparisonInputs<'a> {
-    current: &'a Report,
-    baseline: &'a Report,
-    issue: &'a Issue,
-}
-
-fn comparison_unknown_reason(input: ComparisonInputs<'_>) -> Option<String> {
-    if input.current.provenance.scope_digest != input.baseline.provenance.scope_digest {
-        return Some("scope_changed".into());
-    }
-    analysis_unknown_reason(&input)
-        .or_else(|| coverage_unknown_reason(&input))
-        .or_else(|| rule_unknown_reason(&input))
-}
-
-fn analysis_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    let (Some(current), Some(baseline)) = (
-        input.current.provenance.analyses.get(&input.issue.analysis),
-        input.baseline.provenance.analyses.get(&input.issue.analysis),
-    ) else {
-        return Some("analysis_not_evaluated".into());
-    };
-    if current.config_digest != baseline.config_digest {
-        return Some("analysis_config_changed".into());
-    }
-    if current.policy_digest != baseline.policy_digest {
-        return Some("analysis_policy_changed".into());
-    }
-    None
-}
-
-fn coverage_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    let current = input.current.coverage.get(&input.issue.analysis);
-    let baseline = input.baseline.coverage.get(&input.issue.analysis);
-    match (current, baseline) {
-        (Some(current), Some(baseline)) if !input.issue.evidence.is_empty()
-            && input.issue.evidence.iter().all(|evidence| {
-                match (current.rules.get(&evidence.rule), baseline.rules.get(&evidence.rule)) {
-                    (Some(now), Some(before)) => comparable_rule_coverage(now, before),
-                    _ => false,
-                }
-            }) => None,
-        (Some(current), Some(baseline))
-            if fully_observed(current)
-                && fully_observed(baseline)
-                && current.rules.keys().eq(baseline.rules.keys())
-                && current
-                    .rules
-                    .iter()
-                    .all(|(rule, now)| comparable_rule_coverage(now, &baseline.rules[rule])) =>
-        {
-            None
-        }
-        (Some(_), Some(_)) => Some("coverage_changed".into()),
-        _ => Some("analysis_not_evaluated".into()),
-    }
-}
-
-fn comparable_rule_coverage(current: &RuleExecution, baseline: &RuleExecution) -> bool {
-    current.status == baseline.status
-        && current.enabled_source == baseline.enabled_source
-        && current.maturity == baseline.maturity
-        && match current.status {
-            CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-                current.limitations.is_empty() && baseline.limitations.is_empty()
-            }
-            CoverageStatus::Partial => {
-                only_unsupported_language_limitations(&current.limitations)
-                    && only_unsupported_language_limitations(&baseline.limitations)
-                    && current.limitations == baseline.limitations
-            }
-            _ => false,
-        }
-}
-
-fn only_unsupported_language_limitations(limitations: &[CoverageLimitation]) -> bool {
-    !limitations.is_empty()
-        && limitations
-            .iter()
-            .all(|limitation| limitation.code == "unsupported_language")
-}
-
-// Inventory and observation counts naturally change when code is added or
-// removed. They are measurements, not changes in the configured scan scope.
-fn fully_observed(coverage: &AnalysisCoverage) -> bool {
-    coverage.status == CoverageStatus::Observed
-        && coverage.limitations.is_empty()
-        && coverage.languages.values().all(|language| {
-            language.status == CoverageStatus::Observed && language.limitations.is_empty()
-        })
-        && coverage.rules.values().all(|rule| {
-            matches!(rule.status, CoverageStatus::Observed | CoverageStatus::NotApplicable)
-                && rule.limitations.is_empty()
-        })
-}
-
-fn rule_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    for rule in input
-        .issue
-        .evidence
-        .iter()
-        .map(|evidence| evidence.rule.as_str())
-        .collect::<BTreeSet<_>>()
-    {
-        let (Some(current_rule), Some(baseline_rule)) = (
-            input.current.provenance.rules.get(rule),
-            input.baseline.provenance.rules.get(rule),
-        ) else {
-            return Some(format!("rule_not_evaluated:{rule}"));
-        };
-        if current_rule.semantic_version != baseline_rule.semantic_version {
-            return Some(format!("rule_semantics_changed:{rule}"));
-        }
-        if current_rule.evaluation_digest != baseline_rule.evaluation_digest {
-            return Some(format!("rule_evaluation_changed:{rule}"));
-        }
-    }
-    None
-}
-
 pub(crate) fn validate_coverage(
     coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>,
 ) -> Result<()> {
     for (analysis, coverage) in coverage_by_analysis {
-        validate_analysis_name(analysis)?;
+        validate_analysis_name("coverage analysis", analysis)?;
         if coverage.status == CoverageStatus::Observed && !coverage.limitations.is_empty() {
             bail!(
                 "coverage for analysis `{analysis}` cannot be observed with non-empty limitations"
@@ -241,6 +79,11 @@ pub(crate) fn validate_suppression(suppression: &SuppressionSummary) -> Result<(
             "suppression summary evidence_count ({}) does not match sum of by_rule ({total})",
             suppression.evidence_count
         );
+    }
+    for unused in &suppression.unused_config_suppressions {
+        if unused.trim().is_empty() {
+            bail!("unused_config_suppressions entries must not be empty");
+        }
     }
     Ok(())
 }
@@ -268,8 +111,10 @@ pub(crate) fn validate_baseline_comparison(
 }
 
 fn validate_baseline_entry(id: &str, entry: &BaselineEntry, is_present: bool) -> Result<()> {
-    if !id.starts_with("ri7-") {
-        bail!("baseline comparison entry `{id}` is not a schema 27 issue ID");
+    if !is_valid_prefixed_hex_id(id, "ri7") {
+        bail!(
+            "baseline comparison entry `{id}` is not a valid schema {REPORT_SCHEMA_VERSION} issue ID"
+        );
     }
     if is_present && entry.state == BaselineState::Absent {
         bail!("present issue {id} cannot have baseline state `absent`");
@@ -300,17 +145,6 @@ fn validate_baseline_reason(id: &str, entry: &BaselineEntry) -> Result<()> {
     Ok(())
 }
 
-fn validate_analysis_name(analysis: &str) -> Result<()> {
-    if matches!(
-        analysis,
-        ANALYSIS_CODEBASE | ANALYSIS_DATAFLOW | ANALYSIS_UNITY
-    ) {
-        Ok(())
-    } else {
-        bail!("unknown analysis `{analysis}` in coverage")
-    }
-}
-
 fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
     for (language_name, language) in &coverage.languages {
         if language.status == CoverageStatus::Observed && !language.limitations.is_empty() {
@@ -337,15 +171,6 @@ fn validate_rule_coverage(coverage: &AnalysisCoverage) -> Result<()> {
         validate_namespace("coverage rule", rule)?;
         if execution.status == CoverageStatus::Observed && !execution.limitations.is_empty() {
             bail!("rule coverage for `{rule}` cannot be observed with non-empty limitations");
-        }
-        if !matches!(
-            execution.maturity.as_str(),
-            "experimental" | "preview" | "stable"
-        ) {
-            bail!(
-                "coverage rule `{rule}` has unknown maturity `{}`",
-                execution.maturity
-            );
         }
         for observation in &execution.observations {
             validate_code("coverage observation name", &observation.name)?;
@@ -378,14 +203,14 @@ pub(crate) fn validate_issues(
     let mut issue_ids = BTreeSet::new();
     let mut evidence_ids = BTreeSet::new();
     for issue in issues {
-        if !coverage_by_analysis.contains_key(&issue.analysis) {
+        let Some(analysis_coverage) = coverage_by_analysis.get(&issue.analysis) else {
             bail!(
                 "issue {} names analysis `{}` which is absent from coverage",
                 issue.id,
                 issue.analysis
             );
-        }
-        validate_issue(issue, &mut evidence_ids)?;
+        };
+        validate_issue(issue, analysis_coverage, &mut evidence_ids)?;
         if !issue_ids.insert(&issue.id) {
             bail!("duplicate issue ID {}", issue.id);
         }
@@ -393,10 +218,20 @@ pub(crate) fn validate_issues(
     Ok(())
 }
 
-fn validate_issue(issue: &Issue, evidence_ids: &mut BTreeSet<String>) -> Result<()> {
-    validate_code("issue analysis", &issue.analysis)?;
+fn validate_issue(
+    issue: &Issue,
+    analysis_coverage: &AnalysisCoverage,
+    evidence_ids: &mut BTreeSet<String>,
+) -> Result<()> {
+    validate_analysis_name("issue analysis", &issue.analysis)?;
     validate_namespace("issue family", &issue.family)?;
     validate_subject(&issue.subject)?;
+    if !is_valid_prefixed_hex_id(&issue.id, "ri7") {
+        bail!(
+            "issue `{}` is not a valid schema {REPORT_SCHEMA_VERSION} issue ID",
+            issue.id
+        );
+    }
     if issue.id != issue_id(&issue.family, &issue.subject) {
         bail!("issue {} has an invalid stable ID", issue.id);
     }
@@ -407,7 +242,7 @@ fn validate_issue(issue: &Issue, evidence_ids: &mut BTreeSet<String>) -> Result<
         bail!("issue {} has no evidence", issue.id);
     }
     for evidence in &issue.evidence {
-        validate_issue_evidence(issue, evidence, evidence_ids)?;
+        validate_issue_evidence(issue, analysis_coverage, evidence, evidence_ids)?;
     }
     Ok(())
 }
@@ -437,12 +272,7 @@ fn validate_entity(entity: &EntityRef, symbol_required: bool) -> Result<()> {
     if entity.key.trim().is_empty() {
         bail!("subject entity key must not be empty");
     }
-    if entity.path.trim().is_empty() {
-        bail!("subject entity path must not be empty");
-    }
-    if canonical_path(&entity.path) != entity.path {
-        bail!("subject entity path must be canonical: `{}`", entity.path);
-    }
+    validate_path("subject entity path", &entity.path)?;
     if symbol_required
         && entity
             .symbol
@@ -454,24 +284,64 @@ fn validate_entity(entity: &EntityRef, symbol_required: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_path(label: &str, path: &str) -> Result<()> {
+    if path.trim().is_empty() {
+        bail!("{label} must not be empty");
+    }
+    if path.chars().any(char::is_control) {
+        bail!("{label} must not contain control characters: `{path}`");
+    }
+    if canonical_path(path) != path {
+        bail!("{label} must be canonical: `{path}`");
+    }
+    Ok(())
+}
+
 fn validate_issue_evidence(
     issue: &Issue,
+    analysis_coverage: &AnalysisCoverage,
     evidence: &Evidence,
     evidence_ids: &mut BTreeSet<String>,
 ) -> Result<()> {
     validate_namespace("evidence rule", &evidence.rule)?;
-    if !evidence.id.starts_with("re7-") {
-        bail!("evidence {} is not a schema 27 evidence ID", evidence.id);
-    }
-    if issue.analysis != rule_analysis(&evidence.rule)? {
+    if !is_valid_prefixed_hex_id(&evidence.id, "re7") {
         bail!(
-            "evidence {} belongs to a different analysis than issue {}",
+            "evidence `{}` is not a valid schema {REPORT_SCHEMA_VERSION} evidence ID",
+            evidence.id
+        );
+    }
+    let Some(rule_execution) = analysis_coverage.rules.get(&evidence.rule) else {
+        bail!(
+            "evidence {} names rule `{}` which is absent from coverage for analysis `{}`",
             evidence.id,
-            issue.id
+            evidence.rule,
+            issue.analysis
+        );
+    };
+    if rule_execution.enabled_source == RuleActivation::Disabled {
+        bail!(
+            "evidence {} names rule `{}` which is disabled in coverage for analysis `{}`",
+            evidence.id,
+            evidence.rule,
+            issue.analysis
+        );
+    }
+    if rule_execution.status == CoverageStatus::Unsupported {
+        bail!(
+            "evidence {} names rule `{}` which has unsupported coverage in analysis `{}`",
+            evidence.id,
+            evidence.rule,
+            issue.analysis
         );
     }
     if !evidence_ids.insert(evidence.id.clone()) {
         bail!("duplicate evidence ID {}", evidence.id);
+    }
+    for location in &evidence.locations {
+        validate_path("evidence location path", &location.path)?;
+    }
+    if let Some(witness) = &evidence.witness {
+        validate_witness(witness)?;
     }
     for measurement in &evidence.measurements {
         if !measurement.value.is_finite() {
@@ -494,10 +364,47 @@ fn validate_issue_evidence(
     Ok(())
 }
 
+fn validate_witness(witness: &FlowWitness) -> Result<()> {
+    validate_path("flow witness source path", &witness.source.path)?;
+    validate_path("flow witness sink path", &witness.sink.path)?;
+    for step in &witness.ordered_steps {
+        validate_path("flow witness step path", &step.path)?;
+    }
+    Ok(())
+}
+
+fn is_valid_prefixed_hex_id(value: &str, prefix: &str) -> bool {
+    value
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|hex| {
+            hex.len() == 20
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+fn is_safe_identifier_segment(segment: &str) -> bool {
+    let mut bytes = segment.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn validate_analysis_name(label: &str, value: &str) -> Result<()> {
+    if value.is_empty() || !value.split('.').all(is_safe_identifier_segment) {
+        bail!(
+            "{label} `{value}` must be a safe dotted identifier (for example codebase or acme.security)"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_namespace(label: &str, value: &str) -> Result<()> {
-    if value.split_once('.').is_none_or(|(namespace, name)| {
-        namespace.is_empty() || name.is_empty() || value.chars().any(char::is_whitespace)
-    }) {
+    if !value.contains('.') || !value.split('.').all(is_safe_identifier_segment) {
         bail!("{label} `{value}` must be namespaced (for example reforge.codebase.large_file)");
     }
     Ok(())
@@ -512,16 +419,4 @@ fn validate_code(label: &str, value: &str) -> Result<()> {
         bail!("{label} `{value}` must use lowercase snake_case");
     }
     Ok(())
-}
-
-fn rule_analysis(rule: &str) -> Result<&'static str> {
-    if rule.starts_with("reforge.codebase.") {
-        Ok(ANALYSIS_CODEBASE)
-    } else if rule.starts_with("reforge.dataflow.") {
-        Ok(ANALYSIS_DATAFLOW)
-    } else if rule.starts_with("reforge.unity.") {
-        Ok(ANALYSIS_UNITY)
-    } else {
-        bail!("evidence rule `{rule}` has an unknown producer namespace")
-    }
 }

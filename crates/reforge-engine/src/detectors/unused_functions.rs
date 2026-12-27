@@ -3,13 +3,13 @@ use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use anyhow::Result;
 
+use crate::detectors::similarity::ParsedSourceFile;
 #[cfg(test)]
 use crate::detectors::similarity::{SourceFile, parse_source_files};
-use crate::detectors::similarity::ParsedSourceFile;
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::LanguageFamily;
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule};
-use crate::scan::asmdef::is_test_source;
+use crate::index::is_test_path;
 
 mod extract;
 use extract::{
@@ -42,7 +42,7 @@ pub(crate) fn scan_parsed_unused_functions(
             source: &file.file.source,
             file_index,
             family: file.family,
-            collect_candidates: options.include_tests || !is_test_source(&file.file.path),
+            collect_candidates: options.include_tests || !is_test_path(&file.file.path),
         };
         collect_unused_function_inputs(
             file.tree.root_node(),

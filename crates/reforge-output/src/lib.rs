@@ -3,15 +3,14 @@ use std::path::Path;
 
 use anyhow::Result;
 use reforge_schema::Report;
+pub use reforge_schema::{load_report, load_report_str};
 
 mod html;
 mod human;
-mod loading;
 mod sarif;
 
 use html::write_html;
 use human::write_human;
-pub use loading::{ensure_schema_27, load_report};
 use sarif::sarif;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +18,6 @@ pub enum OutputFormat {
     Human,
     Html,
     Json,
-    Yaml,
     Sarif,
 }
 
@@ -33,7 +31,6 @@ impl OutputFormat {
                 .as_deref()
             {
                 Some("json") => Self::Json,
-                Some("yaml" | "yml") => Self::Yaml,
                 Some("html" | "htm") => Self::Html,
                 Some("sarif") => Self::Sarif,
                 _ => Self::Human,
@@ -46,7 +43,6 @@ pub fn write_report(mut writer: impl Write, report: &Report, format: OutputForma
     report.validate()?;
     match format {
         OutputFormat::Json => serde_json::to_writer_pretty(&mut writer, report)?,
-        OutputFormat::Yaml => serde_yaml::to_writer(&mut writer, report)?,
         OutputFormat::Human => write_human(&mut writer, report)?,
         OutputFormat::Sarif => serde_json::to_writer_pretty(&mut writer, &sarif(report))?,
         OutputFormat::Html => write_html(&mut writer, report)?,

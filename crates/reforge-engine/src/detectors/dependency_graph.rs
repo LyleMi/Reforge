@@ -183,7 +183,7 @@ fn dependency_hub_detections(graph: &DependencyGraph) -> Vec<DetectedEvidence> {
     graph
         .nodes
         .values()
-        .filter(|node| !is_rust_module_root_node(node))
+        .filter(|node| !is_module_root_node(node))
         .filter_map(|node| dependency_hub_detection(graph, node, &context))
         .collect()
 }
@@ -195,17 +195,49 @@ fn is_rust_composition_root(path: &str) -> bool {
     )
 }
 
-fn is_rust_module_root_node(node: &GraphNode) -> bool {
+fn is_js_py_index_file(path: &str) -> bool {
+    matches!(
+        Path::new(path).file_name().and_then(|name| name.to_str()),
+        Some(
+            "__init__.py"
+                | "index.js"
+                | "index.jsx"
+                | "index.mjs"
+                | "index.cjs"
+                | "index.ts"
+                | "index.tsx"
+                | "index.mts"
+                | "index.cts"
+        )
+    )
+}
+
+fn is_module_root_node(node: &GraphNode) -> bool {
     if is_rust_composition_root(&node.path) {
         return true;
     }
-    let Some(stem) = node.path.strip_suffix(".rs") else {
-        return false;
-    };
-    let child_prefix = format!("{stem}/");
-    node.edges
-        .iter()
-        .any(|target| target.starts_with(&child_prefix))
+    if let Some(stem) = node.path.strip_suffix(".rs") {
+        let child_prefix = format!("{stem}/");
+        return node
+            .edges
+            .iter()
+            .any(|target| target.starts_with(&child_prefix));
+    }
+    if is_js_py_index_file(&node.path) {
+        let dir_prefix = node
+            .path
+            .rsplit_once('/')
+            .map(|(dir, _)| format!("{dir}/"))
+            .unwrap_or_default();
+        return if dir_prefix.is_empty() {
+            !node.edges.is_empty()
+        } else {
+            node.edges
+                .iter()
+                .any(|target| target.starts_with(&dir_prefix))
+        };
+    }
+    false
 }
 
 struct HubContext {
@@ -387,3 +419,67 @@ fn dependency_hub_message(
 #[cfg(test)]
 #[path = "../dependency_graph_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod module_root_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    fn source(path: &str, contents: &str) -> SourceFile {
+        SourceFile {
+            path: PathBuf::from(path),
+            display_path: path.replace('\\', "/"),
+            source: Arc::from(contents),
+        }
+    }
+
+    #[test]
+    fn ignores_python_init_py_and_js_ts_index_module_roots_as_dependency_hubs() {
+        let mut py_sources = vec![source(
+            "project/pkg/__init__.py",
+            "from . import a, b, c, d, e, f\n",
+        )];
+        for name in ["a", "b", "c", "d", "e", "f", "quiet"] {
+            py_sources.push(source(&format!("project/pkg/{name}.py"), "VALUE = 1\n"));
+        }
+        let py_scan = scan_dependency_graph_report(&py_sources, Path::new("project"));
+        assert_eq!(py_scan.snapshot.edges.len(), 6, "{:#?}", py_scan.snapshot);
+        assert!(
+            py_scan
+                .detections
+                .iter()
+                .all(|d| d.kind != Rule::DependencyHub),
+            "Python __init__.py package root must not be flagged as DependencyHub: {:#?}",
+            py_scan.detections
+        );
+
+        for index_name in ["index.js", "index.ts", "index.tsx"] {
+            let mut js_sources = vec![source(
+                &format!("project/src/ui/{index_name}"),
+                "export * from './a';\nexport * from './b';\nexport * from './c';\nexport * from './d';\nexport * from './e';\nexport * from './f';\n",
+            )];
+            for name in ["a", "b", "c", "d", "e", "f", "quiet"] {
+                js_sources.push(source(
+                    &format!("project/src/ui/{name}.ts"),
+                    "export const value = 1;\n",
+                ));
+            }
+            let js_scan = scan_dependency_graph_report(&js_sources, Path::new("project"));
+            assert_eq!(
+                js_scan.snapshot.edges.len(),
+                6,
+                "{index_name}: {:#?}",
+                js_scan.snapshot
+            );
+            assert!(
+                js_scan
+                    .detections
+                    .iter()
+                    .all(|d| d.kind != Rule::DependencyHub),
+                "JS/TS {index_name} barrel root must not be flagged as DependencyHub: {:#?}",
+                js_scan.detections
+            );
+        }
+    }
+}

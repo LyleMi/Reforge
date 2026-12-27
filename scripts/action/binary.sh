@@ -1,6 +1,41 @@
 #!/usr/bin/env bash
 # Binary resolution, SHA-256 verification, and extraction for Reforge GitHub Action.
 
+should_send_github_token() {
+    local uri="$1"
+    local scheme rest authority host
+    case "$uri" in
+        https://*) scheme="https"; rest="${uri#https://}" ;;
+        http://*) scheme="http"; rest="${uri#http://}" ;;
+        *) return 1 ;;
+    esac
+    authority="${rest%%/*}"
+    authority="${authority%%\?*}"
+    authority="${authority%%#*}"
+    case "$authority" in
+        *@*) return 1 ;;
+    esac
+    case "$authority" in
+        \[::1\]|\[::1\]:*)
+            return 0
+            ;;
+    esac
+    host="${authority%%:*}"
+    host="$(to_lower "$host")"
+    case "$host" in
+        github.com)
+            [ "$scheme" = "https" ]
+            return $?
+            ;;
+        localhost|127.0.0.1)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 resolve_local_binary() {
     local candidate="$1"
     [ -f "$candidate" ] || die "binary-path does not exist: $candidate"
@@ -23,7 +58,7 @@ resolve_release_tag() {
         else
             local latest_uri latest_url
             latest_uri="${REFORGE_LATEST_URL:-https://github.com/${repository}/releases/latest}"
-            if [ -n "${GITHUB_TOKEN:-}" ]; then
+            if [ -n "${GITHUB_TOKEN:-}" ] && should_send_github_token "$latest_uri"; then
                 latest_url="$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" -o /dev/null -w '%{url_effective}' "$latest_uri")" \
                     || die "Failed to resolve latest release tag for ${repository}"
             else
@@ -36,7 +71,7 @@ resolve_release_tag() {
         fi
     fi
     if ! printf '%s' "$tag" | grep -Eq '^v[0-9][0-9A-Za-z._-]*$'; then
-        die "Invalid release tag '$tag' (expected format like 'v0.4.0')"
+        die "Invalid release tag '$tag' (expected format like 'v0.5.0')"
     fi
     printf '%s' "$tag"
 }
@@ -55,9 +90,6 @@ detect_release_asset() {
         arm64|aarch64) architecture="aarch64" ;;
         *) die "Unsupported CPU architecture: $arch_name" ;;
     esac
-    if [ "$platform" = "linux" ] && [ "$architecture" != "x86_64" ]; then
-        die "Linux releases currently support x86_64 only (detected: $arch_name)"
-    fi
     printf 'reforge-%s-%s.tar.gz' "$platform" "$architecture"
 }
 

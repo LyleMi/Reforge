@@ -80,15 +80,27 @@ impl UseWalker<'_> {
             (None, Some(path)) => Some(path.to_owned()),
             (None, None) => None,
         };
-        if let Some(raw_prefix) = combined
-            && is_local_rust_prefix(&raw_prefix)
-        {
-            let target_module = canonical_path(&raw_prefix, self.module);
+        let Some(raw_prefix) = combined else {
+            self.graph
+                .unresolved_in_module("rust", self.module, "unsupported glob Rust import");
+            return;
+        };
+        let stripped = raw_prefix.strip_prefix("::").unwrap_or(&raw_prefix);
+        if is_local_rust_prefix(stripped) {
+            let target_module = canonical_path(stripped, self.module);
             self.rust_index
                 .glob_imports
                 .entry(resolution_key(self.context.crate_key, self.module))
                 .or_default()
                 .push(target_module);
+        } else if let Some(crate_head) = stripped.split("::").next()
+            && self.rust_index.workspace_crates.contains_key(crate_head)
+        {
+            self.rust_index
+                .raw_glob_imports
+                .entry(resolution_key(self.context.crate_key, self.module))
+                .or_default()
+                .push(stripped.to_owned());
         } else {
             self.graph
                 .unresolved_in_module("rust", self.module, "unsupported glob Rust import");
@@ -139,10 +151,19 @@ impl UseWalker<'_> {
     }
 
     fn record_import(&mut self, alias: &str, full_path: &str) {
+        let stripped = full_path.strip_prefix("::").unwrap_or(full_path);
+        let module_key = resolution_key(self.context.crate_key, self.module);
+        if !is_local_rust_prefix(stripped) {
+            self.rust_index
+                .raw_imports
+                .entry(module_key.clone())
+                .or_default()
+                .insert(alias.to_owned(), stripped.to_owned());
+        }
         let target = canonical_path(full_path, self.module);
         self.graph
             .imports
-            .entry(resolution_key(self.context.crate_key, self.module))
+            .entry(module_key)
             .or_default()
             .insert(alias.to_owned(), target);
     }

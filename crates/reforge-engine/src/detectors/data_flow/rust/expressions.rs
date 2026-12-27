@@ -18,7 +18,7 @@ impl FunctionAnalyzer<'_> {
                 .or_else(|| expression.named_child(0))
                 .map(|child| self.eval_expr(child))
                 .unwrap_or_default(),
-            "parenthesized_expression" | "try_expression" => expression
+            "parenthesized_expression" | "try_expression" | "await_expression" => expression
                 .named_child(0)
                 .map(|child| self.eval_expr(child))
                 .unwrap_or_default(),
@@ -37,8 +37,9 @@ impl FunctionAnalyzer<'_> {
                 self.process_assignment(expression);
                 Vec::new()
             }
-            "if_expression" | "match_expression" | "loop_expression" | "while_expression"
-            | "for_expression" => {
+            "if_expression" => self.process_if(expression),
+            "match_expression" => self.process_match(expression),
+            "loop_expression" | "while_expression" | "for_expression" => {
                 if contains_binding_use(expression, self.file, &self.scopes) {
                     self.unresolved("unsupported Rust control-flow value merge");
                 }
@@ -46,19 +47,9 @@ impl FunctionAnalyzer<'_> {
                 Vec::new()
             }
             "block" => self.process_block(expression, false),
-            "closure_expression" => {
-                self.unresolved("unsupported Rust closure flow");
-                Vec::new()
-            }
-            "await_expression" => {
-                self.unresolved("unsupported Rust async flow");
-                Vec::new()
-            }
+            "closure_expression" => self.eval_standalone_closure(expression),
             "field_expression" => self.eval_field(expression, FlowEdgeKind::FieldRead),
-            "macro_invocation" => {
-                self.unresolved("unsupported Rust macro flow");
-                Vec::new()
-            }
+            "macro_invocation" => self.eval_macro(expression),
             kind if is_literal(kind) => Vec::new(),
             _ => {
                 if contains_binding_use(expression, self.file, &self.scopes) {
@@ -70,6 +61,35 @@ impl FunctionAnalyzer<'_> {
                 Vec::new()
             }
         }
+    }
+
+    fn eval_standalone_closure(&mut self, closure: Node<'_>) -> Vec<NodeId> {
+        let param_count = closure
+            .child_by_field_name("parameters")
+            .map(|params| {
+                let mut cursor = params.walk();
+                params.named_children(&mut cursor).count()
+            })
+            .unwrap_or(0);
+        if param_count == 0 {
+            return super::closures::eval_closure_with_args(self, closure, &[], &[]);
+        }
+        // Still evaluate the body so captured outer bindings flow into any inner calls,
+        // while honestly noting that unbound closure parameters are unsupported.
+        super::closures::eval_closure_with_args(self, closure, &[], &[]);
+        self.unresolved("unsupported Rust closure flow");
+        Vec::new()
+    }
+
+    fn eval_macro(&mut self, expression: Node<'_>) -> Vec<NodeId> {
+        let macro_name = expression
+            .child_by_field_name("macro")
+            .and_then(|node| text(node, self.file))
+            .unwrap_or_default();
+        if !is_non_flowing_macro(&macro_name) {
+            self.unresolved("unsupported Rust macro flow");
+        }
+        Vec::new()
     }
 
     fn eval_collection_construction(&mut self, expression: Node<'_>) -> Vec<NodeId> {
@@ -222,4 +242,25 @@ impl FunctionAnalyzer<'_> {
         );
         vec![node]
     }
+}
+
+fn is_non_flowing_macro(macro_name: &str) -> bool {
+    let short_name = macro_name.rsplit("::").next().unwrap_or(macro_name);
+    matches!(
+        short_name,
+        "unreachable"
+            | "todo"
+            | "unimplemented"
+            | "cfg"
+            | "file"
+            | "line"
+            | "column"
+            | "module_path"
+            | "include_str"
+            | "include_bytes"
+            | "env"
+            | "option_env"
+            | "concat"
+            | "stringify"
+    )
 }

@@ -1,5 +1,6 @@
 import { t, type Locale } from "./locale";
 import type { Issue, Report, Subject } from "./reportTypes";
+export type { Report } from "./reportTypes";
 
 export {
   REPORT_SCHEMA_VERSION,

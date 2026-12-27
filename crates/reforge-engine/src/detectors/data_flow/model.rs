@@ -33,6 +33,7 @@ pub(super) struct FlowEdge {
 pub(super) struct FunctionRecord {
     pub symbol: String,
     pub public: bool,
+    pub default_export: bool,
     pub owner: Option<usize>,
     pub crate_key: String,
     pub module: String,
@@ -41,7 +42,23 @@ pub(super) struct FunctionRecord {
     pub parameter_nodes: Vec<NodeId>,
     pub parameter_groups: Vec<Vec<NodeId>>,
     pub parameter_groups_exact: Vec<bool>,
+    pub min_arity: usize,
+    pub variadic: bool,
     pub return_node: NodeId,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ExternalCallSite {
+    pub language: String,
+    pub target: String,
+    pub raw_target: String,
+    pub argument_nodes: Vec<NodeId>,
+    pub caller_path: String,
+    pub stable_path: String,
+    pub caller_module: String,
+    pub caller_function: String,
+    pub line: usize,
+    pub call_ordinal: usize,
 }
 
 pub(super) struct WitnessInput<'a> {
@@ -70,6 +87,7 @@ pub(super) struct FlowGraph {
     pub functions: Vec<FunctionRecord>,
     pub functions_by_symbol: BTreeMap<String, Vec<usize>>,
     pub imports: BTreeMap<String, BTreeMap<String, String>>,
+    pub external_calls: Vec<ExternalCallSite>,
     pub unresolved_reasons: BTreeMap<String, usize>,
     pub unresolved_by_language: BTreeMap<String, usize>,
     pub unresolved_by_function: BTreeMap<String, usize>,

@@ -1,7 +1,6 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[repr(usize)]
 pub enum MetricId {
     #[serde(rename = "file.loc")]
     FileLoc,
@@ -9,8 +8,6 @@ pub enum MetricId {
     FileImports,
     #[serde(rename = "file.public_items")]
     FilePublicItems,
-    #[serde(rename = "file.is_test")]
-    FileIsTest,
     #[serde(rename = "directory.source_files")]
     DirectorySourceFiles,
     #[serde(rename = "function.loc")]
@@ -21,24 +18,10 @@ pub enum MetricId {
     FunctionNestingDepth,
     #[serde(rename = "function.parameter_count")]
     FunctionParameterCount,
-    #[serde(rename = "function.is_test")]
-    FunctionIsTest,
     #[serde(rename = "type.loc")]
     TypeLoc,
     #[serde(rename = "type.member_count")]
     TypeMemberCount,
-    #[serde(rename = "type.is_test")]
-    TypeIsTest,
-    #[serde(rename = "churn.commits_touched")]
-    ChurnCommitsTouched,
-    #[serde(rename = "churn.lines_added")]
-    ChurnLinesAdded,
-    #[serde(rename = "churn.lines_deleted")]
-    ChurnLinesDeleted,
-    #[serde(rename = "churn.authors_count")]
-    ChurnAuthorsCount,
-    #[serde(rename = "churn.recent_weighted_churn")]
-    ChurnRecentWeighted,
     #[serde(rename = "group.size")]
     GroupSize,
     #[serde(rename = "file.function_count")]
@@ -73,14 +56,6 @@ pub enum MetricId {
     DependencyTransitiveFanIn,
     #[serde(rename = "function.references")]
     FunctionReferences,
-    #[serde(rename = "documentation.missing_user_topics")]
-    DocumentationMissingUserTopics,
-    #[serde(rename = "documentation.risk")]
-    DocumentationRisk,
-    #[serde(rename = "documentation.missing_cli_flags")]
-    DocumentationMissingCliFlags,
-    #[serde(rename = "documentation.missing_schema_fields")]
-    DocumentationMissingSchemaFields,
     #[serde(rename = "flow.module_hops")]
     FlowModuleHops,
     #[serde(rename = "flow.call_edges")]
@@ -109,66 +84,106 @@ pub enum MetricId {
 
 impl MetricId {
     pub const fn as_str(self) -> &'static str {
-        METRIC_IDS[self as usize]
+        match self {
+            Self::FileLoc => "file.loc",
+            Self::FileImports => "file.imports",
+            Self::FilePublicItems => "file.public_items",
+            Self::DirectorySourceFiles => "directory.source_files",
+            Self::FunctionLoc => "function.loc",
+            Self::FunctionComplexity => "function.complexity",
+            Self::FunctionNestingDepth => "function.nesting_depth",
+            Self::FunctionParameterCount => "function.parameter_count",
+            Self::TypeLoc => "type.loc",
+            Self::TypeMemberCount => "type.member_count",
+            Self::GroupSize => "group.size",
+            Self::FileFunctionCount => "file.function_count",
+            Self::FileFunctionsPerHundredLines => "file.functions_per_100_lines",
+            Self::FileSmallFunctionRatio => "file.small_function_ratio",
+            Self::FileModuleFunctionCount => "file.module_function_count",
+            Self::FileResponsibilityClusterCount => "file.responsibility_cluster_count",
+            Self::FileClusteredFunctionPercent => "file.clustered_function_percent",
+            Self::DependencyCycleFiles => "dependency.cycle_files",
+            Self::DependencyCycleEdges => "dependency.cycle_edges",
+            Self::DependencyCycleDensityPercent => "dependency.cycle_density_percent",
+            Self::DependencyDepth => "dependency.depth",
+            Self::DependencyInstabilityPercent => "dependency.instability_percent",
+            Self::DependencyFanOut => "dependency.fan_out",
+            Self::DependencyFanIn => "dependency.fan_in",
+            Self::DependencyTransitiveFanOut => "dependency.transitive_fan_out",
+            Self::DependencyTransitiveFanIn => "dependency.transitive_fan_in",
+            Self::FunctionReferences => "function.references",
+            Self::FlowModuleHops => "flow.module_hops",
+            Self::FlowCallEdges => "flow.call_edges",
+            Self::FlowPathSteps => "flow.path_steps",
+            Self::FlowUnresolvedEdges => "flow.unresolved_edges",
+            Self::FlowPolicyConformingPaths => "flow.policy_conforming_paths",
+            Self::FlowPolicyBypassPaths => "flow.policy_bypass_paths",
+            Self::FlowFunctionHops => "flow.function_hops",
+            Self::FlowRelayRatioPercent => "flow.relay_ratio_percent",
+            Self::FlowSinkCount => "flow.sink_count",
+            Self::FlowBranchCount => "flow.branch_count",
+            Self::FlowModuleCount => "flow.module_count",
+            Self::FlowMaxPathSteps => "flow.max_path_steps",
+        }
     }
 }
-
-const METRIC_IDS: [&str; 51] = [
-    "file.loc",
-    "file.imports",
-    "file.public_items",
-    "file.is_test",
-    "directory.source_files",
-    "function.loc",
-    "function.complexity",
-    "function.nesting_depth",
-    "function.parameter_count",
-    "function.is_test",
-    "type.loc",
-    "type.member_count",
-    "type.is_test",
-    "churn.commits_touched",
-    "churn.lines_added",
-    "churn.lines_deleted",
-    "churn.authors_count",
-    "churn.recent_weighted_churn",
-    "group.size",
-    "file.function_count",
-    "file.functions_per_100_lines",
-    "file.small_function_ratio",
-    "file.module_function_count",
-    "file.responsibility_cluster_count",
-    "file.clustered_function_percent",
-    "dependency.cycle_files",
-    "dependency.cycle_edges",
-    "dependency.cycle_density_percent",
-    "dependency.depth",
-    "dependency.instability_percent",
-    "dependency.fan_out",
-    "dependency.fan_in",
-    "dependency.transitive_fan_out",
-    "dependency.transitive_fan_in",
-    "function.references",
-    "documentation.missing_user_topics",
-    "documentation.risk",
-    "documentation.missing_cli_flags",
-    "documentation.missing_schema_fields",
-    "flow.module_hops",
-    "flow.call_edges",
-    "flow.path_steps",
-    "flow.unresolved_edges",
-    "flow.policy_conforming_paths",
-    "flow.policy_bypass_paths",
-    "flow.function_hops",
-    "flow.relay_ratio_percent",
-    "flow.sink_count",
-    "flow.branch_count",
-    "flow.module_count",
-    "flow.max_path_steps",
-];
 
 impl std::fmt::Display for MetricId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metric_id_as_str_matches_serde_renames() {
+        let all = [
+            MetricId::FileLoc,
+            MetricId::FileImports,
+            MetricId::FilePublicItems,
+            MetricId::DirectorySourceFiles,
+            MetricId::FunctionLoc,
+            MetricId::FunctionComplexity,
+            MetricId::FunctionNestingDepth,
+            MetricId::FunctionParameterCount,
+            MetricId::TypeLoc,
+            MetricId::TypeMemberCount,
+            MetricId::GroupSize,
+            MetricId::FileFunctionCount,
+            MetricId::FileFunctionsPerHundredLines,
+            MetricId::FileSmallFunctionRatio,
+            MetricId::FileModuleFunctionCount,
+            MetricId::FileResponsibilityClusterCount,
+            MetricId::FileClusteredFunctionPercent,
+            MetricId::DependencyCycleFiles,
+            MetricId::DependencyCycleEdges,
+            MetricId::DependencyCycleDensityPercent,
+            MetricId::DependencyDepth,
+            MetricId::DependencyInstabilityPercent,
+            MetricId::DependencyFanOut,
+            MetricId::DependencyFanIn,
+            MetricId::DependencyTransitiveFanOut,
+            MetricId::DependencyTransitiveFanIn,
+            MetricId::FunctionReferences,
+            MetricId::FlowModuleHops,
+            MetricId::FlowCallEdges,
+            MetricId::FlowPathSteps,
+            MetricId::FlowUnresolvedEdges,
+            MetricId::FlowPolicyConformingPaths,
+            MetricId::FlowPolicyBypassPaths,
+            MetricId::FlowFunctionHops,
+            MetricId::FlowRelayRatioPercent,
+            MetricId::FlowSinkCount,
+            MetricId::FlowBranchCount,
+            MetricId::FlowModuleCount,
+            MetricId::FlowMaxPathSteps,
+        ];
+        for metric in all {
+            let serialized = serde_json::to_value(metric).unwrap();
+            assert_eq!(serialized.as_str(), Some(metric.as_str()));
+        }
     }
 }

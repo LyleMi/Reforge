@@ -8,21 +8,22 @@ use crate::detectors::dependency_graph::scan_dependency_graph_report;
 use crate::detectors::drift::{ConceptDriftOptions, scan_concept_drift_selected};
 use crate::detectors::manifest::rule_registry;
 use crate::detectors::similarity::{
-    ParsedSourceFile, SimilarFunctionOptions, SimilarityComparisonStats, SourceFile,
+    SimilarFunctionOptions, SimilarityComparisonStats,
     scan_parsed_similar_functions_report_with_progress,
 };
-use crate::detectors::structure::{StructureOptions, collect_raw_structure_metrics};
+use crate::detectors::structure::{
+    StructureOptions, collect_raw_structure_metrics, is_supported_structure_source,
+};
 use crate::detectors::unused_functions::{UnusedFunctionOptions, scan_parsed_unused_functions};
 use crate::execution::EffectiveConfig;
+use crate::index::{ParsedSourceFile, SourceFile};
 use crate::model::{
-    DependencyGraphSnapshot, DetectedEvidence, FlowAnalysisSummary, FunctionRawMetric,
-    ParseFailure, RawMetrics, Rule, RunResult, RunStats, RunSummary, SourceFailure,
-    SuppressionSummary, TypeRawMetric,
+    DependencyGraphSnapshot, DetectedEvidence, FlowAnalysisSummary, ParseFailure, RawMetrics, Rule,
+    RunResult, RunStats, RunSummary, SourceFailure, SuppressionSummary,
 };
 use crate::pathing::display_path;
 
 mod anchors;
-pub(crate) mod asmdef;
 mod churn;
 pub(crate) mod config;
 mod coverage;
@@ -70,6 +71,41 @@ const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     "obj",
 ];
 
+/// Codebase rules that require Tree-sitter AST parsing (either for detector logic,
+/// AST comment nodes, or function/type coverage observations).
+const CODEBASE_AST_RULES: &[Rule] = &[
+    Rule::LongFunction,
+    Rule::ComplexFunction,
+    Rule::DeepNesting,
+    Rule::ManyParameters,
+    Rule::LargeType,
+    Rule::LargePublicSurface,
+    Rule::ImportHeavyFile,
+    Rule::FunctionProliferation,
+    Rule::LowModuleCohesion,
+    Rule::RedefinedName,
+    Rule::RepeatedLiteral,
+    Rule::RepeatedErrorPattern,
+    Rule::TestDuplication,
+    Rule::HappyPathOnlyTests,
+    Rule::FileNamingDrift,
+    Rule::DirectoryDrift,
+    Rule::DataClump,
+    Rule::SimilarFunctions,
+    Rule::UnusedFunction,
+    Rule::CommentHygiene,
+    Rule::DebtMarker,
+    Rule::ParallelImplementation,
+    Rule::ShadowedAbstraction,
+    Rule::DuplicateTypeShape,
+    Rule::VocabularyDrift,
+    Rule::SplitResourceOwnership,
+    Rule::IgnoredBoundaryInput,
+    Rule::DeviantEntryGuard,
+    Rule::AntiGaming,
+    Rule::ArchitectureContract,
+];
+
 #[derive(Debug, Default)]
 struct WorkspaceIndex {
     ignore_policy_digest: String,
@@ -100,9 +136,8 @@ pub(crate) fn comment_source_paths(root: &Path, args: &EffectiveConfig) -> Resul
     if root.is_file() {
         let base = root.parent().unwrap_or(root);
         let ignores = IgnorePaths::new(&args.filters.ignore_paths)?;
-        let mut asmdef_cache = asmdef::AsmdefCache::new(base);
         return Ok(
-            if should_scan_source_file_in_root(root, args, &mut asmdef_cache)
+            if should_scan_source_file_in_root(root, args)
                 && !ignores.matches(root, base)
                 && (args.filters.include_hidden
                     || !root
@@ -118,7 +153,7 @@ pub(crate) fn comment_source_paths(root: &Path, args: &EffectiveConfig) -> Resul
     let mut paths = collect_source_scan_plan_with(
         root,
         args,
-        |path| is_supported_source(path) || crate::api::comments::supports_comments(path),
+        |path| is_supported_source(path) || crate::lang::comments::supported(path),
         false,
     )?
     .source_files;
@@ -132,6 +167,7 @@ pub(crate) struct ExecutionPlan {
     pub dataflow: bool,
     pub materialize_flow_ir: bool,
     pub collect_raw_metrics: bool,
+    pub parse_all_codebase: bool,
     pub selected_rules: [bool; Rule::ALL.len()],
 }
 
@@ -143,6 +179,24 @@ impl ExecutionPlan {
     pub(super) fn wants_any(self, rules: &[Rule]) -> bool {
         rules.iter().any(|rule| self.wants(*rule))
     }
+
+    pub(super) fn needs_codebase_ast(self) -> bool {
+        self.codebase && (self.parse_all_codebase || self.wants_any(CODEBASE_AST_RULES))
+    }
+
+    pub(super) fn should_parse_path(self, path: &Path) -> bool {
+        if !is_supported_structure_source(path) {
+            return false;
+        }
+        if self.needs_codebase_ast() {
+            return true;
+        }
+        self.dataflow
+            && matches!(
+                crate::lang::language_name_for_path(path),
+                Some("rust" | "javascript" | "typescript" | "tsx" | "python")
+            )
+    }
 }
 
 pub(crate) struct MapSnapshot {
@@ -151,6 +205,9 @@ pub(crate) struct MapSnapshot {
     pub(crate) dependency_graph: DependencyGraphSnapshot,
     pub(crate) dependency_cycles: Vec<Vec<String>>,
     pub(crate) file_locs: Vec<(String, usize)>,
+    pub(crate) stats: RunStats,
+    pub(crate) parse_failures: Vec<ParseFailure>,
+    pub(crate) source_failures: Vec<SourceFailure>,
 }
 
 pub(crate) fn collect_map_snapshot(args: &EffectiveConfig) -> Result<MapSnapshot> {
@@ -163,13 +220,13 @@ pub(crate) fn collect_map_snapshot(args: &EffectiveConfig) -> Result<MapSnapshot
         dataflow: false,
         materialize_flow_ir: false,
         collect_raw_metrics: false,
+        parse_all_codebase: true,
         selected_rules: [false; Rule::ALL.len()],
     };
     scan_sources(
         source_plan,
         args,
         WorkspaceScanOptions {
-            root: &root,
             execution: plan,
             total_source_files: None,
         },
@@ -209,6 +266,9 @@ pub(crate) fn collect_map_snapshot(args: &EffectiveConfig) -> Result<MapSnapshot
         dependency_graph: scan.dependency_graph,
         dependency_cycles,
         file_locs,
+        stats: scan.stats,
+        parse_failures: scan.parse_failures,
+        source_failures: scan.source_failures,
     })
 }
 
@@ -330,7 +390,6 @@ fn collect_scan_observations(
         source_plan,
         args,
         WorkspaceScanOptions {
-            root,
             execution: plan,
             total_source_files,
         },
@@ -431,50 +490,49 @@ fn counts_by_kind(detections: &[DetectedEvidence]) -> BTreeMap<Rule, usize> {
     counts
 }
 
+/// Enrich outline metrics in-place with detailed structural metrics when
+/// `--metrics-output` is requested without altering function or type counts.
 fn merge_structure_raw_metrics(raw_metrics: &mut RawMetrics, parsed_sources: &[ParsedSourceFile]) {
     let structure_metrics = collect_raw_structure_metrics(parsed_sources);
-    let by_path = structure_metrics
-        .into_iter()
-        .map(|metric| (metric.path.clone(), metric))
-        .collect::<BTreeMap<_, _>>();
+    let mut file_by_path = BTreeMap::new();
+    let mut fn_by_key = BTreeMap::new();
+    let mut type_by_key = BTreeMap::new();
 
-    for file_metric in &mut raw_metrics.files {
-        if let Some(structure_metric) = by_path.get(&file_metric.path) {
-            file_metric.imports = structure_metric.imports;
-            file_metric.public_items = structure_metric.public_items;
-            file_metric.is_test = structure_metric.is_test;
+    for metric in structure_metrics {
+        for function in metric.functions {
+            fn_by_key.insert(
+                (function.path.clone(), function.line, function.name.clone()),
+                (
+                    function.complexity,
+                    function.nesting_depth,
+                    function.parameter_count,
+                ),
+            );
         }
+        for ty in metric.types {
+            type_by_key.insert((ty.path.clone(), ty.line, ty.name.clone()), ty.member_count);
+        }
+        file_by_path.insert(metric.path, (metric.imports, metric.public_items));
     }
 
-    raw_metrics.functions.clear();
-    raw_metrics.types.clear();
-    for metric in by_path.into_values() {
-        raw_metrics
-            .functions
-            .extend(
-                metric
-                    .functions
-                    .into_iter()
-                    .map(|function| FunctionRawMetric {
-                        path: function.path,
-                        name: function.name,
-                        line: function.line,
-                        loc: function.loc,
-                        complexity: function.complexity,
-                        nesting_depth: function.nesting_depth,
-                        parameter_count: function.parameter_count,
-                        is_test: function.is_test,
-                    }),
-            );
-        raw_metrics
-            .types
-            .extend(metric.types.into_iter().map(|type_metric| TypeRawMetric {
-                path: type_metric.path,
-                name: type_metric.name,
-                line: type_metric.line,
-                loc: type_metric.loc,
-                member_count: type_metric.member_count,
-                is_test: type_metric.is_test,
-            }));
+    for file_metric in &mut raw_metrics.files {
+        if let Some(&(imports, public_items)) = file_by_path.get(&file_metric.path) {
+            file_metric.imports = imports;
+            file_metric.public_items = public_items;
+        }
+    }
+    for function in &mut raw_metrics.functions {
+        if let Some(&(complexity, nesting_depth, parameter_count)) =
+            fn_by_key.get(&(function.path.clone(), function.line, function.name.clone()))
+        {
+            function.complexity = complexity;
+            function.nesting_depth = nesting_depth;
+            function.parameter_count = parameter_count;
+        }
+    }
+    for ty in &mut raw_metrics.types {
+        if let Some(&member_count) = type_by_key.get(&(ty.path.clone(), ty.line, ty.name.clone())) {
+            ty.member_count = member_count;
+        }
     }
 }

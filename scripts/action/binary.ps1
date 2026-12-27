@@ -73,7 +73,9 @@ function Resolve-RedirectReleaseTag {
     $headers = @{ "User-Agent" = "reforge-github-action" }
     if ($Token) {
         $parsedTarget = $null
-        if ([Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsedTarget) -and ($parsedTarget.Host -eq "github.com" -or $parsedTarget.IsLoopback)) {
+        if ([Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsedTarget) `
+            -and [string]::IsNullOrEmpty($parsedTarget.UserInfo) `
+            -and (($parsedTarget.Scheme -eq "https" -and $parsedTarget.Host -eq "github.com") -or $parsedTarget.IsLoopback)) {
             $headers["Authorization"] = "Bearer $Token"
         }
     }
@@ -123,7 +125,7 @@ function Resolve-ReleaseTag {
         }
     }
     if ($tag -notmatch '^v[0-9][0-9A-Za-z._-]*$') {
-        Fail-Action "Invalid release tag '$tag' (expected format like 'v0.4.0')"
+        Fail-Action "Invalid release tag '$tag' (expected format like 'v0.5.0')"
     }
     return $tag
 }

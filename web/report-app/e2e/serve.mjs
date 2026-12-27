@@ -1,6 +1,6 @@
-import { spawn, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createServer } from "node:http";
+import { cpSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const reportAppRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -9,42 +9,84 @@ const siteRoot = resolve(repositoryRoot, "target/playwright/site");
 mkdirSync(siteRoot, { recursive: true });
 cpSync(resolve(repositoryRoot, "playground"), resolve(siteRoot, "playground"), { recursive: true });
 
-function detectPython() {
-  const candidates = process.platform === "win32"
-    ? [
-        { command: "py", prefix: ["-3"] },
-        { command: "python", prefix: [] },
-        { command: "python3", prefix: [] },
-      ]
-    : [
-        { command: "python3", prefix: [] },
-        { command: "python", prefix: [] },
-        { command: "py", prefix: ["-3"] },
-      ];
-  for (const candidate of candidates) {
-    const probe = spawnSync(
-      candidate.command,
-      [...candidate.prefix, "-c", "import sys; raise SystemExit(0 if sys.version_info[0] >= 3 else 1)"],
-      { stdio: "ignore" },
-    );
-    if (!probe.error && probe.status === 0) return candidate;
+const TEXT_PLAIN = "text/plain; charset=utf-8";
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".toml": TEXT_PLAIN,
+  ".ts": TEXT_PLAIN,
+  ".tsx": TEXT_PLAIN,
+  ".py": TEXT_PLAIN,
+  ".txt": TEXT_PLAIN,
+};
+
+function safeResolve(pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
   }
-  throw new Error("Could not find a Python 3 interpreter (tried python3, python, py -3).");
+  const relative = decoded.replace(/^\/+/, "");
+  const fullPath = resolve(siteRoot, relative);
+  if (fullPath !== siteRoot && !fullPath.startsWith(siteRoot + sep)) {
+    return null;
+  }
+  return fullPath;
 }
 
-const python = detectPython();
-const server = spawn(
-  python.command,
-  [...python.prefix, "-m", "http.server", "4174", "--bind", "127.0.0.1", "--directory", siteRoot],
-  { stdio: "inherit" },
-);
+const server = createServer((req, res) => {
+  const method = req.method ?? "GET";
+  if (method !== "GET" && method !== "HEAD") {
+    res.writeHead(405, { "Content-Type": TEXT_PLAIN });
+    res.end("Method Not Allowed");
+    return;
+  }
+
+  const url = new URL(req.url ?? "/", "http://127.0.0.1:4174");
+  const resolved = safeResolve(url.pathname);
+  if (!resolved) {
+    res.writeHead(403, { "Content-Type": TEXT_PLAIN });
+    res.end("Forbidden");
+    return;
+  }
+
+  let target = resolved;
+  try {
+    const stat = statSync(target);
+    if (stat.isDirectory()) {
+      if (!url.pathname.endsWith("/")) {
+        res.writeHead(301, { Location: `${url.pathname}/${url.search}` });
+        res.end();
+        return;
+      }
+      target = join(target, "index.html");
+    }
+    const body = readFileSync(target);
+    const contentType = MIME_TYPES[extname(target).toLowerCase()] ?? "application/octet-stream";
+    res.writeHead(200, { "Content-Type": contentType, "Content-Length": body.length });
+    if (method === "HEAD") {
+      res.end();
+    } else {
+      res.end(body);
+    }
+  } catch {
+    res.writeHead(404, { "Content-Type": TEXT_PLAIN });
+    res.end("Not Found");
+  }
+});
+
+server.listen(4174, "127.0.0.1");
+
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
-    try {
-      server.kill(signal);
-    } catch {
-      server.kill();
-    }
+    server.close(() => process.exit(0));
   });
 }
-server.on("exit", code => process.exit(code ?? 0));

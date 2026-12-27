@@ -1,15 +1,18 @@
 mod analysis;
 mod calls;
+mod closures;
 mod control;
 mod expressions;
 mod imports;
+mod method_calls;
 mod resolution;
 mod state;
+mod stdlib;
 mod type_inference;
 mod types;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
@@ -18,9 +21,10 @@ use crate::lang::{LanguageFamily, has_rust_cfg_test_attribute};
 use crate::model::{FlowLocation, FlowNodeKind};
 
 use super::NODE_IDENTIFIER;
+use super::is_test_path;
 use super::model::{FlowGraph, FunctionRecord, NodeId};
 use imports::index_use;
-use resolution::{file_module, resolution_key, stable_path};
+use resolution::{file_module, parse_cargo_crate_name, resolution_key, stable_path};
 use types::{
     ImplContext, RustIndex, extract_simple_type_name, function_symbol, impl_context, index_struct,
     is_exact_parameter_pattern, pattern_bindings,
@@ -28,6 +32,7 @@ use types::{
 
 pub(super) type ScopeMap = BTreeMap<String, Vec<NodeId>>;
 pub(super) type TypeScopeMap = BTreeMap<String, String>;
+pub(super) type ClosureScopeMap = BTreeMap<String, (usize, usize)>;
 
 struct AnalyzerInit<'a> {
     file: &'a ParsedSourceFile,
@@ -45,6 +50,7 @@ struct FunctionAnalyzer<'a> {
     enclosing_impl: Option<ImplContext>,
     scopes: Vec<ScopeMap>,
     binding_types: Vec<TypeScopeMap>,
+    local_closures: Vec<ClosureScopeMap>,
     ordinal: usize,
     stable_path: String,
 }
@@ -76,16 +82,29 @@ struct FunctionHeader<'a> {
 pub(super) fn build_graph(root: &Path, parsed_sources: &[ParsedSourceFile]) -> FlowGraph {
     let mut files = parsed_sources
         .iter()
-        .filter(|file| file.family == LanguageFamily::Rust)
+        .filter(|file| {
+            file.family == LanguageFamily::Rust && !is_test_path(root, &file.file.path)
+        })
         .collect::<Vec<_>>();
     files.sort_by(|left, right| left.file.display_path.cmp(&right.file.display_path));
 
     let mut graph = FlowGraph::default();
     let mut rust_index = RustIndex::default();
+    let mut crate_name_cache = BTreeMap::<PathBuf, Option<String>>::new();
     let indexed_files = files
         .into_iter()
         .map(|file| {
             let module = file_module(root, &file.file.path);
+            let crate_name = crate_name_cache
+                .entry(module.crate_root.clone())
+                .or_insert_with(|| parse_cargo_crate_name(&module.crate_root))
+                .clone();
+            if let Some(name) = crate_name {
+                let keys = rust_index.workspace_crates.entry(name).or_default();
+                if !keys.contains(&module.crate_key) {
+                    keys.push(module.crate_key.clone());
+                }
+            }
             let stable = stable_path(root, &file.file.path);
             (file, module, stable)
         })
@@ -204,9 +223,11 @@ fn index_function(
     };
     let parameters = index_parameters(context, node, &header, state.graph);
     let return_node = add_return_location(context, node, &header, state.graph);
+    let arity = parameters.groups.len();
     state.graph.functions.push(FunctionRecord {
         symbol: symbol.clone(),
         public: has_visibility_modifier(node),
+        default_export: false,
         owner: None,
         crate_key: context.crate_key.to_string(),
         module: module.to_string(),
@@ -215,6 +236,8 @@ fn index_function(
         parameter_nodes: parameters.nodes,
         parameter_groups: parameters.groups,
         parameter_groups_exact: parameters.groups_exact,
+        min_arity: arity,
+        variadic: false,
         return_node,
     });
     state
@@ -533,6 +556,24 @@ pub(super) fn is_literal(kind: &str) -> bool {
                 | "boolean_literal"
                 | "unit_expression"
         )
+}
+
+pub(super) struct ResolvedCallSite {
+    pub target: String,
+    pub target_index: usize,
+    pub line: usize,
+    pub call_ordinal: usize,
+}
+
+pub(super) fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        if let Some(inner) = node.named_child(0) {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
 }
 
 pub(super) fn dedup(mut nodes: Vec<NodeId>) -> Vec<NodeId> {

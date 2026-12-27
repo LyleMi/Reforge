@@ -178,7 +178,8 @@ export function CoverageAlert({
   const partial = analyses.filter(
     name => !["observed", "not_applicable", "unsupported"].includes(report.coverage[name].status),
   );
-  if (!unsupported.length && !partial.length) return null;
+  const unusedSuppressions = report.suppression.unused_config_suppressions ?? [];
+  if (!unsupported.length && !partial.length && !unusedSuppressions.length) return null;
 
   const segments: string[] = [];
   if (unsupported.length) {
@@ -190,6 +191,9 @@ export function CoverageAlert({
     segments.push(
       `${t(locale, "coveragePartial")}: ${partial.map(name => translatedLabel(locale, name)).join(", ")}`,
     );
+  }
+  if (unusedSuppressions.length) {
+    segments.push(`${t(locale, "unusedConfigSuppressions")}: ${unusedSuppressions.length}`);
   }
 
   return (
@@ -208,6 +212,56 @@ export function CoverageAlert({
   );
 }
 
+function SuppressionSummaryCard({
+  suppression,
+  locale,
+}: {
+  suppression: Report["suppression"];
+  locale: Locale;
+}) {
+  const byRule = Object.entries(suppression.by_rule ?? {});
+  const unused = suppression.unused_config_suppressions ?? [];
+  if (suppression.evidence_count === 0 && !byRule.length && !unused.length) return null;
+
+  return (
+    <article className="coverage suppression-card">
+      <div className="coverage-title">
+        <h3>{t(locale, "suppressionsHeading")}</h3>
+        <span className={`status ${unused.length ? "partial" : "observed"}`}>
+          {suppression.evidence_count} {t(locale, "suppressed")}
+        </span>
+      </div>
+      {byRule.length ? (
+        <div className="coverage-group">
+          <div className="section-label">{t(locale, "suppressedByRule")}</div>
+          <div className="rule-receipt-list">
+            {byRule.map(([rule, count]) => (
+              <div className="rule-receipt" key={rule}>
+                <div className="rule-receipt-head">
+                  <code>{rule}</code>
+                  <small>{count}</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+      {unused.length ? (
+        <div className="limitations-list unused-suppressions">
+          <strong>
+            {t(locale, "unusedConfigSuppressions")} ({unused.length})
+          </strong>
+          {unused.map((entry, index) => (
+            <p key={`${entry}-${index}`}>
+              <code>{entry}</code>
+            </p>
+          ))}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
 export function CoveragePanel({
   report,
   analyses,
@@ -219,9 +273,14 @@ export function CoveragePanel({
   locale: Locale;
   panelRef?: RefObject<HTMLDetailsElement | null>;
 }) {
-  const summaryText = analyses
-    .map(name => `${translatedLabel(locale, name)}: ${translatedLabel(locale, report.coverage[name].status)}`)
-    .join(" · ");
+  const unusedCount = report.suppression.unused_config_suppressions?.length ?? 0;
+  const summaryParts = analyses.map(
+    name => `${translatedLabel(locale, name)}: ${translatedLabel(locale, report.coverage[name].status)}`,
+  );
+  if (unusedCount > 0) {
+    summaryParts.push(`${t(locale, "unusedConfigSuppressions")}: ${unusedCount}`);
+  }
+  const summaryText = summaryParts.join(" · ");
 
   return (
     <details
@@ -245,6 +304,7 @@ export function CoveragePanel({
             locale={locale}
           />
         ))}
+        <SuppressionSummaryCard suppression={report.suppression} locale={locale} />
       </div>
     </details>
   );

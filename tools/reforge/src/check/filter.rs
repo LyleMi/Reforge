@@ -1,10 +1,14 @@
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use reforge_schema::{BaselineState, Evidence, Issue, Report, Subject};
 
 use super::git_diff::{ChangedFile, DiffScope};
 use super::hints::UnknownBaselineEntry;
 use super::rules::{FILE_GROWTH_RULES, SHARED_REUSE_RULES};
+
+mod source_span;
+use source_span::infer_source_symbol_span;
 
 const LINE_PROXIMITY_MARGIN: usize = 5;
 
@@ -26,6 +30,7 @@ pub(super) fn filter_report<'a>(
     report: &'a Report,
     scope: &DiffScope,
     baseline: Option<&Report>,
+    root: &Path,
 ) -> FilteredIssues<'a> {
     let mut matched = Vec::new();
     let mut skipped_preexisting = 0;
@@ -49,7 +54,7 @@ pub(super) fn filter_report<'a>(
                 &mut skipped_preexisting,
                 &mut unknown,
             );
-        } else if issue_matches_diff_semantics(issue, scope) {
+        } else if issue_matches_diff_semantics(issue, scope, root) {
             matched.push(issue);
         } else {
             skipped_preexisting += 1;
@@ -199,7 +204,7 @@ fn evidence_touches_scope(evidence: &Evidence, scope: &DiffScope) -> bool {
     false
 }
 
-fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope) -> bool {
+fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope, root: &Path) -> bool {
     if is_cross_file_issue(issue) {
         return true;
     }
@@ -216,10 +221,10 @@ fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope) -> bool {
             if is_file_growth_issue(issue) {
                 changed.is_new || !changed.has_hunk_data || changed.net_lines > 0
             } else {
-                evidence_overlaps_hunks(issue, scope)
+                evidence_overlaps_hunks(issue, scope, root)
             }
         }
-        Subject::Symbol { .. } => evidence_overlaps_hunks(issue, scope),
+        Subject::Symbol { .. } => evidence_overlaps_hunks(issue, scope, root),
         Subject::Group { .. } => true,
     }
 }
@@ -240,15 +245,28 @@ fn is_file_growth_issue(issue: &Issue) -> bool {
         .any(|ev| FILE_GROWTH_RULES.contains(&ev.rule.as_str()))
 }
 
-fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope) -> bool {
+fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope, root: &Path) -> bool {
+    let shared_span = issue.evidence.iter().filter_map(measured_loc_span).max();
+    let is_symbol_issue = matches!(issue.subject, Subject::Symbol { .. });
     let mut saw_changed_location = false;
     for evidence in &issue.evidence {
-        let span = measured_span_lines(evidence);
+        let explicit_span = measured_loc_span(evidence).or(shared_span);
         for location in &evidence.locations {
             let Some(changed) = scope.get(&location.path) else {
                 continue;
             };
             saw_changed_location = true;
+            let span = explicit_span
+                .or_else(|| {
+                    let start = location.line?;
+                    let needs_source_span = is_symbol_issue
+                        || location.symbol.is_some()
+                        || is_symbol_body_rule(&evidence.rule);
+                    needs_source_span
+                        .then(|| infer_source_symbol_span(root, &location.path, start))
+                        .flatten()
+                })
+                .unwrap_or(1);
             if location_overlaps_changed(location.line, span, changed) {
                 return true;
             }
@@ -257,16 +275,30 @@ fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope) -> bool {
     !saw_changed_location
 }
 
-fn measured_span_lines(evidence: &Evidence) -> usize {
+fn is_symbol_body_rule(rule: &str) -> bool {
+    matches!(
+        rule,
+        "reforge.codebase.complex_function"
+            | "reforge.codebase.deep_nesting"
+            | "reforge.codebase.many_parameters"
+            | "reforge.codebase.anti_gaming"
+            | "reforge.codebase.deviant_entry_guard"
+            | "reforge.codebase.large_type"
+            | "reforge.codebase.ignored_boundary_input"
+            | "reforge.codebase.architecture_contract"
+    )
+}
+
+fn measured_loc_span(evidence: &Evidence) -> Option<usize> {
     for measurement in &evidence.measurements {
         if matches!(measurement.name.as_str(), "function.loc" | "type.loc")
             && measurement.value.is_finite()
             && measurement.value > 1.0
         {
-            return measurement.value.ceil() as usize;
+            return Some(measurement.value.ceil() as usize);
         }
     }
-    1
+    None
 }
 
 fn location_overlaps_changed(
@@ -326,21 +358,24 @@ mod tests {
     #[test]
     fn large_file_ratchet_allows_shrinking_and_flags_growth() {
         let issue = large_file_issue("src/big.py");
+        let root = Path::new(".");
 
         let shrinking = make_scope(vec![ChangedFile {
             path: "src/big.py".into(),
             is_new: false,
+            is_deleted: false,
             net_lines: -12,
             ranges: vec![LineRange { start: 10, end: 10 }],
             added_lines: Vec::new(),
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(!issue_matches_diff_semantics(&issue, &shrinking));
+        assert!(!issue_matches_diff_semantics(&issue, &shrinking, root));
 
         let growing = make_scope(vec![ChangedFile {
             path: "src/big.py".into(),
             is_new: false,
+            is_deleted: false,
             net_lines: 25,
             ranges: vec![LineRange {
                 start: 500,
@@ -350,7 +385,7 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(issue_matches_diff_semantics(&issue, &growing));
+        assert!(issue_matches_diff_semantics(&issue, &growing, root));
     }
 
     #[test]
@@ -382,21 +417,24 @@ mod tests {
             guidance: "Split function".into(),
             evidence: vec![ev],
         });
+        let root = Path::new(".");
 
         let edit_inside = make_scope(vec![ChangedFile {
             path: "src/app.py".into(),
             is_new: false,
+            is_deleted: false,
             net_lines: 4,
             ranges: vec![LineRange { start: 85, end: 88 }],
             added_lines: Vec::new(),
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(issue_matches_diff_semantics(&issue, &edit_inside));
+        assert!(issue_matches_diff_semantics(&issue, &edit_inside, root));
 
         let edit_elsewhere = make_scope(vec![ChangedFile {
             path: "src/app.py".into(),
             is_new: false,
+            is_deleted: false,
             net_lines: 4,
             ranges: vec![LineRange {
                 start: 220,
@@ -406,6 +444,79 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(!issue_matches_diff_semantics(&issue, &edit_elsewhere));
+        assert!(!issue_matches_diff_semantics(&issue, &edit_elsewhere, root));
+    }
+
+    #[test]
+    fn non_loc_symbol_findings_infer_source_span_so_body_edits_are_not_dropped() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "reforge-filter-span-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let mut rs_body = String::from("pub fn process(x: i32) -> i32 {\n");
+        for i in 0..30 {
+            rs_body.push_str(&format!("    let v{i} = x + {i};\n"));
+        }
+        rs_body.push_str("    if x > 0 { return 1; }\n    0\n}\n\npub fn other() -> i32 {\n    1\n}\n");
+        std::fs::write(root.join("src/lib.rs"), rs_body).unwrap();
+
+        let mut ev = Evidence::new(
+            "reforge.codebase.complex_function",
+            "complex:src/lib.rs:process",
+            "function exceeds complexity",
+        );
+        ev.measurements.push(Measurement {
+            name: "function.complexity".into(),
+            value: 18.0,
+            threshold: Some(15.0),
+            unit: "branches".into(),
+        });
+        ev.locations.push(Location {
+            path: "src/lib.rs".into(),
+            line: Some(1),
+            symbol: Some("process".into()),
+        });
+        let issue = Issue::new(IssueInput {
+            kind: IssueKind::Advisory,
+            analysis: "codebase".into(),
+            family: "function_readability".into(),
+            subject: Subject::Symbol {
+                entity: EntityRef::new("symbol", "src/lib.rs", Some("process".into())),
+            },
+            title: "Complex function".into(),
+            guidance: "Simplify".into(),
+            evidence: vec![ev],
+        });
+
+        let deep_edit = make_scope(vec![ChangedFile {
+            path: "src/lib.rs".into(),
+            is_new: false,
+            is_deleted: false,
+            net_lines: 1,
+            ranges: vec![LineRange { start: 32, end: 32 }],
+            added_lines: Vec::new(),
+            removed_lines: Vec::new(),
+            has_hunk_data: true,
+        }]);
+        assert!(issue_matches_diff_semantics(&issue, &deep_edit, &root));
+
+        let other_fn_edit = make_scope(vec![ChangedFile {
+            path: "src/lib.rs".into(),
+            is_new: false,
+            is_deleted: false,
+            net_lines: 1,
+            ranges: vec![LineRange { start: 42, end: 42 }],
+            added_lines: Vec::new(),
+            removed_lines: Vec::new(),
+            has_hunk_data: true,
+        }]);
+        assert!(!issue_matches_diff_semantics(&issue, &other_fn_edit, &root));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

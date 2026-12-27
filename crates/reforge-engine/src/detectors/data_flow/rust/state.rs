@@ -160,4 +160,11 @@ impl FunctionAnalyzer<'_> {
             scope.insert(name.to_string(), ty);
         }
     }
+
+    pub(super) fn resolve_local_closure(&self, name: &str) -> Option<(usize, usize)> {
+        self.local_closures
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
 }

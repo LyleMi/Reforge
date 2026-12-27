@@ -4,7 +4,9 @@ use super::context::{FileContext, leading_spaces};
 
 mod js_catch;
 mod multi_lang;
+mod rust_swallow;
 mod waivers;
+mod wrapper_visibility;
 mod wrappers;
 
 use multi_lang::is_substantive_comment;
@@ -42,6 +44,12 @@ pub(crate) struct GamingFinding {
 
 pub(crate) fn extract_file_gaming(ctx: &FileContext<'_>, out: &mut Vec<GamingFinding>) {
     let family = adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
+    if matches!(
+        family,
+        None | Some(LanguageFamily::Ruby | LanguageFamily::Bash | LanguageFamily::PowerShell)
+    ) {
+        return;
+    }
     let mut in_multiline_str: Option<char> = None;
 
     for (index, raw_line) in ctx.lines.iter().enumerate() {
@@ -63,13 +71,13 @@ fn scan_gaming_line(
     out: &mut Vec<GamingFinding>,
 ) {
     let line_no = index + 1;
-    if let Some(reason) = waivers::detect_unreasoned_waiver(trimmed) {
+    if let Some(reason) = waivers::detect_unreasoned_waiver(&ctx.lines, index) {
         push_gaming(out, GamingKind::UnreasonedWaiver, ctx.path, line_no, reason);
     }
     let Some(lang) = family else {
         return;
     };
-    if let Some(msg) = detect_line_golf_for_family(lang, trimmed) {
+    if let Some(msg) = detect_line_golf_for_family(lang, ctx.path, trimmed) {
         push_gaming(out, GamingKind::LineGolf, ctx.path, line_no, msg);
     }
     if let Some(msg) = detect_silent_swallow_for_family(lang, &ctx.lines, index) {
@@ -77,11 +85,11 @@ fn scan_gaming_line(
     }
 }
 
-fn detect_line_golf_for_family(lang: LanguageFamily, trimmed: &str) -> Option<String> {
+fn detect_line_golf_for_family(lang: LanguageFamily, path: &str, trimmed: &str) -> Option<String> {
     match lang {
         LanguageFamily::Python => detect_python_line_golf(trimmed),
-        LanguageFamily::Bash | LanguageFamily::PowerShell => None,
-        other => multi_lang::detect_code_line_golf(other, trimmed),
+        LanguageFamily::Ruby | LanguageFamily::Bash | LanguageFamily::PowerShell => None,
+        other => multi_lang::detect_code_line_golf(other, path, trimmed),
     }
 }
 
@@ -93,7 +101,7 @@ fn detect_silent_swallow_for_family(
     match lang {
         LanguageFamily::Python => detect_python_silent_swallow(lines, index),
         LanguageFamily::JavaScriptTypeScript => js_catch::detect_js_silent_swallow(lines, index),
-        LanguageFamily::Rust => multi_lang::detect_rust_silent_swallow(lines, index),
+        LanguageFamily::Rust => rust_swallow::detect_rust_silent_swallow(lines, index),
         _ => None,
     }
 }

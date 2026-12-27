@@ -8,35 +8,6 @@ use crate::lang::{
     has_rust_cfg_test_attribute, rust_attributes_before,
 };
 
-const UNITY_LIFECYCLE_METHODS: &[&str] = &[
-    "Awake",
-    "Start",
-    "Update",
-    "FixedUpdate",
-    "LateUpdate",
-    "OnEnable",
-    "OnDisable",
-    "OnDestroy",
-    "OnValidate",
-    "Reset",
-    "OnGUI",
-    "OnApplicationQuit",
-    "OnApplicationPause",
-    "OnApplicationFocus",
-    "OnTriggerEnter",
-    "OnTriggerExit",
-    "OnTriggerStay",
-    "OnTriggerEnter2D",
-    "OnTriggerExit2D",
-    "OnTriggerStay2D",
-    "OnCollisionEnter",
-    "OnCollisionExit",
-    "OnCollisionStay",
-    "OnCollisionEnter2D",
-    "OnCollisionExit2D",
-    "OnCollisionStay2D",
-];
-
 #[derive(Debug, Clone)]
 pub(super) struct FunctionDefinition {
     pub(super) family: LanguageFamily,
@@ -80,7 +51,7 @@ pub(super) fn collect_unused_function_inputs(
                 });
         }
     }
-    if let Some(name) = identifier_text(node, context.source) {
+    if let Some(name) = reference_identifier_text(node, context) {
         references
             .entry(context.family)
             .or_default()
@@ -148,15 +119,143 @@ fn rust_serde_callback_names(node: Node<'_>, source: &str) -> Vec<String> {
     names
 }
 
-fn identifier_text(node: Node<'_>, source: &str) -> Option<String> {
-    if node.kind() != IDENTIFIER_KIND {
+fn reference_identifier_text(node: Node<'_>, context: UnusedFunctionContext<'_>) -> Option<String> {
+    if node.kind() != IDENTIFIER_KIND || is_non_reference_identifier(node, context) {
         return None;
     }
 
-    node.utf8_text(source.as_bytes())
+    node.utf8_text(context.source.as_bytes())
         .ok()
         .filter(|name| is_reference_name(name))
         .map(ToString::to_string)
+}
+
+/// Exclude AST positions that declare a symbol/parameter/field/variable or
+/// access an unrelated instance field/keyword argument, rather than referencing
+/// a candidate function.
+fn is_non_reference_identifier(node: Node<'_>, context: UnusedFunctionContext<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    is_definition_name_site(node, parent)
+        || is_binding_declaration_site(node, parent, context.family)
+        || is_language_non_reference_site(node, parent, context)
+}
+
+fn is_definition_name_site(node: Node<'_>, parent: Node<'_>) -> bool {
+    matches!(
+        parent.kind(),
+        FUNCTION_ITEM
+            | FUNCTION_DECLARATION
+            | GENERATOR_FUNCTION_DECLARATION
+            | FUNCTION_DEFINITION
+            | METHOD_DECLARATION
+            | "method_definition"
+            | "local_function_statement"
+            | "class_declaration"
+            | "class_definition"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "interface_declaration"
+            | "type_spec"
+            | "field_declaration"
+            | "property_declaration"
+    ) && parent
+        .child_by_field_name(NAME_FIELD)
+        .is_some_and(|n| n.id() == node.id())
+}
+
+fn is_language_non_reference_site(
+    node: Node<'_>,
+    parent: Node<'_>,
+    context: UnusedFunctionContext<'_>,
+) -> bool {
+    let pk = parent.kind();
+    match context.family {
+        LanguageFamily::Python => is_python_non_reference_site(node, parent, pk, context.source),
+        LanguageFamily::CSharp => {
+            pk == "member_access_expression"
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|n| n.id() == node.id())
+                && parent
+                    .child_by_field_name("expression")
+                    .and_then(|expr| expr.utf8_text(context.source.as_bytes()).ok())
+                    .is_some_and(|expr| expr.trim() != "this")
+                && !parent
+                    .parent()
+                    .is_some_and(|gp| gp.kind() == "invocation_expression")
+        }
+        _ => false,
+    }
+}
+
+fn is_python_non_reference_site(node: Node<'_>, parent: Node<'_>, pk: &str, source: &str) -> bool {
+    if pk == "keyword_argument"
+        && parent
+            .child_by_field_name("name")
+            .is_some_and(|n| n.id() == node.id())
+    {
+        return true;
+    }
+    pk == "attribute"
+        && parent
+            .child_by_field_name("attribute")
+            .is_some_and(|n| n.id() == node.id())
+        && parent
+            .child_by_field_name("object")
+            .and_then(|obj| obj.utf8_text(source.as_bytes()).ok())
+            .is_some_and(|obj| matches!(obj.trim(), "self" | "cls"))
+}
+
+fn is_binding_declaration_site(node: Node<'_>, parent: Node<'_>, family: LanguageFamily) -> bool {
+    let pk = parent.kind();
+    match family {
+        LanguageFamily::Rust => {
+            (matches!(pk, "parameter" | "let_declaration" | "for_expression")
+                && parent
+                    .child_by_field_name("pattern")
+                    .is_some_and(|p| p.id() == node.id()))
+                || pk == "closure_parameters"
+        }
+        LanguageFamily::JavaScriptTypeScript => {
+            matches!(
+                pk,
+                "formal_parameters" | "required_parameter" | "optional_parameter"
+            ) || (pk == "variable_declarator"
+                && parent
+                    .child_by_field_name(NAME_FIELD)
+                    .is_some_and(|n| n.id() == node.id()))
+        }
+        LanguageFamily::Python => {
+            matches!(pk, "parameters" | "list_splat_pattern" | "dictionary_splat_pattern")
+                || (matches!(
+                    pk,
+                    "typed_parameter" | "default_parameter" | "typed_default_parameter"
+                ) && parent
+                    .child_by_field_name("name")
+                    .or_else(|| parent.named_child(0))
+                    .is_some_and(|n| n.id() == node.id()))
+        }
+        LanguageFamily::Go => {
+            (pk == "parameter_declaration"
+                && parent
+                    .child_by_field_name(NAME_FIELD)
+                    .is_some_and(|n| n.id() == node.id()))
+                || (pk == "var_spec"
+                    && parent
+                        .child_by_field_name(NAME_FIELD)
+                        .is_some_and(|n| n.id() == node.id()))
+        }
+        LanguageFamily::CSharp => {
+            matches!(pk, "parameter" | "variable_declarator")
+                && parent
+                    .child_by_field_name(NAME_FIELD)
+                    .is_some_and(|n| n.id() == node.id())
+        }
+        _ => false,
+    }
 }
 
 fn is_reference_name(name: &str) -> bool {
@@ -171,7 +270,7 @@ fn function_definition(
 ) -> Option<FunctionDefinition> {
     let name_node = candidate_name_node(node, context)?;
     let name = name_node.utf8_text(context.source.as_bytes()).ok()?;
-    if should_skip_function_name(name, context.family)
+    if should_skip_function_name(name)
         || is_public_or_exported_function(node, name, context)
     {
         return None;
@@ -260,10 +359,7 @@ fn is_csharp_explicit_private_method(node: Node<'_>, source: &str) -> bool {
     has_private
 }
 
-fn should_skip_function_name(name: &str, family: LanguageFamily) -> bool {
-    if family == LanguageFamily::CSharp && UNITY_LIFECYCLE_METHODS.contains(&name) {
-        return true;
-    }
+fn should_skip_function_name(name: &str) -> bool {
     name == "main"
         || name == "init"
         || name == "new"

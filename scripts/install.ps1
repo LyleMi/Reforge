@@ -47,7 +47,9 @@ function Resolve-LatestReleaseTag {
     $headers = @{ "User-Agent" = "reforge-installer" }
     if ($env:GITHUB_TOKEN -and $env:GITHUB_TOKEN.Trim()) {
         $parsedTarget = $null
-        if ([Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsedTarget) -and ($parsedTarget.Host -eq "github.com" -or $parsedTarget.IsLoopback)) {
+        if ([Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsedTarget) `
+            -and [string]::IsNullOrEmpty($parsedTarget.UserInfo) `
+            -and (($parsedTarget.Scheme -eq "https" -and $parsedTarget.Host -eq "github.com") -or $parsedTarget.IsLoopback)) {
             $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN.Trim())"
         }
     }

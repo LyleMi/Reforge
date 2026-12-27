@@ -1,6 +1,6 @@
 use tree_sitter::Node;
 
-use crate::detectors::similarity::ParsedSourceFile;
+use crate::index::ParsedSourceFile;
 use crate::lang::{
     ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
     GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,

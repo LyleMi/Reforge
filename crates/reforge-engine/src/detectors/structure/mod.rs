@@ -24,7 +24,7 @@ use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::lang::{IDENTIFIER_KIND, LanguageFamily, NAME_FIELD, adapter_for_path};
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
-use crate::scan::asmdef::is_test_source;
+use crate::index::is_test_path;
 
 pub(crate) const RULES: &[Rule] = &[
     Rule::LongFunction,
@@ -197,14 +197,14 @@ pub(crate) fn scan_parsed_structure(
         if file.family == LanguageFamily::Python {
             redefined_name::scan(file, &mut signals.detections);
         }
-        let is_test = is_test_source(&file.file.path);
+        let is_test = is_test_path(&file.file.path);
         if !is_test || options.include_test_structure {
             scan_production_file(file, options, &mut signals);
         }
 
         if is_test {
             collect_test_setup_patterns(&file.file, file.tree.root_node(), &mut signals);
-            collect_happy_path_test_risk(&file.file, file.family, &mut signals);
+            collect_happy_path_test_risk(file, &mut signals);
         }
     }
 
@@ -255,7 +255,7 @@ pub(crate) fn collect_raw_structure_metrics(
         .iter()
         .map(|file| {
             let root = file.tree.root_node();
-            let is_test = is_test_source(&file.file.path);
+            let is_test = is_test_path(&file.file.path);
             let traversal = StructureTraversal {
                 source: &file.file.source,
                 family: file.family,

@@ -35,7 +35,11 @@ pub(super) fn is_vacuous_word(word: &str) -> bool {
         .any(|vacuous| word.eq_ignore_ascii_case(vacuous))
 }
 
-pub(super) fn detect_code_line_golf(family: LanguageFamily, trimmed: &str) -> Option<String> {
+pub(super) fn detect_code_line_golf(
+    family: LanguageFamily,
+    path: &str,
+    trimmed: &str,
+) -> Option<String> {
     if trimmed.starts_with(['/', '*', '#']) {
         return None;
     }
@@ -45,14 +49,18 @@ pub(super) fn detect_code_line_golf(family: LanguageFamily, trimmed: &str) -> Op
         return None;
     }
 
-    detect_packed_statements(code_trimmed)
+    detect_packed_statements(family, code_trimmed)
         .or_else(|| detect_packed_single_line_function(code_trimmed))
-        .or_else(|| detect_packed_jsx(family, trimmed))
+        .or_else(|| detect_packed_jsx(family, path, trimmed))
         .or_else(|| detect_dense_wide_code(code_trimmed))
 }
 
-fn detect_packed_jsx(family: LanguageFamily, trimmed: &str) -> Option<String> {
-    if family != LanguageFamily::JavaScriptTypeScript || trimmed.len() < MIN_PACKED_JSX_LINE_CHARS {
+fn detect_packed_jsx(family: LanguageFamily, path: &str, trimmed: &str) -> Option<String> {
+    if family != LanguageFamily::JavaScriptTypeScript
+        || !is_jsx_path(path)
+        || trimmed.len() < MIN_PACKED_JSX_LINE_CHARS
+        || is_type_declaration_line(trimmed)
+    {
         return None;
     }
     let tags = count_jsx_open_tags(trimmed);
@@ -62,6 +70,13 @@ fn detect_packed_jsx(family: LanguageFamily, trimmed: &str) -> Option<String> {
             trimmed.len()
         )
     })
+}
+
+fn is_jsx_path(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx"))
 }
 
 fn detect_dense_wide_code(code_trimmed: &str) -> Option<String> {
@@ -85,11 +100,11 @@ fn count_control_markers(code: &str) -> usize {
     total
 }
 
-fn detect_packed_statements(code: &str) -> Option<String> {
+fn detect_packed_statements(family: LanguageFamily, code: &str) -> Option<String> {
     if is_type_declaration_line(code) {
         return None;
     }
-    let count = count_top_level_statements(code);
+    let count = count_top_level_statements_for_family(family, code);
     let compact_len = non_whitespace_len(code);
     if count >= 3 || (count == 2 && compact_len >= MIN_TWO_STMT_GOLF_CHARS) {
         return Some(format!(
@@ -97,6 +112,84 @@ fn detect_packed_statements(code: &str) -> Option<String> {
         ));
     }
     None
+}
+
+fn count_top_level_statements_for_family(family: LanguageFamily, code: &str) -> usize {
+    if family == LanguageFamily::Go {
+        return count_go_top_level_statements(code);
+    }
+    count_top_level_statements(code)
+}
+
+/// Go `for init; cond; post {`, `if init; cond {`, and `switch init; expr {`
+/// headers use unparenthesized semicolons before `{`. Ignore those idiomatic
+/// header semicolons while still flagging packed statements outside or inside `{}`.
+fn count_go_top_level_statements(code: &str) -> usize {
+    let trimmed = code.trim();
+    let header_body = trimmed
+        .strip_prefix("} else ")
+        .or_else(|| trimmed.strip_prefix("else "))
+        .unwrap_or(trimmed)
+        .trim_start();
+
+    let header_semis_allowed = if header_body.starts_with("for ") {
+        2usize
+    } else if header_body.starts_with("if ") || header_body.starts_with("switch ") {
+        1usize
+    } else {
+        return count_top_level_statements(code);
+    };
+
+    let Some(open_brace) = find_top_level_open_brace(header_body) else {
+        return 1;
+    };
+    let header = &header_body[..open_brace];
+    let header_semis = count_top_level_semicolons(header);
+    if header_semis > header_semis_allowed {
+        return count_top_level_statements(code);
+    }
+    let after_brace = header_body[open_brace + 1..].trim();
+    if after_brace.is_empty() {
+        return 1;
+    }
+    let inner = after_brace.strip_suffix('}').unwrap_or(after_brace).trim();
+    if inner.is_empty() {
+        return 1;
+    }
+    count_top_level_statements(inner)
+}
+
+fn find_top_level_open_brace(code: &str) -> Option<usize> {
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    for (idx, ch) in code.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            '{' if paren_depth == 0 && bracket_depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn count_top_level_semicolons(code: &str) -> usize {
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut count = 0;
+    for ch in code.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ';' if paren_depth == 0 && bracket_depth == 0 => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 fn detect_packed_single_line_function(code: &str) -> Option<String> {
@@ -206,11 +299,18 @@ fn is_executable_segment(segment: &str) -> bool {
 }
 
 fn count_jsx_open_tags(raw_line: &str) -> usize {
-    let bytes = raw_line.as_bytes();
+    let code = strip_code_line_literals_and_comments_for_family(
+        raw_line,
+        Some(LanguageFamily::JavaScriptTypeScript),
+    );
+    let bytes = code.as_bytes();
     let mut count = 0;
     let mut idx = 0;
     while idx + 1 < bytes.len() {
-        if bytes[idx] == b'<' && bytes[idx + 1].is_ascii_alphabetic() {
+        if bytes[idx] == b'<'
+            && bytes[idx + 1].is_ascii_alphabetic()
+            && is_jsx_tag_position(&code, bytes, idx)
+        {
             count += 1;
         }
         idx += 1;
@@ -218,60 +318,30 @@ fn count_jsx_open_tags(raw_line: &str) -> usize {
     count
 }
 
-pub(super) fn detect_rust_silent_swallow(lines: &[&str], index: usize) -> Option<String> {
-    let trimmed = lines[index].trim();
-    if trimmed.starts_with("//") || trimmed.starts_with("/*") {
-        return None;
-    }
-    let code =
-        strip_code_line_literals_and_comments_for_family(trimmed, Some(LanguageFamily::Rust));
-    let compact: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if compact.contains("Err(_)=>{}") || compact.contains("Err(_)=>()") {
-        if line_has_substantive_comment(trimmed) {
-            return None;
+fn is_jsx_tag_position(code: &str, bytes: &[u8], lt_idx: usize) -> bool {
+    // Reject TS generic type arguments (`Record<string, Map<...>>`, `fn<T>(...)`).
+    if lt_idx > 0 {
+        let prev = bytes[lt_idx - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | b'?') {
+            return false;
         }
-        return Some("Rust `Err(_)` match arm silently discards errors without explanation".into());
     }
-    if compact.ends_with("Err(_)=>{")
-        && !line_has_substantive_comment(trimmed)
-        && rust_braced_arm_is_silent(lines, index)
+    // Parse tag name `[A-Za-z][A-Za-z0-9_.:-]*`.
+    let mut end = lt_idx + 1;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'.' | b':' | b'-'))
     {
-        return Some("Rust `Err(_)` match arm silently discards errors without explanation".into());
+        end += 1;
     }
-    None
-}
-
-fn line_has_substantive_comment(raw_line: &str) -> bool {
-    if let Some((_, comment)) = raw_line.split_once("//")
-        && is_substantive_comment(comment)
-    {
-        return true;
-    }
-    if let Some((_, rest)) = raw_line.split_once("/*") {
-        let comment = rest.split("*/").next().unwrap_or(rest);
-        if is_substantive_comment(comment) {
-            return true;
-        }
-    }
-    false
-}
-
-fn rust_braced_arm_is_silent(lines: &[&str], index: usize) -> bool {
-    for line in lines.iter().skip(index + 1).take(6) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "}" || trimmed == "}," {
-            return true;
-        }
-        if trimmed.starts_with("//") || trimmed.starts_with("/*") {
-            if is_substantive_comment(trimmed) {
-                return false;
-            }
-            continue;
-        }
+    let Some(&after) = bytes.get(end) else {
+        return false;
+    };
+    // Reject TS generic parameter lists like `<T, U>` or `<T extends Foo>`.
+    if !matches!(after, b'>' | b'/' | b' ' | b'\t') {
         return false;
     }
-    false
+    if after.is_ascii_whitespace() && code[end..].trim_start().starts_with("extends ") {
+        return false;
+    }
+    true
 }

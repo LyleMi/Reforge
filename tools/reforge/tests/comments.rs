@@ -345,18 +345,24 @@ fn all_applies_in_one_command_and_rejects_narrowing_selectors() {
 #[test]
 fn cleans_mixed_language_workspace_with_existing_scope_filters() {
     let workspace = TestWorkspace::new();
-    for (name, source) in [
+    let mut active_files = vec![
         ("module.py", "# remove\nx = '# literal'\n"),
-        (
+        ("Gemfile", "# remove\nsource 'https://example.com'\n"),
+        ("lib.rs", "// remove\nconst X: &str = \"// literal\";\n"),
+    ];
+    if cfg!(feature = "extended-comments") {
+        active_files.push((
             "header.hpp",
             "/* remove */\nconst char *x = \"// literal\";\n",
-        ),
-        ("config.yaml", "# remove\nx: '# literal'\n"),
-        ("Gemfile", "# remove\nsource 'https://example.com'\n"),
+        ));
+        active_files.push(("config.yaml", "# remove\nx: '# literal'\n"));
+    }
+    let ignored_files = [
         ("target/generated.py", "# keep\n"),
-        ("ignored/config.yaml", "# keep\n"),
-        (".hidden.lua", "-- keep\n"),
-    ] {
+        ("ignored/module.py", "# keep\n"),
+        (".hidden.py", "# keep\n"),
+    ];
+    for (name, source) in active_files.iter().chain(ignored_files.iter()) {
         let path = workspace.0.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, source).unwrap();
@@ -374,22 +380,24 @@ fn cleans_mixed_language_workspace_with_existing_scope_filters() {
     let first = success(workspace.run(&args));
     assert_eq!(first, success(workspace.run(&args)));
     let plan: serde_json::Value = serde_json::from_str(&first).unwrap();
-    assert_eq!(plan["files"].as_array().unwrap().len(), 4);
+    assert_eq!(plan["files"].as_array().unwrap().len(), active_files.len());
     assert!(plan["skipped"].as_array().unwrap().is_empty());
     fs::write(workspace.0.join("mixed.json"), first).unwrap();
     success(workspace.run(&["comments", "clean", "--plan", "mixed.json", "--apply"]));
-    for name in ["module.py", "header.hpp", "config.yaml", "Gemfile"] {
+    for (name, _) in &active_files {
         assert!(
             !fs::read_to_string(workspace.0.join(name))
                 .unwrap()
-                .contains("remove")
+                .contains("remove"),
+            "{name} should have removed comment"
         );
     }
-    for name in ["target/generated.py", "ignored/config.yaml", ".hidden.lua"] {
+    for (name, _) in &ignored_files {
         assert!(
             fs::read_to_string(workspace.0.join(name))
                 .unwrap()
-                .contains("keep")
+                .contains("keep"),
+            "{name} should remain untouched"
         );
     }
 }

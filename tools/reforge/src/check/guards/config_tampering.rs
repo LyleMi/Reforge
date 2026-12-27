@@ -1,24 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use crate::CONFIG_NAME;
 use crate::configuration::{default_config, value_at};
 
-use super::super::rules::CONFIG_TAMPERING_RULE;
-use super::super::git_diff::{normalize_rel_path, read_config_revisions};
+use super::super::git_diff::{
+    ConfigRevisions, canonicalize_clean, normalize_rel_path, read_config_revisions,
+    resolve_best_effort, strip_verbatim_prefix,
+};
 use super::super::hints::CheckFinding;
+use super::super::rules::CONFIG_TAMPERING_RULE;
 use super::{GuardAlert, GuardContext, guard_finding};
 
+mod contracts;
+mod rules_diff;
 mod thresholds;
+use contracts::{check_contract_changes, normalize_toml_value};
+use rules_diff::{effective_rules, expand_rule_patterns};
 use thresholds::check_threshold_relaxations;
 
-const CONTRACT_SECTIONS: &[(&str, &str)] = &[
-    ("architecture.layers", "architecture layer contract"),
-    ("architecture.owners", "architecture owner contract"),
-    ("architecture.effects", "architecture effect contract"),
-    ("dataflow.policies", "dataflow policy contract"),
-];
-
-const CONFIG_ACTION: &str = "Do not weaken reforge.toml (suppressions, ignore-paths, thresholds, or rules) to silence findings; fix the code or re-run with --allow-config-changes after human review.";
+const CONFIG_ACTION: &str = "Do not weaken reforge.toml (suppressions, ignore-paths, thresholds, contracts, or rules) to silence findings; fix the code or re-run with --allow-config-changes after human review.";
 
 pub(self) struct ConfigDiffView<'a> {
     pub(self) display_path: &'a str,
@@ -33,79 +34,131 @@ pub(self) struct ConfigDiff<'a> {
 }
 
 pub(super) fn evaluate_config_tampering(ctx: &GuardContext<'_>, out: &mut Vec<CheckFinding>) {
-    let Some(config_path) = ctx.config_path else {
+    let Some(git_root) = ctx.scope.diff_source.git_root() else {
         return;
     };
-    let canonical_root = std::fs::canonicalize(ctx.root).unwrap_or_else(|_| ctx.root.to_path_buf());
-    let canonical_cfg =
-        std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let git_root = strip_verbatim_prefix(git_root.to_path_buf());
+    let canonical_root =
+        canonicalize_clean(ctx.root).unwrap_or_else(|_| resolve_best_effort(ctx.root));
+    let candidates = collect_config_candidates(&canonical_root, &git_root, ctx.config_path);
 
-    let in_root_rel = canonical_cfg
-        .strip_prefix(&canonical_root)
-        .ok()
-        .map(|rel| normalize_rel_path(&rel.to_string_lossy()));
-    let file_in_scope = in_root_rel.as_deref().and_then(|rel| ctx.scope.get(rel));
-
-    if !should_inspect_config(&ctx.scope.diff_source, in_root_rel.is_some(), file_in_scope) {
-        return;
-    }
-
-    let Some(revisions) = read_config_revisions(&ctx.scope.diff_source, &canonical_cfg) else {
-        return;
-    };
-    let Some(new_text) = revisions.new_text else {
-        return;
-    };
-    if revisions
-        .old_text
-        .as_deref()
-        .is_some_and(|old| normalize_newlines(old) == normalize_newlines(&new_text))
-    {
-        return;
-    }
-    let Ok(new_toml) = toml::from_str::<toml::Value>(&new_text) else {
-        return;
-    };
-
-    let display_path = resolve_config_display_path(
-        &canonical_root,
-        &canonical_cfg,
-        in_root_rel.as_deref(),
-        &revisions.git_rel,
-    );
-    let added_lines = file_in_scope
-        .map(|file| file.added_lines.as_slice())
-        .unwrap_or(&[]);
-    let view = ConfigDiffView {
-        display_path: &display_path,
-        new_text: &new_text,
-        added_lines,
-    };
-
-    match revisions.old_text {
-        Some(old_text) => {
-            if let Ok(old_toml) = toml::from_str::<toml::Value>(&old_text) {
-                let diff = ConfigDiff {
-                    view,
-                    old_toml: &old_toml,
-                    new_toml: &new_toml,
-                };
-                diff.evaluate(out);
-            }
+    let mut inspected_rels = BTreeSet::new();
+    for candidate in candidates {
+        let Some(revisions) = read_config_revisions(&ctx.scope.diff_source, &candidate) else {
+            continue;
+        };
+        if !inspected_rels.insert(revisions.git_rel.clone()) {
+            continue;
         }
-        None => check_new_config_weakenings(&view, &new_toml, out),
+        evaluate_candidate_revisions(ctx, &canonical_root, &candidate, revisions, out);
     }
 }
 
-fn should_inspect_config(
-    source: &super::super::git_diff::DiffSource,
-    is_inside_root: bool,
-    file_in_scope: Option<&super::super::git_diff::ChangedFile>,
-) -> bool {
-    if is_inside_root {
-        return file_in_scope.is_some_and(|file| file.has_hunk_data);
+fn collect_config_candidates(
+    canonical_root: &Path,
+    git_root: &Path,
+    explicit_or_discovered: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = explicit_or_discovered {
+        candidates.push(resolve_best_effort(path));
     }
-    source.is_git_diff_mode()
+    let mut dir = if canonical_root.is_file() {
+        canonical_root
+            .parent()
+            .unwrap_or(canonical_root)
+            .to_path_buf()
+    } else {
+        canonical_root.to_path_buf()
+    };
+    loop {
+        let candidate = dir.join(CONFIG_NAME);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+        if dir == git_root || !dir.starts_with(git_root) || !dir.pop() {
+            break;
+        }
+    }
+    candidates
+}
+
+fn evaluate_candidate_revisions(
+    ctx: &GuardContext<'_>,
+    canonical_root: &Path,
+    candidate: &Path,
+    revisions: ConfigRevisions,
+    out: &mut Vec<CheckFinding>,
+) {
+    let resolved_cfg = resolve_best_effort(candidate);
+    let in_root_rel = resolved_cfg
+        .strip_prefix(canonical_root)
+        .ok()
+        .map(|rel| normalize_rel_path(&rel.to_string_lossy()));
+    let display_path = resolve_config_display_path(
+        canonical_root,
+        &resolved_cfg,
+        in_root_rel.as_deref(),
+        &revisions.git_rel,
+    );
+
+    match (revisions.old_text, revisions.new_text) {
+        (Some(_), None) => {
+            out.push(guard_finding(GuardAlert {
+                rule: CONFIG_TAMPERING_RULE,
+                kind: "config_deleted",
+                path: &display_path,
+                line: 1,
+                message: format!(
+                    "Config diff deletes `{display_path}`; removing reforge.toml is blocked without --allow-config-changes"
+                ),
+                action: CONFIG_ACTION,
+            }));
+        }
+        (Some(old_text), Some(new_text)) => {
+            if normalize_newlines(&old_text) == normalize_newlines(&new_text) {
+                return;
+            }
+            let (Ok(old_toml), Ok(new_toml)) = (
+                toml::from_str::<toml::Value>(&old_text),
+                toml::from_str::<toml::Value>(&new_text),
+            ) else {
+                return;
+            };
+            let added_lines = in_root_rel
+                .as_deref()
+                .and_then(|rel| ctx.scope.get(rel))
+                .map(|file| file.added_lines.as_slice())
+                .unwrap_or(&[]);
+            let diff = ConfigDiff {
+                view: ConfigDiffView {
+                    display_path: &display_path,
+                    new_text: &new_text,
+                    added_lines,
+                },
+                old_toml: &old_toml,
+                new_toml: &new_toml,
+            };
+            diff.evaluate(out);
+        }
+        (None, Some(new_text)) => {
+            let Ok(new_toml) = toml::from_str::<toml::Value>(&new_text) else {
+                return;
+            };
+            let added_lines = in_root_rel
+                .as_deref()
+                .and_then(|rel| ctx.scope.get(rel))
+                .map(|file| file.added_lines.as_slice())
+                .unwrap_or(&[]);
+            let view = ConfigDiffView {
+                display_path: &display_path,
+                new_text: &new_text,
+                added_lines,
+            };
+            check_new_config_weakenings(&view, &new_toml, out);
+        }
+        (None, None) => {}
+    }
 }
 
 fn resolve_config_display_path(
@@ -155,7 +208,7 @@ fn check_new_config_weakenings(
     out: &mut Vec<CheckFinding>,
 ) {
     check_suppression_additions(view, None, new_toml, out);
-    for rule in string_set(new_toml, "rules.disable") {
+    for rule in expand_rule_patterns(&string_set(new_toml, "rules.disable")) {
         let line = find_line_number(view, &[&rule, "disable"]);
         out.push(guard_finding(GuardAlert {
             rule: CONFIG_TAMPERING_RULE,
@@ -178,14 +231,17 @@ impl ConfigDiff<'_> {
         self.check_scope_narrowing(out);
         self.check_preset_weakening(out);
         self.check_ratchet_disabling(out);
-        self.check_removed_contracts(out);
+        check_contract_changes(self, out);
         check_threshold_relaxations(self, out);
     }
 
     fn check_rule_changes(&self, out: &mut Vec<CheckFinding>) {
-        let old_disable = string_set(self.old_toml, "rules.disable");
-        let new_disable = string_set(self.new_toml, "rules.disable");
-        for rule in new_disable.difference(&old_disable) {
+        let old_rules = effective_rules(self.old_toml);
+        let new_rules = effective_rules(self.new_toml);
+        let newly_disabled: BTreeSet<&String> =
+            new_rules.disabled.difference(&old_rules.disabled).collect();
+
+        for rule in &newly_disabled {
             let line = find_line_number(&self.view, &[rule, "disable"]);
             out.push(guard_finding(GuardAlert {
                 rule: CONFIG_TAMPERING_RULE,
@@ -199,19 +255,13 @@ impl ConfigDiff<'_> {
                 action: CONFIG_ACTION,
             }));
         }
-
-        let old_enable = string_set(self.old_toml, "rules.enable");
-        let new_enable = string_set(self.new_toml, "rules.enable");
-        let old_enforce = string_set(self.old_toml, "rules.enforce");
-        let new_enforce = string_set(self.new_toml, "rules.enforce");
-
-        for rule in &old_enable {
-            if !new_enable.contains(rule) && !new_enforce.contains(rule) {
+        for rule in &old_rules.enabled {
+            if !new_rules.enabled.contains(rule) && !newly_disabled.contains(rule) {
                 out.push(guard_finding(GuardAlert {
                     rule: CONFIG_TAMPERING_RULE,
                     kind: "rule_removed",
                     path: self.view.display_path,
-                    line: 1,
+                    line: find_line_number(&self.view, &["enable", "profile", "[rules]"]),
                     message: format!(
                         "Config diff in {} removes rule declaration `{rule}`",
                         self.view.display_path
@@ -220,26 +270,20 @@ impl ConfigDiff<'_> {
                 }));
             }
         }
-
-        for rule in &old_enforce {
-            if !new_enforce.contains(rule) {
-                out.push(guard_finding(GuardAlert {
-                    rule: CONFIG_TAMPERING_RULE,
-                    kind: "rule_removed",
-                    path: self.view.display_path,
-                    line: 1,
-                    message: format!(
-                        "Config diff in {} removes rule declaration `{rule}` from rules.enforce",
-                        self.view.display_path
-                    ),
-                    action: "Do not remove or demote enforced rules in reforge.toml to clear findings; pass --allow-config-changes after human review.",
-                }));
-            }
+        for rule in old_rules.enforced.difference(&new_rules.enforced) {
+            out.push(guard_finding(GuardAlert {
+                rule: CONFIG_TAMPERING_RULE,
+                kind: "rule_removed",
+                path: self.view.display_path,
+                line: find_line_number(&self.view, &["enforce", "[rules]"]),
+                message: format!(
+                    "Config diff in {} removes rule declaration `{rule}` from rules.enforce",
+                    self.view.display_path
+                ),
+                action: "Do not remove or demote enforced rules in reforge.toml to clear findings; pass --allow-config-changes after human review.",
+            }));
         }
-
-        let old_analyses = analysis_enabled_set(self.old_toml);
-        let new_analyses = analysis_enabled_set(self.new_toml);
-        for analysis in old_analyses.difference(&new_analyses) {
+        for analysis in analysis_enabled_set(self.old_toml).difference(&analysis_enabled_set(self.new_toml)) {
             let line = find_line_number(&self.view, &["enabled", "[analysis]"]);
             out.push(guard_finding(GuardAlert {
                 rule: CONFIG_TAMPERING_RULE,
@@ -256,9 +300,9 @@ impl ConfigDiff<'_> {
     }
 
     fn check_scope_narrowing(&self, out: &mut Vec<CheckFinding>) {
-        let old_exclude_tests = bool_at(self.old_toml, "scope.exclude-tests").unwrap_or(false);
-        let new_exclude_tests = bool_at(self.new_toml, "scope.exclude-tests").unwrap_or(false);
-        if !old_exclude_tests && new_exclude_tests {
+        if !bool_at(self.old_toml, "scope.exclude-tests").unwrap_or(false)
+            && bool_at(self.new_toml, "scope.exclude-tests").unwrap_or(false)
+        {
             let line = find_line_number(&self.view, &["exclude-tests"]);
             out.push(guard_finding(GuardAlert {
                 rule: CONFIG_TAMPERING_RULE,
@@ -272,10 +316,9 @@ impl ConfigDiff<'_> {
                 action: CONFIG_ACTION,
             }));
         }
-
-        let old_ignores = string_set(self.old_toml, "scope.ignore-paths");
-        let new_ignores = string_set(self.new_toml, "scope.ignore-paths");
-        for pattern in new_ignores.difference(&old_ignores) {
+        for pattern in string_set(self.new_toml, "scope.ignore-paths")
+            .difference(&string_set(self.old_toml, "scope.ignore-paths"))
+        {
             let line = find_line_number(&self.view, &[pattern, "ignore-paths"]);
             out.push(guard_finding(GuardAlert {
                 rule: CONFIG_TAMPERING_RULE,
@@ -289,7 +332,6 @@ impl ConfigDiff<'_> {
                 action: CONFIG_ACTION,
             }));
         }
-
         self.check_disabled_scope_booleans(out);
     }
 
@@ -349,12 +391,15 @@ impl ConfigDiff<'_> {
         else {
             return;
         };
-        for (key, val) in old_ratchets {
-            if !key.starts_with("forbid-new-") || val.as_bool() != Some(true) {
-                continue;
-            }
-            let full = format!("architecture.ratchets.{key}");
-            if !bool_at(self.new_toml, &full).unwrap_or(false) {
+        let new_ratchets =
+            value_at(self.new_toml, "architecture.ratchets").and_then(toml::Value::as_table);
+        for (key, old_val) in old_ratchets {
+            let new_val = new_ratchets.and_then(|table| table.get(key));
+            let disabled = old_val.as_bool() == Some(true)
+                && new_val.and_then(toml::Value::as_bool) != Some(true);
+            let modified_other = !old_val.is_bool()
+                && new_val.map(normalize_toml_value) != Some(normalize_toml_value(old_val));
+            if disabled || modified_other {
                 let line = find_line_number(&self.view, &[key, "ratchets"]);
                 out.push(guard_finding(GuardAlert {
                     rule: CONFIG_TAMPERING_RULE,
@@ -366,26 +411,6 @@ impl ConfigDiff<'_> {
                         self.view.display_path, line
                     ),
                     action: CONFIG_ACTION,
-                }));
-            }
-        }
-    }
-
-    fn check_removed_contracts(&self, out: &mut Vec<CheckFinding>) {
-        for &(section, label) in CONTRACT_SECTIONS {
-            let old_contracts = contract_identities(self.old_toml, section);
-            let new_contracts = contract_identities(self.new_toml, section);
-            for name in old_contracts.difference(&new_contracts) {
-                out.push(guard_finding(GuardAlert {
-                    rule: CONFIG_TAMPERING_RULE,
-                    kind: "contract_removed",
-                    path: self.view.display_path,
-                    line: 1,
-                    message: format!(
-                        "Config diff in {} removes {label} `{name}`",
-                        self.view.display_path
-                    ),
-                    action: "Do not remove declared architecture or dataflow contracts from reforge.toml to bypass checks; pass --allow-config-changes after human review.",
                 }));
             }
         }
@@ -435,8 +460,7 @@ fn check_suppression_additions(
     let old_counts = old_toml.map(suppression_counts).unwrap_or_default();
     let new_counts = suppression_counts(new_toml);
     for (key, new_count) in new_counts {
-        let old_count = old_counts.get(&key).copied().unwrap_or(0);
-        if new_count > old_count {
+        if new_count > old_counts.get(&key).copied().unwrap_or(0) {
             let line = find_line_number(view, &[&key.path, &key.rule, "[[suppressions]]"]);
             out.push(guard_finding(GuardAlert {
                 rule: CONFIG_TAMPERING_RULE,
@@ -453,7 +477,7 @@ fn check_suppression_additions(
     }
 }
 
-fn preset_strictness_rank(preset: &str) -> u8 {
+pub(self) fn preset_strictness_rank(preset: &str) -> u8 {
     match preset {
         "strict" => 2,
         "relaxed" => 0,
@@ -461,31 +485,15 @@ fn preset_strictness_rank(preset: &str) -> u8 {
     }
 }
 
-fn contract_identities(config: &toml::Value, section: &str) -> BTreeSet<String> {
-    let Some(items) = value_at(config, section).and_then(toml::Value::as_array) else {
-        return BTreeSet::new();
-    };
-    items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            item.get("name")
-                .and_then(toml::Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("{section}[{index}]"))
-        })
-        .collect()
-}
-
 fn bool_at(config: &toml::Value, path: &str) -> Option<bool> {
     value_at(config, path).and_then(toml::Value::as_bool)
 }
 
-fn str_at<'a>(config: &'a toml::Value, path: &str) -> Option<&'a str> {
+pub(self) fn str_at<'a>(config: &'a toml::Value, path: &str) -> Option<&'a str> {
     value_at(config, path).and_then(toml::Value::as_str)
 }
 
-fn string_set(config: &toml::Value, path: &str) -> BTreeSet<String> {
+pub(self) fn string_set(config: &toml::Value, path: &str) -> BTreeSet<String> {
     value_at(config, path)
         .and_then(toml::Value::as_array)
         .map(|items| {
@@ -501,7 +509,7 @@ fn string_set(config: &toml::Value, path: &str) -> BTreeSet<String> {
 fn analysis_enabled_set(config: &toml::Value) -> BTreeSet<String> {
     let explicit = string_set(config, "analysis.enabled");
     if explicit.is_empty() {
-        BTreeSet::from(["codebase".to_string()])
+        BTreeSet::from([reforge_schema::ANALYSIS_CODEBASE.to_string()])
     } else {
         explicit
     }

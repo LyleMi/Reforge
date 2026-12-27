@@ -8,9 +8,6 @@ exclude-tests = true
 ignore-paths = [
   "crates/reforge-output/assets/report-app.js",
   "web/report-app/src/vite-env.d.ts",
-  "tools/reforge-workflow",
-  "crates/reforge-unity-engine",
-  "tools/reforge-unity",
   "playground/fixtures",
 ]
 

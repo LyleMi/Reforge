@@ -9,7 +9,7 @@
 - [User Guide](user-guide.md)
 - [Agent & CI Integrations](integrations.md)
 - [GitHub Action](github-action.md)
-- [Diff Check & Agent Workflows](agent-workflows.md)
+- [Diff Check & Agent Guardrails](agent-workflows.md)
 - [Pick and clean comments](comments.md)
 - [Configuration](configuration.md)
 
@@ -31,6 +31,4 @@
 
 - [Architecture](architecture.md)
 - [Contributing](contributing.md)
-- [Release & Calibration](release.md)
-  - [Calibration Samples](calibration-samples.md)
-- [Upgrading from 0.1 to 0.2](upgrading-to-0.2.md)
+- [Release](release.md)

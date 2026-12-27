@@ -67,6 +67,7 @@ export default function generateReport() {
   for (const scenario of Object.keys(scenarios)) {
     const fixture = resolve(repositoryRoot, "playground/fixtures", scenario);
     const output = resolve(siteRoot, "playground/reports", scenario, "index.html");
+    const jsonOutput = resolve(siteRoot, "playground/reports", scenario, "report.json");
     mkdirSync(dirname(output), { recursive: true });
     execFileSync(
       reforgeBin,
@@ -79,6 +80,8 @@ export default function generateReport() {
         "html",
         "--output-file",
         output,
+        "--json-output",
+        jsonOutput,
         "--reproducible",
       ],
       { cwd: repositoryRoot, stdio: "inherit" },

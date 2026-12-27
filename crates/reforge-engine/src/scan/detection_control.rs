@@ -1,10 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::detectors::similarity::SourceFile;
-use crate::model::{DetectedEvidence, Rule, SuppressionSummary, serialized_rule};
+use crate::index::SourceFile;
+use crate::model::{
+    DetectedEvidence, Rule, SuppressionSummary, UnusedConfigSuppression, serialized_rule,
+};
 
 use super::config::ConfigSuppression;
 
@@ -21,18 +23,20 @@ pub(super) fn apply_detection_controls(
     root: &Path,
     config_suppressions: &[ConfigSuppression],
 ) -> Result<DetectionControlTelemetry> {
-    let suppressions = Suppressions::load(root, detections, sources, config_suppressions)?;
+    let mut suppressions = Suppressions::load(root, sources, config_suppressions)?;
     let mut telemetry = DetectionControlTelemetry::default();
     let mut retained = Vec::with_capacity(detections.len());
 
     for detection in detections.drain(..) {
-        if suppressions.matches(&detection) {
+        if suppressions.match_and_mark(&detection) {
             telemetry.suppression_summary.record(&detection);
         } else {
             retained.push(detection);
         }
     }
 
+    telemetry.suppression_summary.unused_config_suppressions =
+        suppressions.unused_config_suppressions();
     *detections = retained;
     Ok(telemetry)
 }
@@ -46,7 +50,6 @@ struct Suppressions {
 impl Suppressions {
     fn load(
         root: &Path,
-        detections: &[DetectedEvidence],
         sources: &[SourceFile],
         config_suppressions: &[ConfigSuppression],
     ) -> Result<Self> {
@@ -71,78 +74,86 @@ impl Suppressions {
                     suppression.path
                 );
             }
+            let normalized_path = normalize_control_path(&suppression.path);
+            let label = format_config_suppression_label(
+                suppression.rule.as_deref(),
+                kinds.as_ref(),
+                &normalized_path,
+                suppression.line,
+            );
             rules.push(SuppressionRule {
-                path: normalize_control_path(&suppression.path),
+                path: normalized_path,
                 kinds,
                 line: suppression.line,
                 scope: SuppressionScope::Config,
+                label: Some(label),
+                matched: false,
             });
         }
 
-        let mut inline_rules = InlineRuleLoader::new(root.clone(), sources);
-        rules.extend(inline_rules.load(detections)?);
+        // Validate and load inline directives across ALL scanned files (not only files
+        // that happened to emit detections on this run).
+        for file in sources {
+            if !file.source.contains(DIRECTIVE_PREFIX) {
+                continue;
+            }
+            let path = normalize_control_path(&file.display_path);
+            rules.extend(parse_inline_suppressions(&path, file.source.as_ref())?);
+        }
 
         Ok(Self { root, rules })
     }
 
-    fn matches(&self, detection: &DetectedEvidence) -> bool {
+    fn match_and_mark(&mut self, detection: &DetectedEvidence) -> bool {
+        let mut suppressed = false;
+        for rule in &mut self.rules {
+            if rule.matches(detection, self.root.as_str()) {
+                rule.matched = true;
+                suppressed = true;
+            }
+        }
+        suppressed
+    }
+
+    fn unused_config_suppressions(&self) -> Vec<UnusedConfigSuppression> {
         self.rules
             .iter()
-            .any(|rule| rule.matches(detection, self.root.as_str()))
+            .filter(|rule| rule.scope == SuppressionScope::Config && !rule.matched)
+            .filter_map(|rule| {
+                let label = rule.label.clone()?;
+                let single_rule = rule
+                    .kinds
+                    .as_ref()
+                    .and_then(|kinds| (kinds.len() == 1).then(|| *kinds.iter().next().unwrap()));
+                Some(UnusedConfigSuppression {
+                    rule: single_rule,
+                    label,
+                })
+            })
+            .collect()
     }
 }
 
-#[derive(Debug)]
-struct InlineRuleLoader<'a> {
-    root: String,
-    sources: BTreeMap<String, &'a str>,
-    by_path: BTreeMap<String, Vec<SuppressionRule>>,
-}
-
-impl<'a> InlineRuleLoader<'a> {
-    fn new(root: String, source_files: &'a [SourceFile]) -> Self {
-        let mut sources = BTreeMap::new();
-        for file in source_files {
-            sources.insert(
-                normalize_control_path(&file.display_path),
-                file.source.as_ref(),
-            );
-            sources.insert(
-                normalize_control_path(&display_path(&file.path)),
-                file.source.as_ref(),
-            );
-        }
-        Self {
-            root,
-            sources,
-            by_path: BTreeMap::new(),
-        }
-    }
-
-    fn load(&mut self, detections: &[DetectedEvidence]) -> Result<Vec<SuppressionRule>> {
-        for detection in detections {
-            let path = normalize_control_path(&detection.path);
-            if self.by_path.contains_key(&path) {
-                continue;
-            }
-            let relative = relative_to_root(&path, &self.root);
-            let source = self
-                .sources
-                .get(&path)
-                .or_else(|| self.sources.get(relative))
-                .copied();
-            let Some(source) = source else {
-                self.by_path.insert(path, Vec::new());
-                continue;
-            };
-            let path_rules = parse_inline_suppressions(&path, source)?;
-            self.by_path.insert(path, path_rules);
-        }
-
-        Ok(std::mem::take(&mut self.by_path)
-            .into_values()
-            .flatten()
-            .collect())
+fn format_config_suppression_label(
+    explicit_rule: Option<&str>,
+    kinds: Option<&BTreeSet<Rule>>,
+    normalized_path: &str,
+    line: Option<usize>,
+) -> String {
+    let rule_name = explicit_rule.map(str::to_owned).unwrap_or_else(|| {
+        kinds
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .map(|kind| kind.rule_id())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|| "*".into())
+    });
+    match line {
+        Some(line) => format!("{rule_name} @ {normalized_path}:{line}"),
+        None => format!("{rule_name} @ {normalized_path}"),
     }
 }
 
@@ -160,6 +171,8 @@ struct SuppressionRule {
     kinds: Option<BTreeSet<Rule>>,
     line: Option<usize>,
     scope: SuppressionScope,
+    label: Option<String>,
+    matched: bool,
 }
 
 impl SuppressionRule {
@@ -186,7 +199,7 @@ impl SuppressionRule {
 }
 
 #[derive(Clone, Copy)]
-struct CommentStyle {
+pub(super) struct CommentStyle {
     slash_slash: bool,
     hash: bool,
     c_block: bool,
@@ -196,7 +209,7 @@ struct CommentStyle {
 }
 
 impl CommentStyle {
-    fn for_path(path: &str) -> Self {
+    pub(super) fn for_path(path: &str) -> Self {
         match crate::lang::language_name_for_path(Path::new(path)) {
             Some("python" | "ruby" | "bash") => Self {
                 slash_slash: false,
@@ -264,6 +277,8 @@ fn parse_inline_suppressions(path: &str, source: &str) -> Result<Vec<Suppression
                     kinds: directive.kinds,
                     line: Some(index + 1),
                     scope: directive.scope,
+                    label: None,
+                    matched: false,
                 });
             }
         }
@@ -271,7 +286,7 @@ fn parse_inline_suppressions(path: &str, source: &str) -> Result<Vec<Suppression
     Ok(rules)
 }
 
-fn extract_line_comment_segments(
+pub(super) fn extract_line_comment_segments(
     line: &str,
     style: CommentStyle,
     block_closer: &mut Option<&'static str>,
@@ -483,14 +498,12 @@ fn parse_detection_kind(kind: &str) -> Result<Rule> {
         .strip_prefix("reforge.codebase.")
         .or_else(|| kind.strip_prefix("reforge.dataflow."))
         .unwrap_or(kind);
-    serde_json::from_value::<Rule>(serde_json::Value::String(normalized.to_string())).map_err(
-        |_| {
-            anyhow!(
-                "unknown detection kind '{kind}'; expected one of: {}",
-                known_detection_kinds().join(", ")
-            )
-        },
-    )
+    Rule::from_name(normalized).ok_or_else(|| {
+        anyhow!(
+            "unknown detection kind '{kind}'; expected one of: {}",
+            known_detection_kinds().join(", ")
+        )
+    })
 }
 
 fn path_matches(rule_path: &str, detection_path: &str, root: &str) -> bool {
@@ -523,71 +536,5 @@ fn known_detection_kinds() -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::evidence_analysis::DetectedEvidenceInput;
-    use crate::model::{DetectedMeasurement, MetricId};
-
-    fn large_file_detection(path: &str, line: usize) -> DetectedEvidence {
-        DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LargeFile,
-                path,
-                Some(line),
-                "large file",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FileLoc,
-                    900,
-                    800,
-                    "lines",
-                )],
-            )
-            .with_file_subject(),
-        )
-    }
-
-    #[test]
-    fn reads_in_memory_sources_ignores_strings_and_matches_comments() {
-        let sources = vec![
-            SourceFile::new(
-                "src/string_only.rs",
-                "const S: &str = \"// reforge:ignore-file\";\nfn f() {}\n",
-            ),
-            SourceFile::new(
-                "src/commented.rs",
-                "/* reforge:ignore-file large_file */\nfn f() {}\n",
-            ),
-            SourceFile::new(
-                "src/python.py",
-                "s = '# reforge:ignore-file'\n# reforge:ignore-next-line large_file\nx = 1\n",
-            ),
-        ];
-
-        let mut detections = vec![
-            large_file_detection("src/string_only.rs", 1),
-            large_file_detection("src/commented.rs", 1),
-            large_file_detection("src/python.py", 3),
-        ];
-
-        let telemetry =
-            apply_detection_controls(&mut detections, &sources, Path::new("/nonexistent"), &[])
-                .unwrap();
-        assert_eq!(telemetry.suppression_summary.suppressed_count, 2);
-        assert_eq!(detections.len(), 1);
-        assert_eq!(detections[0].path, "src/string_only.rs");
-    }
-
-    #[test]
-    fn rejects_unknown_inline_rule_names_instead_of_file_wide_ignore() {
-        let sources = vec![SourceFile::new(
-            "src/typo.rs",
-            "// reforge:ignore-file largefile\nfn f() {}\n",
-        )];
-        let mut detections = vec![large_file_detection("src/typo.rs", 1)];
-        let err =
-            apply_detection_controls(&mut detections, &sources, Path::new("/nonexistent"), &[])
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("unknown detection kind 'largefile'"), "{err}");
-    }
-}
+#[path = "detection_control/tests.rs"]
+mod tests;

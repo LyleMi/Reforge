@@ -6,11 +6,25 @@ impl DynamicAnalyzer<'_> {
             NODE_IDENTIFIER => node_text(node, self.file)
                 .map(|name| self.resolve_binding(&name))
                 .unwrap_or_default(),
+            "this" => self.resolve_binding("this"),
             "call_expression" | "call" => self.eval_call(node),
-            "parenthesized_expression" => node
+            "parenthesized_expression"
+            | "await_expression"
+            | "await"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression" => node
                 .named_child(0)
                 .map(|child| self.eval_expr(child))
                 .unwrap_or_default(),
+            "type_assertion" => node
+                .child_by_field_name("body")
+                .or_else(|| node.named_child(1))
+                .or_else(|| node.named_child(0))
+                .map(|child| self.eval_expr(child))
+                .unwrap_or_default(),
+            "ternary_expression" => self.eval_ternary(node),
+            "conditional_expression" => self.eval_python_conditional(node),
             "member_expression" | "attribute" => self.eval_field(node, FlowEdgeKind::FieldRead),
             kind if is_literal(kind) => {
                 let node_id = self.add_node(
@@ -23,6 +37,36 @@ impl DynamicAnalyzer<'_> {
             }
             _ => self.eval_transformation(node),
         }
+    }
+
+    fn eval_ternary(&mut self, node: Node<'_>) -> Vec<NodeId> {
+        if let Some(condition) = node.child_by_field_name("condition") {
+            self.eval_expr(condition);
+        }
+        let mut values = Vec::new();
+        if let Some(consequence) = node.child_by_field_name("consequence") {
+            values.extend(self.eval_expr(consequence));
+        }
+        if let Some(alternative) = node.child_by_field_name("alternative") {
+            values.extend(self.eval_expr(alternative));
+        }
+        values.sort_unstable();
+        values.dedup();
+        values
+    }
+
+    fn eval_python_conditional(&mut self, node: Node<'_>) -> Vec<NodeId> {
+        let mut cursor = node.walk();
+        let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+        if children.len() == 3 {
+            self.eval_expr(children[1]);
+            let mut values = self.eval_expr(children[0]);
+            values.extend(self.eval_expr(children[2]));
+            values.sort_unstable();
+            values.dedup();
+            return values;
+        }
+        self.eval_transformation(node)
     }
 
     fn eval_transformation(&mut self, node: Node<'_>) -> Vec<NodeId> {

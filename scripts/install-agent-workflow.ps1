@@ -3,12 +3,8 @@ param(
     [ValidateSet("plugin", "skills-only")][string]$Mode = "plugin",
     [string]$PluginDir,
     [string]$SkillsDir,
-    [string]$AgentDir,
-    [switch]$SkipAgent,
     [switch]$SkipCli,
     [switch]$Force,
-    [switch]$WithUnity,
-    [switch]$WithGuard,
     [ValidateSet("codex", "claude", "agy", "dsh", "gemini", "opencode", "codebuddy", "cursor", "generic", "all")][string]$Agent = "codex",
     [string]$ProjectDir,
     [string]$RootDir,
@@ -24,13 +20,9 @@ Usage: scripts\install-agent-workflow.ps1 [options]
                                 and agy; opt-in plugin for claude).
   -PluginDir DIR                Exact plugin destination (codex, agy, or claude).
   -SkillsDir DIR                Exact skills parent directory.
-  -AgentDir DIR                 Exact custom-agent parent directory.
-  -SkipAgent                    Do not install the investigator agent.
   -SkipCli                      Do not install the Reforge CLI.
   -InstallCli                   Install the Reforge CLI (default).
   -Force                        Atomically replace an existing installation.
-  -WithUnity                    Also install the optional Unity analyzer CLI.
-  -WithGuard                    Also install the workflow CLI and plan/apply/verify skills.
   -Agent NAME                   Target agent: codex, claude, agy, dsh, gemini,
                                 opencode, codebuddy, cursor, generic, or all.
   -ProjectDir DIR               Install project-local files into DIR.
@@ -66,24 +58,21 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot = (Resolve-Path (Join-Path $scriptDir "..")).Path
 $explicitPluginDir = $PluginDir
 $explicitSkillsDir = $SkillsDir
-$explicitAgentDir = $AgentDir
 $skillsDirName = "skills"
 $agentsDocName = "AGENTS.md"
 $analyzeSkillRel = Join-Path $skillsDirName "reforge-analyze\SKILL.md"
+$startMarker = "<!-- reforge:start -->"
+$endMarker = "<!-- reforge:end -->"
 
 foreach ($required in @(
     ".codex-plugin\plugin.json",
     ".codex-plugin\bundle.json",
     ".claude-plugin\plugin.json",
+    ".claude-plugin\marketplace.json",
     ".antigravity-plugin\plugin.json",
     "hooks.json",
     "hooks\hooks.json",
-    "hooks\stop-common.sh",
-    "hooks\json-top-field.awk",
-    "hooks\json-escape.awk",
-    "hooks\reforge-agy-stop.sh",
-    "hooks\reforge-claude-stop.sh",
-    "hooks\reforge-stop.ps1",
+    "hooks\dsh-hooks.json",
     "integrations\dsh\cordis.patch.yml",
     $analyzeSkillRel
 )) {
@@ -142,171 +131,174 @@ function Install-DirectoryAtomic([string]$SourcePath, [string]$TargetPath) {
     Write-Host "Installed $targetFull"
 }
 
-function Get-SelectedSkills {
-    $selected = @("reforge-analyze")
-    if ($WithGuard) { $selected += @("reforge-plan", "reforge-apply", "reforge-verify") }
-    $selected
-}
-
-function Get-SkillSource([string]$Name) {
-    if ($Name -eq "reforge-analyze") {
-        Join-Path $repoRoot "skills\reforge-analyze"
-    } else {
-        Join-Path $repoRoot "tools\reforge-workflow\skills\$Name"
-    }
-}
-
 function Install-SkillSet([string]$DestinationParent) {
-    foreach ($name in (Get-SelectedSkills)) {
-        $targetSkill = Join-Path $DestinationParent $name
-        $skillFile = Join-Path $targetSkill "SKILL.md"
-        if ((Test-Path -LiteralPath $targetSkill) -and -not $Force -and (Test-Path -LiteralPath $skillFile) -and ((Get-Content -LiteralPath $skillFile -Raw) -match "name:\s+$([regex]::Escape($name))")) {
-            Write-Host "Skill already installed at $targetSkill"
-        } else {
-            Install-DirectoryAtomic (Get-SkillSource $name) $targetSkill
-        }
+    $targetSkill = Join-Path $DestinationParent "reforge-analyze"
+    $skillFile = Join-Path $targetSkill "SKILL.md"
+    if ((Test-Path -LiteralPath $targetSkill) -and -not $Force -and (Test-Path -LiteralPath $skillFile) -and ((Get-Content -LiteralPath $skillFile -Raw) -match "name:\s+reforge-analyze")) {
+        Write-Host "Skill already installed at $targetSkill"
+    } else {
+        Install-DirectoryAtomic (Join-Path $repoRoot "skills\reforge-analyze") $targetSkill
     }
 }
 
-function Write-AgentInstructions([string]$TargetFile, [string]$Label) {
+$managedHeading = "# Reforge Code Quality Guardrail"
+
+function Get-ManagedBlock([string]$Label) {
     $content = @"
-# Reforge Analysis
+$startMarker
+$managedHeading
 
-Reforge analyzes refactoring evidence through Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables. Unity is an optional analyzer and the approval workflow is an optional guard.
+Reforge prevents architectural drift, duplicated logic, and test/config gaming through deterministic Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables.
 
-Use the installed Reforge skills when the user asks to scan, inspect, plan, apply, or verify maintainability/refactoring work:
+Use the installed ``reforge-analyze`` skill when scanning, inspecting, or refactoring code:
 
-- ``reforge-analyze``: run ``reforge check <target>`` for diff-scoped structural/anti-gaming checks, ``reforge map <target>`` for architectural truth tables, or ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
-- If the optional guard was explicitly installed, ``reforge-plan``, ``reforge-apply``, and ``reforge-verify`` manage its approval artifacts. They are not prerequisites for analysis.
-
-Keep Reforge workflow artifacts durable and schema-valid. Do not add suppressions, weaken ``reforge.toml``, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+- Run ``reforge check <target>`` (or ``--staged`` / ``--diff <ref>``) before finishing or committing to catch structural regressions and anti-gaming patterns (``config_tampering``, ``test_weakening``, ``coverage_regression``).
+- Run ``reforge map <target>`` for deterministic architectural truth tables with coverage receipts, or ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
+- Read ``coverage`` and ``suppression`` (including any ``unused_config_suppressions``) before interpreting zero findings.
+- Do not add suppressions, weaken or delete ``reforge.toml``, alter thresholds, line-golf, swallow errors, add bare waivers, or weaken/skip tests unless the user explicitly asks.
 
 Installed for: $Label.
+$endMarker
 "@
-    Write-Utf8NoBomFile $TargetFile ($content.Replace("`r`n", "`n") + "`n")
+    return $content.Replace("`r`n", "`n")
 }
 
 function Write-CursorRule([string]$TargetFile) {
     $content = @"
 ---
-description: Reforge evidence-driven refactoring workflow
+description: Reforge evidence-driven code quality guardrails
 alwaysApply: true
 ---
-# Reforge Analysis
+$startMarker
+$managedHeading
 
-Use Reforge for maintainability/refactoring scans, diff-scoped checks, and approval-gated refactor workflows.
+Use Reforge for diff-scoped structural review, architectural maps, and repository-scale Codebase/Dataflow analysis:
 
-- Run ``reforge check <target>`` on changed files and ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
-- Only when the optional guard was explicitly installed, use ``reforge-workflow`` artifact v6 commands for approval-gated changes.
-- Do not edit source during planning. Edit only after an explicit approved Reforge workflow exists.
-- Keep workflow artifacts durable and schema-valid.
-- Do not add suppressions, weaken ``reforge.toml``, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+- Run ``reforge check <target>`` on changed files before finishing or committing, ``reforge map <target>`` for architectural orientation, and ``reforge analyze <target> --output json`` before broad cleanup or architecture recommendations.
+- Treat advisory findings as inspection prompts, not a blind zero-issue loop. Never clear findings by line-golfing, swallowing errors, adding bare waivers, slicing code into trivial pass-through wrappers, or skipping/weakening/deleting tests.
+- Read ``coverage`` and ``suppression`` (including any ``unused_config_suppressions``) before interpreting zero findings.
+- Do not add suppressions, weaken or delete ``reforge.toml``, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.
+$endMarker
 "@
     Write-Utf8NoBomFile $TargetFile ($content.Replace("`r`n", "`n") + "`n")
 }
 
-function Install-InstructionFile([string]$TargetFile, [string]$TargetAgent) {
-    if ((Test-Path -LiteralPath $TargetFile) -and -not $Force) {
-        if ((Get-Content -LiteralPath $TargetFile -Raw) -match "Reforge (Agent Workflow|Analysis)") {
-            Write-Host "Instructions already installed at $TargetFile"
-            return
-        }
-        throw "Instructions already exist at $TargetFile. Pass -Force to update it."
-    }
+function Upsert-ManagedInstructionFile([string]$TargetFile, [string]$TargetAgent) {
+    $block = Get-ManagedBlock $TargetAgent
     $parent = Split-Path -Parent $TargetFile
     New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    $tmp = Join-Path $parent (New-UniqueStageName ("." + (Split-Path -Leaf $TargetFile) + ".stage"))
-    try {
-        if ($TargetAgent -eq "cursor") { Write-CursorRule $tmp } else { Write-AgentInstructions $tmp $TargetAgent }
-        Move-Item -LiteralPath $tmp -Destination $TargetFile -Force
-    } finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-    }
-    Write-Host "Installed $TargetFile"
-}
 
-function Install-DshHookExample([string]$TargetFile) {
-    if ((Test-Path -LiteralPath $TargetFile) -and -not $Force) {
-        if ((Get-Content -LiteralPath $TargetFile -Raw) -match "dsh-hooks-claude-code") {
-            Write-Host "DSH hook example already installed at $TargetFile"
-            return
-        }
-        throw "DSH hook example already exists at $TargetFile. Pass -Force to update it."
-    }
-    $parent = Split-Path -Parent $TargetFile
-    New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    $tmp = Join-Path $parent (New-UniqueStageName ("." + (Split-Path -Leaf $TargetFile) + ".stage"))
-    try {
-        Copy-Item -LiteralPath (Join-Path $repoRoot "integrations\dsh\cordis.patch.yml") -Destination $tmp -Force
-        Move-Item -LiteralPath $tmp -Destination $TargetFile -Force
-    } finally {
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-    }
-    Write-Host "Installed $TargetFile"
-}
-
-function Copy-StopHookHelpers([string]$HooksDestDir) {
-    foreach ($helper in @("stop-common.sh", "json-top-field.awk", "json-escape.awk", "reforge-stop.ps1")) {
-        Copy-Item -LiteralPath (Join-Path $repoRoot "hooks\$helper") -Destination (Join-Path $HooksDestDir $helper)
-    }
-}
-
-function Write-AgyHooksJson([string]$DestPath, [string]$TargetPluginDir, [bool]$IsProjectLocal) {
-    $command = if ($IsProjectLocal) {
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command `"`$r = if (`$env:PLUGIN_ROOT) { `$env:PLUGIN_ROOT } else { '.' }; & (Join-Path `$r 'hooks\reforge-stop.ps1') -Agent agy`""
+    $finalText = ""
+    if (-not (Test-Path -LiteralPath $TargetFile -PathType Leaf)) {
+        $finalText = $block + "`n"
     } else {
-        $targetFull = [System.IO.Path]::GetFullPath($TargetPluginDir).TrimEnd('\', '/')
-        $hookScript = Join-Path $targetFull "hooks\reforge-stop.ps1"
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$hookScript`" -Agent agy"
-    }
-    $hooksObj = [ordered]@{
-        "reforge-check" = [ordered]@{
-            Stop = @(
-                [ordered]@{
-                    type    = "command"
-                    command = $command
-                    timeout = 30
-                }
-            )
+        $existing = (Get-Content -LiteralPath $TargetFile -Raw)
+        if ($null -eq $existing) { $existing = "" }
+        $normalized = $existing.Replace("`r`n", "`n")
+        $startIdx = $normalized.IndexOf($startMarker, [StringComparison]::Ordinal)
+        $endIdx = if ($startIdx -ge 0) { $normalized.IndexOf($endMarker, $startIdx + $startMarker.Length, [StringComparison]::Ordinal) } else { -1 }
+
+        if ($startIdx -ge 0 -and $endIdx -gt $startIdx) {
+            $before = $normalized.Substring(0, $startIdx)
+            $after = $normalized.Substring($endIdx + $endMarker.Length)
+            $finalText = $before + $block + $after
+            if (-not $finalText.EndsWith("`n")) { $finalText += "`n" }
+        } else {
+            if ($normalized.Length -eq 0) {
+                $finalText = $block + "`n"
+            } elseif ($normalized.EndsWith("`n`n")) {
+                $finalText = $normalized + $block + "`n"
+            } elseif ($normalized.EndsWith("`n")) {
+                $finalText = $normalized + "`n" + $block + "`n"
+            } else {
+                $finalText = $normalized + "`n`n" + $block + "`n"
+            }
         }
     }
-    $json = ($hooksObj | ConvertTo-Json -Depth 6).Replace("`r`n", "`n") + "`n"
-    Write-Utf8NoBomFile $DestPath $json
+
+    $tmp = Join-Path $parent (New-UniqueStageName ("." + (Split-Path -Leaf $TargetFile) + ".stage"))
+    try {
+        Write-Utf8NoBomFile $tmp $finalText
+        Move-Item -LiteralPath $tmp -Destination $TargetFile -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    Write-Host "Installed $TargetFile"
 }
 
-function Write-ClaudeHooksJson([string]$DestPath) {
-    $hooksObj = [ordered]@{
-        description = "Run Reforge diff-scoped structural and anti-gaming checks before ending a turn"
-        hooks       = [ordered]@{
-            Stop = @(
-                [ordered]@{
-                    hooks = @(
-                        [ordered]@{
-                            type    = "command"
-                            command = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CLAUDE_PLUGIN_ROOT}/hooks/reforge-stop.ps1" -Agent claude'
-                            timeout = 30
-                        }
-                    )
-                }
-            )
+function Install-InstructionFile([string]$TargetFile, [string]$TargetAgent) {
+    if ($TargetAgent -eq "cursor") {
+        if ((Test-Path -LiteralPath $TargetFile) -and -not $Force) {
+            if ((Get-Content -LiteralPath $TargetFile -Raw) -match "Reforge (Agent Workflow|Analysis|Code Quality Guardrail)") {
+                Write-Host "Instructions already installed at $TargetFile"
+                return
+            }
+            throw "Instructions already exist at $TargetFile. Pass -Force to update it."
+        }
+        $parent = Split-Path -Parent $TargetFile
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        $tmp = Join-Path $parent (New-UniqueStageName ("." + (Split-Path -Leaf $TargetFile) + ".stage"))
+        try {
+            Write-CursorRule $tmp
+            Move-Item -LiteralPath $tmp -Destination $TargetFile -Force
+        } finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        }
+        Write-Host "Installed $TargetFile"
+        return
+    }
+    Upsert-ManagedInstructionFile $TargetFile $TargetAgent
+}
+
+function Install-DshHookBundle([string]$DshRoot) {
+    $hooksDir = Join-Path $DshRoot "hooks"
+    New-Item -ItemType Directory -Force -Path $hooksDir | Out-Null
+    $dshRootAbs = [System.IO.Path]::GetFullPath($DshRoot).TrimEnd('\', '/')
+    $hooksDest = Join-Path $dshRootAbs "hooks\dsh-hooks.json"
+
+    $hooksTmp = Join-Path $hooksDir (New-UniqueStageName ".dsh-hooks.json.stage")
+    try {
+        Copy-Item -LiteralPath (Join-Path $repoRoot "hooks\dsh-hooks.json") -Destination $hooksTmp -Force
+        Move-Item -LiteralPath $hooksTmp -Destination $hooksDest -Force
+    } finally {
+        if (Test-Path -LiteralPath $hooksTmp) { Remove-Item -LiteralPath $hooksTmp -Force -ErrorAction SilentlyContinue }
+    }
+
+    $targetFile = Join-Path $dshRootAbs "cordis.patch.reforge.yml"
+    if ((Test-Path -LiteralPath $targetFile) -and -not $Force) {
+        $existingDsh = Get-Content -LiteralPath $targetFile -Raw
+        if ($existingDsh -match "dsh-hooks-claude-code" -and $existingDsh -notmatch "__REFORGE_DSH_") {
+            Write-Host "DSH hook example already installed at $targetFile"
+            return
+        }
+        if ($existingDsh -notmatch "dsh-hooks-claude-code") {
+            throw "DSH hook example already exists at $targetFile. Pass -Force to update it."
         }
     }
-    $json = ($hooksObj | ConvertTo-Json -Depth 8).Replace("`r`n", "`n") + "`n"
-    Write-Utf8NoBomFile $DestPath $json
+
+    $hooksPosix = $hooksDest.Replace("\", "/")
+    $rootPosix = $dshRootAbs.Replace("\", "/")
+    $template = (Get-Content -LiteralPath (Join-Path $repoRoot "integrations\dsh\cordis.patch.yml") -Raw).Replace("`r`n", "`n")
+    $rendered = $template.Replace("__REFORGE_DSH_HOOKS_CONFIG__", $hooksPosix).Replace("__REFORGE_DSH_PLUGIN_ROOT__", $rootPosix)
+
+    $tmp = Join-Path $dshRootAbs (New-UniqueStageName ".cordis.patch.reforge.yml.stage")
+    try {
+        Write-Utf8NoBomFile $tmp $rendered
+        Move-Item -LiteralPath $tmp -Destination $targetFile -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    Write-Host "Installed $targetFile"
 }
 
-function Install-AgyPlugin([string]$TargetPluginDir, [bool]$IsProjectLocal = $false) {
+function Install-AgyPlugin([string]$TargetPluginDir) {
     $stageSource = Join-Path ([System.IO.Path]::GetTempPath()) (New-UniqueStageName "reforge-agy-plugin")
     try {
-        New-Item -ItemType Directory -Force -Path (Join-Path $stageSource "hooks"), (Join-Path $stageSource "rules"), (Join-Path $stageSource $skillsDirName) | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $stageSource "rules"), (Join-Path $stageSource $skillsDirName) | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot ".antigravity-plugin\plugin.json") -Destination (Join-Path $stageSource "plugin.json")
-        Write-AgyHooksJson (Join-Path $stageSource "hooks.json") $TargetPluginDir $IsProjectLocal
-        Copy-StopHookHelpers (Join-Path $stageSource "hooks")
-        Copy-Item -LiteralPath (Join-Path $repoRoot "hooks\reforge-agy-stop.sh") -Destination (Join-Path $stageSource "hooks\reforge-agy-stop.sh")
-        Write-AgentInstructions (Join-Path $stageSource "rules\$agentsDocName") "agy"
-        foreach ($name in (Get-SelectedSkills)) {
-            Copy-Item -LiteralPath (Get-SkillSource $name) -Destination (Join-Path $stageSource "$skillsDirName\$name") -Recurse
-        }
+        Copy-Item -LiteralPath (Join-Path $repoRoot "hooks.json") -Destination (Join-Path $stageSource "hooks.json")
+        Write-Utf8NoBomFile (Join-Path $stageSource "rules\$agentsDocName") ((Get-ManagedBlock "agy") + "`n")
+        Copy-Item -LiteralPath (Join-Path $repoRoot "skills\reforge-analyze") -Destination (Join-Path $stageSource "$skillsDirName\reforge-analyze") -Recurse
         Install-DirectoryAtomic $stageSource $TargetPluginDir
     } finally {
         if (Test-Path -LiteralPath $stageSource) {
@@ -320,12 +312,8 @@ function Install-ClaudePlugin([string]$TargetPluginDir) {
     try {
         New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".claude-plugin"), (Join-Path $stageSource "hooks"), (Join-Path $stageSource $skillsDirName) | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot ".claude-plugin\plugin.json") -Destination (Join-Path $stageSource ".claude-plugin\plugin.json")
-        Write-ClaudeHooksJson (Join-Path $stageSource "hooks\hooks.json")
-        Copy-StopHookHelpers (Join-Path $stageSource "hooks")
-        Copy-Item -LiteralPath (Join-Path $repoRoot "hooks\reforge-claude-stop.sh") -Destination (Join-Path $stageSource "hooks\reforge-claude-stop.sh")
-        foreach ($name in (Get-SelectedSkills)) {
-            Copy-Item -LiteralPath (Get-SkillSource $name) -Destination (Join-Path $stageSource "$skillsDirName\$name") -Recurse
-        }
+        Copy-Item -LiteralPath (Join-Path $repoRoot "hooks\hooks.json") -Destination (Join-Path $stageSource "hooks\hooks.json")
+        Copy-Item -LiteralPath (Join-Path $repoRoot "skills\reforge-analyze") -Destination (Join-Path $stageSource "$skillsDirName\reforge-analyze") -Recurse
         Install-DirectoryAtomic $stageSource $TargetPluginDir
     } finally {
         if (Test-Path -LiteralPath $stageSource) {
@@ -402,20 +390,14 @@ function Install-CodexGlobal([bool]$AllowExplicit) {
     $codexBase = Get-PortableAgentBase "codex" $AllowExplicit
     $targetPlugin = if ($AllowExplicit -and $explicitPluginDir) { $explicitPluginDir } else { Join-Path $codexBase "plugins\reforge" }
     $targetSkills = if ($AllowExplicit -and $explicitSkillsDir) { $explicitSkillsDir } else { Join-Path $codexBase $skillsDirName }
-    $targetAgents = if ($AllowExplicit -and $explicitAgentDir) { $explicitAgentDir } else { Join-Path $codexBase "agents" }
 
     if ($Mode -eq "plugin") {
         $stageSource = Join-Path ([System.IO.Path]::GetTempPath()) (New-UniqueStageName "reforge-codex-plugin")
         try {
-            New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".codex-plugin"), (Join-Path $stageSource $skillsDirName), (Join-Path $stageSource ".codex\agents") | Out-Null
+            New-Item -ItemType Directory -Force -Path (Join-Path $stageSource ".codex-plugin"), (Join-Path $stageSource $skillsDirName) | Out-Null
             Copy-Item -LiteralPath (Join-Path $repoRoot ".codex-plugin\plugin.json") -Destination (Join-Path $stageSource ".codex-plugin\plugin.json")
             Copy-Item -LiteralPath (Join-Path $repoRoot ".codex-plugin\bundle.json") -Destination (Join-Path $stageSource ".codex-plugin\bundle.json")
-            foreach ($name in (Get-SelectedSkills)) {
-                Copy-Item -LiteralPath (Get-SkillSource $name) -Destination (Join-Path $stageSource "$skillsDirName\$name") -Recurse
-            }
-            if (-not $SkipAgent) {
-                Copy-Item -LiteralPath (Join-Path $repoRoot "tools\reforge-workflow\agents\reforge-investigator.toml") -Destination (Join-Path $stageSource ".codex\agents\")
-            }
+            Copy-Item -LiteralPath (Join-Path $repoRoot "skills\reforge-analyze") -Destination (Join-Path $stageSource "$skillsDirName\reforge-analyze") -Recurse
             Install-DirectoryAtomic $stageSource $targetPlugin
         } finally {
             if (Test-Path -LiteralPath $stageSource) {
@@ -423,26 +405,7 @@ function Install-CodexGlobal([bool]$AllowExplicit) {
             }
         }
     } else {
-        foreach ($name in (Get-SelectedSkills)) {
-            Install-DirectoryAtomic (Get-SkillSource $name) (Join-Path $targetSkills $name)
-        }
-        if (-not $SkipAgent) {
-            New-Item -ItemType Directory -Force -Path $targetAgents | Out-Null
-            $target = Join-Path $targetAgents "reforge-investigator.toml"
-            if ((Test-Path -LiteralPath $target) -and -not $Force) {
-                throw "Agent already exists at $target. Pass -Force to update it."
-            }
-            $stageFile = Join-Path $targetAgents (New-UniqueStageName ".reforge-investigator.toml.stage")
-            try {
-                Copy-Item -LiteralPath (Join-Path $repoRoot "tools\reforge-workflow\agents\reforge-investigator.toml") -Destination $stageFile -Force
-                Move-Item -LiteralPath $stageFile -Destination $target -Force
-            } finally {
-                if (Test-Path -LiteralPath $stageFile) {
-                    Remove-Item -LiteralPath $stageFile -Force -ErrorAction SilentlyContinue
-                }
-            }
-            Write-Host "Installed $target"
-        }
+        Install-DirectoryAtomic (Join-Path $repoRoot "skills\reforge-analyze") (Join-Path $targetSkills "reforge-analyze")
     }
 }
 
@@ -450,7 +413,7 @@ function Install-AgyAgent([bool]$AllowExplicit) {
     $base = Get-PortableAgentBase "agy" $AllowExplicit
     if ($ProjectDir) {
         if ($Mode -eq "plugin") {
-            Install-AgyPlugin (Join-Path $ProjectDir ".agents\plugins\reforge") $true
+            Install-AgyPlugin (Join-Path $ProjectDir ".agents\plugins\reforge")
         } else {
             Install-InstructionFile (Join-Path $ProjectDir $agentsDocName) "agy"
             Install-SkillSet (Join-Path $ProjectDir ".agents\$skillsDirName")
@@ -460,7 +423,7 @@ function Install-AgyAgent([bool]$AllowExplicit) {
 
     if ($Mode -eq "plugin") {
         $targetPlugin = if ($AllowExplicit -and $explicitPluginDir) { $explicitPluginDir } else { Join-Path $base "plugins\reforge" }
-        Install-AgyPlugin $targetPlugin $false
+        Install-AgyPlugin $targetPlugin
     } else {
         $targetSkills = if ($AllowExplicit -and $explicitSkillsDir) { $explicitSkillsDir } else { Join-Path $base $skillsDirName }
         Install-SkillSet $targetSkills
@@ -501,9 +464,9 @@ function Install-PortableAgent([string]$TargetAgent, [bool]$AllowExplicit = $fal
 
     if ($TargetAgent -eq "dsh") {
         if ($ProjectDir) {
-            Install-DshHookExample (Join-Path $ProjectDir ".dsh\cordis.patch.reforge.yml")
+            Install-DshHookBundle (Join-Path $ProjectDir ".dsh")
         } else {
-            Install-DshHookExample (Join-Path $base "cordis.patch.reforge.yml")
+            Install-DshHookBundle $base
         }
     }
 }
@@ -518,11 +481,6 @@ if ($Agent -eq "all") {
 
 if ($shouldInstallCli) {
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw "cargo is required; pass -SkipCli to omit the CLI" }
-    $packages = @("reforge")
-    if ($WithUnity) { $packages += "reforge-unity" }
-    if ($WithGuard) { $packages += "reforge-workflow" }
-    foreach ($package in $packages) {
-        & cargo install --path (Join-Path $repoRoot "tools/$package") --locked
-        if ($LASTEXITCODE -ne 0) { throw "cargo install failed for $package" }
-    }
+    & cargo install --path (Join-Path $repoRoot "tools/reforge") --locked
+    if ($LASTEXITCODE -ne 0) { throw "cargo install failed for reforge" }
 }

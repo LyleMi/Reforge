@@ -1,28 +1,68 @@
+use super::exports::{FileExportInfo, collect_js_exports, export_flags, has_default_export_keyword};
+use super::params::{ParameterIdentity, index_parameters};
 use super::*;
 
 #[derive(Debug, Default)]
 pub(super) struct DynamicFunctionIndex {
     by_lang_and_name: BTreeMap<(String, String), Vec<usize>>,
     by_lang_module_and_name: BTreeMap<(String, String, String), Vec<usize>>,
+    by_lang_and_default: BTreeMap<String, Vec<usize>>,
+    by_lang_module_class_and_name: BTreeMap<(String, String, String, String), Vec<usize>>,
+}
+
+pub(super) struct RegisteredFunction<'a> {
+    pub language: &'a str,
+    pub module: &'a str,
+    pub simple_name: &'a str,
+    pub export_aliases: &'a [String],
+    pub is_default: bool,
+    pub function_index: usize,
 }
 
 impl DynamicFunctionIndex {
-    pub(super) fn register(
+    pub(super) fn register_function(&mut self, entry: RegisteredFunction<'_>) {
+        self.by_lang_and_name
+            .entry((entry.language.to_owned(), entry.simple_name.to_owned()))
+            .or_default()
+            .push(entry.function_index);
+        for alias in entry.export_aliases {
+            if alias != entry.simple_name {
+                self.by_lang_and_name
+                    .entry((entry.language.to_owned(), alias.clone()))
+                    .or_default()
+                    .push(entry.function_index);
+            }
+        }
+        self.by_lang_module_and_name
+            .entry((
+                entry.language.to_owned(),
+                entry.module.to_owned(),
+                entry.simple_name.to_owned(),
+            ))
+            .or_default()
+            .push(entry.function_index);
+        if entry.is_default {
+            self.by_lang_and_default
+                .entry(entry.language.to_owned())
+                .or_default()
+                .push(entry.function_index);
+        }
+    }
+
+    pub(super) fn register_method(
         &mut self,
         language: &str,
         module: &str,
-        simple_name: &str,
+        class_name: &str,
+        method_name: &str,
         function_index: usize,
     ) {
-        self.by_lang_and_name
-            .entry((language.to_owned(), simple_name.to_owned()))
-            .or_default()
-            .push(function_index);
-        self.by_lang_module_and_name
+        self.by_lang_module_class_and_name
             .entry((
                 language.to_owned(),
                 module.to_owned(),
-                simple_name.to_owned(),
+                class_name.to_owned(),
+                method_name.to_owned(),
             ))
             .or_default()
             .push(function_index);
@@ -31,6 +71,13 @@ impl DynamicFunctionIndex {
     pub(super) fn by_name(&self, language: &str, simple_name: &str) -> &[usize] {
         self.by_lang_and_name
             .get(&(language.to_owned(), simple_name.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn defaults(&self, language: &str) -> &[usize] {
+        self.by_lang_and_default
+            .get(language)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
@@ -50,6 +97,24 @@ impl DynamicFunctionIndex {
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
+
+    pub(super) fn by_class_method(
+        &self,
+        language: &str,
+        module: &str,
+        class_name: &str,
+        method_name: &str,
+    ) -> &[usize] {
+        self.by_lang_module_class_and_name
+            .get(&(
+                language.to_owned(),
+                module.to_owned(),
+                class_name.to_owned(),
+                method_name.to_owned(),
+            ))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
 }
 
 pub(super) struct IndexTarget<'a> {
@@ -58,18 +123,13 @@ pub(super) struct IndexTarget<'a> {
     pub lookup: &'a mut DynamicFunctionIndex,
 }
 
-struct ParameterIdentity<'a> {
-    module: &'a str,
-    symbol: &'a str,
-    id_prefix: &'a str,
-}
-
 pub(super) struct FunctionIndexer<'a, 'b> {
     root: &'a Path,
     file_index: usize,
     file: &'a ParsedSourceFile,
     target: &'b mut IndexTarget<'a>,
     symbol_counts: BTreeMap<String, usize>,
+    exports: FileExportInfo,
 }
 
 impl<'a, 'b> FunctionIndexer<'a, 'b> {
@@ -79,106 +139,239 @@ impl<'a, 'b> FunctionIndexer<'a, 'b> {
         file: &'a ParsedSourceFile,
         target: &'b mut IndexTarget<'a>,
     ) -> Self {
+        let exports = if file.family == LanguageFamily::JavaScriptTypeScript {
+            collect_js_exports(file.tree.root_node(), file)
+        } else {
+            FileExportInfo::default()
+        };
         Self {
             root,
             file_index,
             file,
             target,
             symbol_counts: BTreeMap::new(),
+            exports,
         }
     }
 
     pub(super) fn index(&mut self, node: Node<'_>) {
-        self.index_with_owner(node, None);
+        self.index_with_context(node, None, None);
     }
 
-    fn index_with_owner(&mut self, node: Node<'_>, owner: Option<usize>) {
-        if let Some(parts) = function_parts(node, self.file) {
-            let module = stable_path(self.root, &self.file.file.path);
-            let language = language(self.file);
-            let qualified_name = owner.map_or_else(
-                || parts.name.clone(),
-                |owner| {
-                    format!(
-                        "{}::{}",
-                        self.target.graph.functions[owner]
-                            .symbol
-                            .split_once("::")
-                            .map(|(_, name)| name)
-                            .unwrap_or(&self.target.graph.functions[owner].symbol),
-                        parts.name
-                    )
-                },
-            );
-            let symbol = format!("{language}:{module}::{qualified_name}");
-            let occurrence = self.symbol_counts.entry(symbol.clone()).or_insert(0);
-            let id_prefix = if *occurrence == 0 {
-                symbol.clone()
-            } else {
-                format!("{symbol}#{}", *occurrence)
-            };
-            *occurrence += 1;
-            let identity = ParameterIdentity {
-                module: &module,
-                symbol: &symbol,
-                id_prefix: &id_prefix,
-            };
-            let parameters =
-                index_parameters(self.file, parts.parameters, &identity, self.target.graph);
-            let return_node = add_location(
-                self.target.graph,
-                FlowLocation {
-                    id: format!("flow:{language}:{module}:{id_prefix}:return"),
-                    kind: FlowNodeKind::Return,
-                    language: language.into(),
-                    path: self.file.file.display_path.clone(),
-                    line: node.start_position().row + 1,
-                    function: symbol.clone(),
-                    module: module.clone(),
-                    name: "return".into(),
-                },
-            );
-            let function_index = self.target.graph.functions.len();
-            self.target.graph.functions.push(FunctionRecord {
-                symbol,
-                public: owner.is_none() && parts.public,
-                owner,
-                crate_key: language.into(),
-                module: module.clone(),
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                parameter_nodes: parameters.clone(),
-                parameter_groups: parameters.iter().map(|node| vec![*node]).collect(),
-                parameter_groups_exact: vec![true; parameters.len()],
-                return_node,
-            });
-            self.target
-                .lookup
-                .register(language, &module, &parts.name, function_index);
-            self.target.indexed.push(IndexedFunction {
-                file_index: self.file_index,
-                function_index,
-                id_prefix,
-                node_start: node.start_byte(),
-                node_end: node.end_byte(),
-                node_kind: node.kind().to_owned(),
-                body_start: parts.body.start_byte(),
-                body_end: parts.body.end_byte(),
-                body_kind: parts.body.kind().to_owned(),
-            });
-            self.index_children(parts.body, Some(function_index));
+    fn index_with_context(
+        &mut self,
+        node: Node<'_>,
+        owner: Option<usize>,
+        enclosing_class: Option<&str>,
+    ) {
+        if let Some(class_name) = class_declaration_name(node, self.file) {
+            if let Some(body) = node.child_by_field_name("body") {
+                self.index_children(body, owner, Some(&class_name));
+            }
             return;
         }
-
-        self.index_children(node, owner);
+        if let Some(parts) = function_parts(node, self.file, enclosing_class) {
+            let body = parts.body;
+            let function_index = self.record_function(node, parts, owner, enclosing_class);
+            self.index_children(body, Some(function_index), enclosing_class);
+            return;
+        }
+        self.index_children(node, owner, enclosing_class);
     }
 
-    fn index_children(&mut self, node: Node<'_>, owner: Option<usize>) {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.index_with_owner(child, owner);
+    fn record_function(
+        &mut self,
+        node: Node<'_>,
+        parts: FunctionParts<'_>,
+        owner: Option<usize>,
+        enclosing_class: Option<&str>,
+    ) -> usize {
+        let module = stable_path(self.root, &self.file.file.path);
+        let lang = language(self.file);
+        let qualified_name = self.qualified_name(&parts, owner);
+        let symbol = format!("{lang}:{module}::{qualified_name}");
+        let id_prefix = self.unique_id_prefix(&symbol);
+        let (record, default_export) =
+            self.build_function_record(node, &parts, (&module, &symbol, &id_prefix), owner);
+        let function_index = self.target.graph.functions.len();
+        self.target.graph.functions.push(record);
+        self.register_in_lookup(
+            LookupRegistration {
+                lang,
+                module: &module,
+                owner,
+                default_export,
+                function_index,
+            },
+            &parts,
+        );
+        self.target.indexed.push(IndexedFunction {
+            file_index: self.file_index,
+            function_index,
+            id_prefix,
+            enclosing_class: parts.class_name.or_else(|| enclosing_class.map(str::to_owned)),
+            node_start: node.start_byte(),
+            node_end: node.end_byte(),
+            node_kind: node.kind().to_owned(),
+            body_start: parts.body.start_byte(),
+            body_end: parts.body.end_byte(),
+            body_kind: parts.body.kind().to_owned(),
+        });
+        function_index
+    }
+
+    fn build_function_record(
+        &mut self,
+        node: Node<'_>,
+        parts: &FunctionParts<'_>,
+        names: (&str, &str, &str),
+        owner: Option<usize>,
+    ) -> (FunctionRecord, bool) {
+        let (module, symbol, id_prefix) = names;
+        let lang = language(self.file);
+        let identity = ParameterIdentity {
+            module,
+            symbol,
+            id_prefix,
+        };
+        let params = index_parameters(self.file, parts.parameters, &identity, self.target.graph);
+        let return_node = add_location(
+            self.target.graph,
+            FlowLocation {
+                id: format!("flow:{lang}:{module}:{id_prefix}:return"),
+                kind: FlowNodeKind::Return,
+                language: lang.into(),
+                path: self.file.file.display_path.clone(),
+                line: node.start_position().row + 1,
+                function: symbol.into(),
+                module: module.into(),
+                name: "return".into(),
+            },
+        );
+        let is_top_level = owner.is_none() && parts.class_name.is_none();
+        let public = if is_top_level {
+            parts.public
+                || self.exports.exported_names.contains(&parts.name)
+                || self.exports.default_names.contains(&parts.name)
+        } else {
+            parts.public
+        };
+        let default_export = is_top_level
+            && (parts.default_export || self.exports.default_names.contains(&parts.name));
+        (
+            FunctionRecord {
+                symbol: symbol.into(),
+                public,
+                default_export,
+                owner,
+                crate_key: lang.into(),
+                module: module.into(),
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+                parameter_nodes: params.nodes,
+                parameter_groups: params.groups,
+                parameter_groups_exact: params.groups_exact,
+                min_arity: params.min_arity,
+                variadic: params.variadic,
+                return_node,
+            },
+            default_export,
+        )
+    }
+
+    fn qualified_name(&self, parts: &FunctionParts<'_>, owner: Option<usize>) -> String {
+        match (owner, parts.class_name.as_deref()) {
+            (Some(owner_idx), _) => format!(
+                "{}::{}",
+                self.target.graph.functions[owner_idx]
+                    .symbol
+                    .split_once("::")
+                    .map(|(_, name)| name)
+                    .unwrap_or(&self.target.graph.functions[owner_idx].symbol),
+                parts.name
+            ),
+            (None, Some(class_name)) => format!("{class_name}::{}", parts.name),
+            (None, None) => parts.name.clone(),
         }
     }
+
+    fn unique_id_prefix(&mut self, symbol: &str) -> String {
+        let occurrence = self.symbol_counts.entry(symbol.to_owned()).or_insert(0);
+        let id_prefix = if *occurrence == 0 {
+            symbol.to_owned()
+        } else {
+            format!("{symbol}#{}", *occurrence)
+        };
+        *occurrence += 1;
+        id_prefix
+    }
+
+    fn register_in_lookup(&mut self, reg: LookupRegistration<'_>, parts: &FunctionParts<'_>) {
+        if let Some(class_name) = &parts.class_name
+            && reg.owner.is_none()
+        {
+            self.target.lookup.register_method(
+                reg.lang,
+                reg.module,
+                class_name,
+                &parts.name,
+                reg.function_index,
+            );
+        } else {
+            let aliases = self
+                .exports
+                .export_aliases
+                .get(&parts.name)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            self.target.lookup.register_function(RegisteredFunction {
+                language: reg.lang,
+                module: reg.module,
+                simple_name: &parts.name,
+                export_aliases: aliases,
+                is_default: reg.default_export,
+                function_index: reg.function_index,
+            });
+        }
+    }
+
+    fn index_children(
+        &mut self,
+        node: Node<'_>,
+        owner: Option<usize>,
+        enclosing_class: Option<&str>,
+    ) {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.index_with_context(child, owner, enclosing_class);
+        }
+    }
+}
+
+fn class_declaration_name(node: Node<'_>, file: &ParsedSourceFile) -> Option<String> {
+    match file.family {
+        LanguageFamily::JavaScriptTypeScript
+            if matches!(
+                node.kind(),
+                "class_declaration" | "abstract_class_declaration" | "class"
+            ) =>
+        {
+            node.child_by_field_name("name")
+                .and_then(|name| node_text(name, file))
+        }
+        LanguageFamily::Python if node.kind() == "class_definition" => node
+            .child_by_field_name("name")
+            .and_then(|name| node_text(name, file)),
+        _ => None,
+    }
+}
+
+struct LookupRegistration<'a> {
+    lang: &'a str,
+    module: &'a str,
+    owner: Option<usize>,
+    default_export: bool,
+    function_index: usize,
 }
 
 struct FunctionParts<'tree> {
@@ -186,124 +379,155 @@ struct FunctionParts<'tree> {
     parameters: Node<'tree>,
     body: Node<'tree>,
     public: bool,
+    default_export: bool,
+    class_name: Option<String>,
 }
 
 fn function_parts<'tree>(
     node: Node<'tree>,
     file: &ParsedSourceFile,
+    enclosing_class: Option<&str>,
 ) -> Option<FunctionParts<'tree>> {
     match file.family {
-        LanguageFamily::JavaScriptTypeScript
-            if matches!(
-                node.kind(),
-                "function_declaration" | "generator_function_declaration"
-            ) =>
-        {
-            let name = node_text(node.child_by_field_name("name")?, file)?;
-            Some(FunctionParts {
-                public: has_export_ancestor(node),
-                name,
-                parameters: node.child_by_field_name("parameters")?,
-                body: node.child_by_field_name("body")?,
-            })
-        }
-        LanguageFamily::JavaScriptTypeScript if node.kind() == "variable_declarator" => {
-            let value = node.child_by_field_name("value")?;
-            if !matches!(
-                value.kind(),
-                "arrow_function" | "function_expression" | "generator_function"
-            ) {
-                return None;
-            }
-            Some(FunctionParts {
-                public: has_export_ancestor(node),
-                name: node_text(node.child_by_field_name("name")?, file)?,
-                parameters: value.child_by_field_name("parameters")?,
-                body: value.child_by_field_name("body")?,
-            })
-        }
+        LanguageFamily::JavaScriptTypeScript => js_function_parts(node, file, enclosing_class),
         LanguageFamily::Python if node.kind() == "function_definition" => {
             let name = node_text(node.child_by_field_name("name")?, file)?;
             Some(FunctionParts {
                 public: !name.starts_with('_'),
+                default_export: false,
                 name,
                 parameters: node.child_by_field_name("parameters")?,
                 body: node.child_by_field_name("body")?,
+                class_name: enclosing_class.map(str::to_owned),
             })
         }
         _ => None,
     }
 }
 
-fn has_export_ancestor(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "export_statement" {
-            return true;
+fn js_function_parts<'tree>(
+    node: Node<'tree>,
+    file: &ParsedSourceFile,
+    enclosing_class: Option<&str>,
+) -> Option<FunctionParts<'tree>> {
+    match node.kind() {
+        "function_declaration" | "generator_function_declaration" => {
+            let name = node_text(node.child_by_field_name("name")?, file)?;
+            let (public, default_export) = export_flags(node, file);
+            Some(FunctionParts {
+                public,
+                default_export,
+                name,
+                parameters: node.child_by_field_name("parameters")?,
+                body: node.child_by_field_name("body")?,
+                class_name: None,
+            })
         }
-        if matches!(parent.kind(), "program" | "module") {
-            break;
+        "variable_declarator" => js_variable_function_parts(node, file),
+        "method_definition" | "public_field_definition" | "field_definition" => {
+            js_method_parts(node, file, enclosing_class)
         }
-        node = parent;
+        "export_statement" => js_default_export_fn_parts(node, file),
+        _ => None,
     }
-    false
 }
 
-fn index_parameters(
+fn js_variable_function_parts<'tree>(
+    node: Node<'tree>,
     file: &ParsedSourceFile,
-    parameters: Node<'_>,
-    identity: &ParameterIdentity<'_>,
-    graph: &mut FlowGraph,
-) -> Vec<NodeId> {
-    let mut names = Vec::new();
-    collect_parameter_names(parameters, file, &mut names);
-    names
-        .into_iter()
-        .enumerate()
-        .map(|(ordinal, (name, line))| {
-            add_location(
-                graph,
-                FlowLocation {
-                    id: format!(
-                        "flow:{}:{}:{}:param-{ordinal}",
-                        language(file),
-                        identity.module,
-                        identity.id_prefix
-                    ),
-                    kind: FlowNodeKind::Parameter,
-                    language: language(file).into(),
-                    path: file.file.display_path.clone(),
-                    line,
-                    function: identity.symbol.into(),
-                    module: identity.module.into(),
-                    name,
-                },
-            )
-        })
-        .collect()
+) -> Option<FunctionParts<'tree>> {
+    let value = node.child_by_field_name("value")?;
+    if !matches!(
+        value.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    ) {
+        return None;
+    }
+    let (public, default_export) = export_flags(node, file);
+    let parameters = value
+        .child_by_field_name("parameters")
+        .or_else(|| value.child_by_field_name("parameter"))?;
+    Some(FunctionParts {
+        public,
+        default_export,
+        name: node_text(node.child_by_field_name("name")?, file)?,
+        parameters,
+        body: value.child_by_field_name("body")?,
+        class_name: None,
+    })
 }
 
-fn collect_parameter_names(
-    node: Node<'_>,
+fn js_method_parts<'tree>(
+    node: Node<'tree>,
     file: &ParsedSourceFile,
-    output: &mut Vec<(String, usize)>,
-) {
-    if matches!(
-        node.kind(),
-        NODE_IDENTIFIER | "shorthand_property_identifier_pattern"
-    ) {
-        if let Some(name) = node_text(node, file) {
-            output.push((name, node.start_position().row + 1));
+    enclosing_class: Option<&str>,
+) -> Option<FunctionParts<'tree>> {
+    let name = node_text(node.child_by_field_name("name")?, file)?;
+    let (parameters, body) = if node.kind() == "method_definition" {
+        (
+            node.child_by_field_name("parameters")?,
+            node.child_by_field_name("body")?,
+        )
+    } else {
+        let value = node.child_by_field_name("value")?;
+        if !matches!(
+            value.kind(),
+            "arrow_function" | "function_expression" | "generator_function"
+        ) {
+            return None;
         }
-        return;
+        (
+            value
+                .child_by_field_name("parameters")
+                .or_else(|| value.child_by_field_name("parameter"))?,
+            value.child_by_field_name("body")?,
+        )
+    };
+    Some(FunctionParts {
+        public: !name.starts_with('#') && !has_private_modifier(node, file),
+        default_export: false,
+        name,
+        parameters,
+        body,
+        class_name: enclosing_class.map(str::to_owned),
+    })
+}
+
+fn js_default_export_fn_parts<'tree>(
+    node: Node<'tree>,
+    file: &ParsedSourceFile,
+) -> Option<FunctionParts<'tree>> {
+    if !has_default_export_keyword(node, file) {
+        return None;
     }
-    if matches!(
-        node.kind(),
-        "type_annotation" | "type" | "comment" | "string"
+    let value = node.child_by_field_name("value")?;
+    if !matches!(
+        value.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
     ) {
-        return;
+        return None;
     }
+    let name = value
+        .child_by_field_name("name")
+        .and_then(|n| node_text(n, file))
+        .unwrap_or_else(|| "default".into());
+    let parameters = value
+        .child_by_field_name("parameters")
+        .or_else(|| value.child_by_field_name("parameter"))?;
+    Some(FunctionParts {
+        public: true,
+        default_export: true,
+        name,
+        parameters,
+        body: value.child_by_field_name("body")?,
+        class_name: None,
+    })
+}
+
+fn has_private_modifier(node: Node<'_>, file: &ParsedSourceFile) -> bool {
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_parameter_names(child, file, output);
-    }
+    node.named_children(&mut cursor).any(|child| {
+        child.kind() == "accessibility_modifier"
+            && node_text(child, file).as_deref() == Some("private")
+    })
 }

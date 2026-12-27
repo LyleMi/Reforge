@@ -51,7 +51,7 @@ resolve_default_version() {
     if [ -n "$parsed" ]; then
         printf 'v%s' "$parsed"
     else
-        printf 'v0.4.0'
+        printf 'v0.5.0'
     fi
 }
 
@@ -82,17 +82,6 @@ write_github_output() {
 
 # shellcheck source=action/args.sh
 . "${ACTION_SCRIPT_DIR}/action/args.sh"
-
-detect_python() {
-    local candidate
-    for candidate in python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import json, sys' >/dev/null 2>&1; then
-            printf '%s' "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
 
 # shellcheck source=action/binary.sh
 . "${ACTION_SCRIPT_DIR}/action/binary.sh"
@@ -138,7 +127,8 @@ step_summary_enabled="$(parse_bool "step-summary" "${INPUT_STEP_SUMMARY:-true}")
 
 sarif_file="$(trim "${INPUT_SARIF_FILE:-}")"
 html_file="$(trim "${INPUT_HTML_FILE:-}")"
-json_file="$(trim "${INPUT_JSON_FILE:-}")"
+json_file_input="$(trim "${INPUT_JSON_FILE:-}")"
+json_file="$json_file_input"
 extra_args_raw="${INPUT_EXTRA_ARGS:-}"
 binary_input="$(trim "${INPUT_BINARY_PATH:-}")"
 
@@ -152,7 +142,54 @@ release_base_url="$(trim "${INPUT_RELEASE_BASE_URL:-}")"
 release_base_url="${release_base_url%/}"
 [ -z "$extra_args_raw" ] || split_extra_args "$extra_args_raw"
 
+FLAG_OUTPUT_FILE="--output-file"
+
+validate_check_extra_args() {
+    if extra_args_has_flag "--output" || extra_args_has_flag "$FLAG_OUTPUT_FILE"; then
+        die "Do not pass '--output' or '--output-file' in extra-args in check mode; use the 'json-file' input instead"
+    fi
+    if [ -n "$diff_range" ] && (extra_args_has_flag "--diff" || extra_args_has_flag "--staged" || extra_args_has_flag "--files"); then
+        die "Conflicting diff scope flag in extra-args while 'diff' input is already set"
+    fi
+}
+
+validate_analyze_extra_args() {
+    if [ -n "$gate_mode" ] && extra_args_has_flag "--gate"; then
+        die "Conflicting '--gate' in extra-args while 'gate' input is already set"
+    fi
+    if [ "${#GATE_RULES_ARR[@]}" -gt 0 ] && extra_args_has_flag "--gate-rule"; then
+        die "Conflicting '--gate-rule' in extra-args while 'gate-rules' input is already set"
+    fi
+    if [ -n "$sarif_file" ] && extra_args_has_flag "--sarif-output"; then
+        die "Conflicting '--sarif-output' in extra-args while 'sarif-file' input is already set"
+    fi
+    if [ -n "$html_file" ] && extra_args_has_flag "--html-output"; then
+        die "Conflicting '--html-output' in extra-args while 'html-file' input is already set"
+    fi
+    if [ -n "$json_file_input" ] && extra_args_has_flag "--json-output"; then
+        die "Conflicting '--json-output' in extra-args while 'json-file' input is already set"
+    fi
+}
+
+validate_extra_args_collisions() {
+    if extra_args_has_flag "$FLAG_ANALYSIS"; then
+        die "Use the 'analysis' input instead of passing '--analysis' in extra-args"
+    fi
+    if [ -n "$config_path" ] && extra_args_has_flag "--config"; then
+        die "Conflicting '--config' in extra-args while 'config' input is already set"
+    fi
+    if [ -n "$baseline_path" ] && extra_args_has_flag "--baseline"; then
+        die "Conflicting '--baseline' in extra-args while 'baseline' input is already set"
+    fi
+    if is_check_mode; then
+        validate_check_extra_args
+    else
+        validate_analyze_extra_args
+    fi
+}
+
 validate_mode_inputs() {
+    validate_extra_args_collisions
     if is_check_mode; then
         [ -z "$gate_mode" ] && [ "${#GATE_RULES_ARR[@]}" -eq 0 ] || die "'gate' and 'gate-rules' are only supported when mode is 'analyze'"
         [ -z "$sarif_file" ] && [ -z "$html_file" ] || die "'sarif-file' and 'html-file' are only supported when mode is 'analyze'"
@@ -185,26 +222,34 @@ resolve_binary
 resolved_diff=""
 resolved_staged=0
 
+is_pr_event() {
+    case "${GITHUB_EVENT_NAME:-}" in
+        pull_request|pull_request_target) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 resolve_pr_base_sha() {
-    local sha py_cmd
+    local sha
     sha="$(trim "${REFORGE_PR_BASE_SHA:-}")"
     if [ -n "$sha" ]; then
         printf '%s' "$sha"
         return 0
     fi
     [ -n "${GITHUB_EVENT_PATH:-}" ] && [ -f "$GITHUB_EVENT_PATH" ] || return 0
-    if py_cmd="$(detect_python)"; then
-        "$py_cmd" -c 'import json,os; d=json.load(open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8")); print((((d.get("pull_request") or {}).get("base") or {}).get("sha") or "").strip(), end="")' 2>/dev/null || true
-    elif command -v jq >/dev/null 2>&1; then
+    if command -v jq >/dev/null 2>&1; then
         jq -r '.pull_request.base.sha // empty' "$GITHUB_EVENT_PATH" 2>/dev/null || true
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import json,os; d=json.load(open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8")); print((((d.get("pull_request") or {}).get("base") or {}).get("sha") or "").strip(), end="")' 2>/dev/null || true
+    elif command -v python >/dev/null 2>&1; then
+        python -c 'import json,os; d=json.load(open(os.environ["GITHUB_EVENT_PATH"],encoding="utf-8")); print((((d.get("pull_request") or {}).get("base") or {}).get("sha") or "").strip(), end="")' 2>/dev/null || true
     fi
 }
 
 resolve_pr_diff_range() {
     local git_dir="$1" pr_base="$2"
     if ! git -C "$git_dir" cat-file -e "${pr_base}^{commit}" 2>/dev/null; then
-        warn "PR base commit ${pr_base} is unavailable in local git history (tip: use actions/checkout with fetch-depth: 0); falling back to staged/working-tree scope."
-        return 1
+        die "PR base commit ${pr_base} is unavailable in local git history (shallow clone). Configure actions/checkout with 'fetch-depth: 0' or pass an explicit 'diff' input so pull request checks do not silently skip changed files."
     fi
     if git -C "$git_dir" merge-base "$pr_base" HEAD >/dev/null 2>&1; then
         resolved_diff="${pr_base}...HEAD"
@@ -239,13 +284,17 @@ resolve_check_diff_strategy() {
     local git_dir pr_base=""
     git_dir="$(resolve_git_worktree_dir)" || return 0
 
-    case "${GITHUB_EVENT_NAME:-}" in
-        pull_request|pull_request_target) pr_base="$(resolve_pr_base_sha)" ;;
-        *) pr_base="$(trim "${REFORGE_PR_BASE_SHA:-}")" ;;
-    esac
+    if is_pr_event; then
+        pr_base="$(resolve_pr_base_sha)"
+    else
+        pr_base="$(trim "${REFORGE_PR_BASE_SHA:-}")"
+    fi
 
     if [ -n "$pr_base" ] && [ "$pr_base" != "0000000000000000000000000000000000000000" ]; then
-        resolve_pr_diff_range "$git_dir" "$pr_base" && return 0
+        resolve_pr_diff_range "$git_dir" "$pr_base"
+        return 0
+    elif is_pr_event; then
+        die "Pull request base SHA is unavailable. Configure actions/checkout with 'fetch-depth: 0' and pass an explicit 'diff' input if event metadata is omitted."
     fi
 
     if ! git -C "$git_dir" "$GIT_REV_PARSE" --verify -q HEAD >/dev/null 2>&1 \
@@ -280,13 +329,15 @@ run_check_mode() {
     elif is_enabled "$resolved_staged"; then
         cmd_args+=("--staged")
     fi
-    [ "$analysis_raw" = "$ANALYSIS_CODEBASE" ] || append_analysis_flags
+    append_analysis_flags
     [ -z "$baseline_path" ] || cmd_args+=("--baseline" "$baseline_path")
-    ! is_enabled "$allow_config_changes" || cmd_args+=("--allow-config-changes")
-    cmd_args+=("--output" "json" "--output-file" "$json_file")
+    if is_enabled "$allow_config_changes" && ! extra_args_has_flag "--allow-config-changes"; then
+        cmd_args+=("--allow-config-changes")
+    fi
+    cmd_args+=("--output" "json" "$FLAG_OUTPUT_FILE" "$json_file")
     for extra in ${EXTRA_ARGS_ARR[@]+"${EXTRA_ARGS_ARR[@]}"}; do cmd_args+=("$extra"); done
 
-    info "Running: reforge check ${target_path}"
+    info "Running: reforge check ${target_path} (analysis=${analysis_raw})"
     set +e
     "${cmd_args[@]}"
     raw_exit_code=$?
@@ -298,7 +349,7 @@ append_analyze_sidecar_flag() {
     local flag_name="$2"
     [ -n "$file_path" ] || return 0
     mkdir -p "$(dirname "$file_path")"
-    extra_args_has_flag "$flag_name" || cmd_args+=("$flag_name" "$file_path")
+    cmd_args+=("$flag_name" "$file_path")
 }
 
 verify_analyze_sidecar() {
@@ -320,10 +371,10 @@ run_analyze_mode() {
     append_analysis_flags
     [ -z "$baseline_path" ] || cmd_args+=("--baseline" "$baseline_path")
 
-    if extra_args_has_flag "--output" || extra_args_has_flag "--output-file"; then
-        extra_args_has_flag "--json-output" || cmd_args+=("--json-output" "$json_file")
+    if extra_args_has_flag "--output" || extra_args_has_flag "$FLAG_OUTPUT_FILE"; then
+        cmd_args+=("--json-output" "$json_file")
     else
-        cmd_args+=("--output" "json" "--output-file" "$json_file")
+        cmd_args+=("--output" "json" "$FLAG_OUTPUT_FILE" "$json_file")
     fi
 
     append_analyze_sidecar_flag "$sarif_file" "--sarif-output"
@@ -349,122 +400,31 @@ else
     run_analyze_mode
 fi
 
-# ---------- 5. Parse report & write step summary ----------
+# ---------- 5. Render step summary & count via native `reforge summary` ----------
 
 valid_report=0
 findings_count="0"
 summary_md_file="${work_tmp}/step-summary.md"
 meta_file="${work_tmp}/report-meta.txt"
 
-advisory_label="false"
-is_enabled "$advisory" && advisory_label="true"
-
-status_label="PASS"
-if [ "$raw_exit_code" -ne 0 ]; then
-    if is_enabled "$advisory"; then
-        status_label="FAIL (advisory)"
-    else
-        status_label="FAIL"
-    fi
-fi
-
-render_summary_with_jq() {
-    local jq_expr heading label parsed_count
-    if is_check_mode; then
-        jq_expr='.finding_count | tostring'
-        heading='## Reforge (`check`)'
-        label='Findings'
-    else
-        jq_expr='.summary.issue_count | tostring'
-        heading='## Reforge (`analyze`)'
-        label='Findings (Issues)'
-    fi
-    if parsed_count="$(jq -er "$jq_expr" "$json_file" 2>/dev/null)"; then
-        valid_report=1
-        findings_count="$parsed_count"
-        {
-            printf '%s\n\n' "$heading"
-            printf -- '- **Status:** `%s`\n' "$status_label"
-            printf -- '- **Exit code:** `%s`\n' "$raw_exit_code"
-            printf -- '- **%s:** `%s`\n\n' "$label" "$findings_count"
-        } > "$summary_md_file"
-    fi
-}
-
-render_summary_without_json_parser() {
-    local heading label parsed_count
-    if is_check_mode; then
-        heading='## Reforge (`check`)'
-        label='Findings'
-        parsed_count="$(awk '
-            { buf = buf $0 "\n" }
-            END {
-                sub(/^\357\273\277/, "", buf)
-                gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", buf)
-                if (substr(buf, 1, 1) != "{" || substr(buf, length(buf), 1) != "}") exit 2
-                if (index(buf, "\"finding_count\"") == 0 || index(buf, "\"findings\"") == 0) exit 2
-                if (match(buf, /"finding_count"[ \t\r\n]*:[ \t\r\n]*[0-9]+/)) {
-                    val = substr(buf, RSTART, RLENGTH)
-                    sub(/.*:[ \t\r\n]*/, "", val)
-                    print val
-                    exit 0
-                }
-                exit 2
-            }
-        ' "$json_file" 2>/dev/null)" || return 1
-    else
-        heading='## Reforge (`analyze`)'
-        label='Findings (Issues)'
-        parsed_count="$(awk '
-            { buf = buf $0 "\n" }
-            END {
-                sub(/^\357\273\277/, "", buf)
-                gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", buf)
-                if (substr(buf, 1, 1) != "{" || substr(buf, length(buf), 1) != "}") exit 2
-                if (index(buf, "\"schema_version\"") == 0 || index(buf, "\"issues\"") == 0) exit 2
-                if (match(buf, /"issue_count"[ \t\r\n]*:[ \t\r\n]*[0-9]+/)) {
-                    val = substr(buf, RSTART, RLENGTH)
-                    sub(/.*:[ \t\r\n]*/, "", val)
-                    print val
-                    exit 0
-                }
-                print "0"
-                exit 0
-            }
-        ' "$json_file" 2>/dev/null)" || return 1
-    fi
-
-    valid_report=1
-    findings_count="$parsed_count"
-    warn "Neither python3/python nor jq is installed; emitting basic step summary without full JSON parsing."
-    {
-        printf '%s\n\n' "$heading"
-        printf -- '- **Status:** `%s`\n' "$status_label"
-        printf -- '- **Exit code:** `%s`\n' "$raw_exit_code"
-        printf -- '- **%s:** `%s`\n' "$label" "$findings_count"
-        printf -- '- **Note:** Install `python3` or `jq` on the runner for full coverage receipts and findings tables.\n\n'
-    } > "$summary_md_file"
-}
-
 if [ -s "$json_file" ]; then
-    if py_cmd="$(detect_python)"; then
-        if REFORGE_SUMMARY_JSON="$json_file" \
-            REFORGE_SUMMARY_MODE="$action_mode" \
-            REFORGE_SUMMARY_EXIT_CODE="$raw_exit_code" \
-            REFORGE_SUMMARY_ADVISORY="$advisory_label" \
-            REFORGE_SUMMARY_ANALYSIS="$analysis_raw" \
-            REFORGE_SUMMARY_MD_OUT="$summary_md_file" \
-            REFORGE_SUMMARY_META_OUT="$meta_file" \
-            REFORGE_SUMMARY_SARIF="$emitted_sarif" \
-            REFORGE_SUMMARY_HTML="$emitted_html" \
-            "$py_cmd" "${ACTION_SCRIPT_DIR}/action/summary.py"; then
-            valid_report=1
-            findings_count="$(cat "$meta_file")"
-        fi
-    elif command -v jq >/dev/null 2>&1; then
-        render_summary_with_jq
-    else
-        render_summary_without_json_parser || true
+    summary_args=(
+        "$reforge_bin" "summary"
+        "--input" "$json_file"
+        "--mode" "$action_mode"
+        "$FLAG_OUTPUT_FILE" "$summary_md_file"
+        "--findings-count-file" "$meta_file"
+        "--exit-code" "$raw_exit_code"
+        "--analysis" "$analysis_raw"
+    )
+    ! is_enabled "$advisory" || summary_args+=("--advisory")
+    [ -z "$emitted_sarif" ] || summary_args+=("--sarif-file" "$emitted_sarif")
+    [ -z "$emitted_html" ] || summary_args+=("--html-file" "$emitted_html")
+
+    if "${summary_args[@]}"; then
+        valid_report=1
+        findings_count="$(tr -d '[:space:]' < "$meta_file")"
+        [ -n "$findings_count" ] || findings_count="0"
     fi
 fi
 
@@ -495,7 +455,7 @@ write_github_output "html-file" "$emitted_html"
 write_github_output "binary-path" "$reforge_bin"
 
 if [ "$raw_exit_code" -ne 0 ]; then
-    if is_enabled "$advisory" && is_enabled "$valid_report"; then
+    if [ "$raw_exit_code" -eq 1 ] && is_enabled "$advisory" && is_enabled "$valid_report"; then
         info "Reforge ${action_mode} exited with code ${raw_exit_code} (${findings_count} finding(s)); continuing because advisory=true."
         exit 0
     fi

@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 mod git;
 mod parser;
 mod paths;
-pub(crate) use git::read_config_revisions;
+pub(crate) use git::{
+    ConfigRevisions, git_status_porcelain, read_config_revisions, try_resolve_git_root,
+};
 use git::{git_has_head, git_object_exists, resolve_git_root, run_git_scoped, run_git_with_paths};
 use parser::parse_unified_diff;
+pub(crate) use paths::{canonicalize_clean, resolve_best_effort, strip_verbatim_prefix};
 use paths::normalize_explicit_path;
 
 pub(super) fn normalize_rel_path(path: &str) -> String {
@@ -40,10 +43,11 @@ impl LineRange {
 pub(super) struct ChangedFile {
     pub(super) path: String,
     pub(super) is_new: bool,
+    pub(super) is_deleted: bool,
     pub(super) net_lines: isize,
     pub(super) ranges: Vec<LineRange>,
     pub(super) added_lines: Vec<(usize, String)>,
-    pub(super) removed_lines: Vec<String>,
+    pub(super) removed_lines: Vec<(usize, String)>,
     pub(super) has_hunk_data: bool,
 }
 
@@ -89,13 +93,6 @@ impl DiffSource {
             Self::ExplicitFiles { git_root, .. } => git_root.as_deref(),
             Self::None => None,
         }
-    }
-
-    pub(crate) fn is_git_diff_mode(&self) -> bool {
-        matches!(
-            self,
-            Self::WorkingTree { .. } | Self::Staged { .. } | Self::DiffRef { .. }
-        )
     }
 }
 
@@ -144,6 +141,7 @@ impl ChangedFile {
         Self {
             path,
             is_new,
+            is_deleted: false,
             net_lines: 0,
             ranges: Vec::new(),
             added_lines: Vec::new(),
@@ -166,35 +164,65 @@ struct GitDiffPlan<'a> {
     label: String,
     args: Vec<&'a str>,
     include_untracked: bool,
+    include_unborn_unstaged: bool,
+}
+
+fn validate_diff_ref(reference: &str) -> Result<()> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        bail!("--diff reference must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!(
+            "invalid --diff reference `{reference}`: revision references cannot start with `-`"
+        );
+    }
+    Ok(())
 }
 
 fn select_git_diff_plan<'a>(
     has_head: bool,
     diff_ref: Option<&'a str>,
     staged: bool,
-) -> GitDiffPlan<'a> {
-    let mut args = vec!["diff", "--unified=0", "--no-color", "--diff-filter=ACMR"];
+) -> Result<GitDiffPlan<'a>> {
+    let mut args = vec!["diff", "--unified=0", "--no-color", "--diff-filter=ACMRD"];
     if staged {
         args.insert(1, "--cached");
-        return GitDiffPlan {
+        return Ok(GitDiffPlan {
             label: "staged".to_string(),
             args,
             include_untracked: false,
-        };
+            include_unborn_unstaged: false,
+        });
     }
     if let Some(reference) = diff_ref {
+        validate_diff_ref(reference)?;
+        args.push("--end-of-options");
         args.push(reference);
-        return GitDiffPlan {
+        return Ok(GitDiffPlan {
             label: format!("diff:{reference}"),
             args,
             include_untracked: false,
-        };
+            include_unborn_unstaged: false,
+        });
     }
-    args.push(if has_head { "HEAD" } else { "--cached" });
-    GitDiffPlan {
-        label: "working-tree".to_string(),
-        args,
-        include_untracked: true,
+    if has_head {
+        args.push("--end-of-options");
+        args.push("HEAD");
+        Ok(GitDiffPlan {
+            label: "working-tree".to_string(),
+            args,
+            include_untracked: true,
+            include_unborn_unstaged: false,
+        })
+    } else {
+        args.insert(1, "--cached");
+        Ok(GitDiffPlan {
+            label: "working-tree".to_string(),
+            args,
+            include_untracked: true,
+            include_unborn_unstaged: true,
+        })
     }
 }
 
@@ -207,12 +235,12 @@ pub(super) fn collect_diff_scope(
     if !explicit_files.is_empty() {
         return collect_explicit_files(root, explicit_files);
     }
-    let canonical_root = std::fs::canonicalize(root)
+    let canonical_root = canonicalize_clean(root)
         .with_context(|| format!("failed to resolve target path {}", root.display()))?;
     let git_root = resolve_git_root(&canonical_root)?;
     let scan_relative = relative_to_base(&canonical_root, &git_root);
-    let has_head = git_has_head(&git_root);
-    let plan = select_git_diff_plan(has_head, diff_ref, staged);
+    let has_head = git_has_head(&git_root)?;
+    let plan = select_git_diff_plan(has_head, diff_ref, staged)?;
     let diff_source = if staged {
         DiffSource::Staged {
             git_root: git_root.clone(),
@@ -232,6 +260,9 @@ pub(super) fn collect_diff_scope(
 
     let diff_text = run_git_scoped(&git_root, &plan.args, &scan_relative)?;
     let mut files = parse_unified_diff(&diff_text, &scan_relative);
+    if plan.include_unborn_unstaged {
+        merge_unborn_unstaged_edits(&git_root, &canonical_root, &scan_relative, &mut files)?;
+    }
     if plan.include_untracked {
         append_untracked_files(&git_root, &canonical_root, &scan_relative, &mut files)?;
     }
@@ -241,6 +272,31 @@ pub(super) fn collect_diff_scope(
         diff_source,
         files,
     })
+}
+
+fn merge_unborn_unstaged_edits(
+    git_root: &Path,
+    canonical_root: &Path,
+    scan_relative: &str,
+    files: &mut BTreeMap<String, ChangedFile>,
+) -> Result<()> {
+    let unstaged_text = run_git_scoped(
+        git_root,
+        &["diff", "--unified=0", "--no-color", "--diff-filter=ACMRD"],
+        scan_relative,
+    )?;
+    let unstaged = parse_unified_diff(&unstaged_text, scan_relative);
+    for (rel, unstaged_file) in unstaged {
+        if unstaged_file.is_deleted {
+            files.remove(&rel);
+            continue;
+        }
+        let abs_path = canonical_root.join(&rel);
+        if abs_path.is_file() {
+            files.insert(rel.clone(), new_untracked_changed_file(rel, &abs_path));
+        }
+    }
+    Ok(())
 }
 
 fn append_untracked_files(
@@ -260,20 +316,10 @@ fn append_untracked_files(
         .filter(|line| !line.is_empty())
     {
         if let Some(rel) = strip_scan_prefix(trimmed, scan_relative) {
-            let added_lines = read_numbered_lines(&canonical_root.join(&rel));
-            let line_count = added_lines.len() as isize;
-            files.entry(rel.clone()).or_insert(ChangedFile {
-                path: rel,
-                is_new: true,
-                net_lines: line_count,
-                ranges: vec![LineRange {
-                    start: 1,
-                    end: (line_count.max(1)) as usize,
-                }],
-                added_lines,
-                removed_lines: Vec::new(),
-                has_hunk_data: true,
-            });
+            let abs_path = canonical_root.join(&rel);
+            files
+                .entry(rel.clone())
+                .or_insert_with(|| new_untracked_changed_file(rel, &abs_path));
         }
     }
     Ok(())
@@ -285,6 +331,7 @@ fn new_untracked_changed_file(rel: String, abs_path: &Path) -> ChangedFile {
     ChangedFile {
         path: rel,
         is_new: true,
+        is_deleted: false,
         net_lines: line_count,
         ranges: vec![LineRange {
             start: 1,
@@ -297,7 +344,7 @@ fn new_untracked_changed_file(rel: String, abs_path: &Path) -> ChangedFile {
 }
 
 fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<DiffScope> {
-    let canonical_root = std::fs::canonicalize(root)
+    let canonical_root = canonicalize_clean(root)
         .with_context(|| format!("failed to resolve target path {}", root.display()))?;
     let mut rels = Vec::new();
     for raw in explicit_files {
@@ -306,10 +353,15 @@ fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<Dif
             rels.push(rel);
         }
     }
-    let git_root = resolve_git_root(&canonical_root).ok();
-    let has_head = git_root.as_deref().is_some_and(git_has_head);
+    let git_root = try_resolve_git_root(&canonical_root)?;
+    let has_head = match git_root.as_deref() {
+        Some(root) => git_has_head(root)?,
+        None => false,
+    };
     let files = if let Some(git_root) = git_root.as_deref().filter(|_| has_head) {
-        collect_explicit_files_with_git(git_root, &canonical_root, &rels)
+        collect_explicit_files_with_git(git_root, &canonical_root, &rels)?
+    } else if let Some(git_root) = git_root.as_deref() {
+        collect_explicit_files_unborn(git_root, &canonical_root, &rels)
     } else {
         rels.into_iter()
             .map(|rel| (rel.clone(), ChangedFile::empty(rel, false)))
@@ -322,30 +374,48 @@ fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<Dif
     })
 }
 
+fn collect_explicit_files_unborn(
+    _git_root: &Path,
+    canonical_root: &Path,
+    rels: &[String],
+) -> BTreeMap<String, ChangedFile> {
+    rels.iter()
+        .map(|rel| {
+            let abs_path = canonical_root.join(rel);
+            let entry = if abs_path.is_file() {
+                new_untracked_changed_file(rel.clone(), &abs_path)
+            } else {
+                ChangedFile::empty(rel.clone(), false)
+            };
+            (rel.clone(), entry)
+        })
+        .collect()
+}
+
 fn collect_explicit_files_with_git(
     git_root: &Path,
     canonical_root: &Path,
     rels: &[String],
-) -> BTreeMap<String, ChangedFile> {
+) -> Result<BTreeMap<String, ChangedFile>> {
     let scan_relative = relative_to_base(canonical_root, git_root);
     let git_rels: Vec<String> = rels
         .iter()
         .map(|rel| join_scan_relative(&scan_relative, rel))
         .collect();
     let path_refs: Vec<&str> = git_rels.iter().map(String::as_str).collect();
-    let mut diff_files = run_git_with_paths(
+    let diff_text = run_git_with_paths(
         git_root,
         &[
             "diff",
             "--unified=0",
             "--no-color",
-            "--diff-filter=ACMR",
+            "--diff-filter=ACMRD",
+            "--end-of-options",
             "HEAD",
         ],
         &path_refs,
-    )
-    .map(|diff_text| parse_unified_diff(&diff_text, &scan_relative))
-    .unwrap_or_default();
+    )?;
+    let mut diff_files = parse_unified_diff(&diff_text, &scan_relative);
 
     let mut files = BTreeMap::new();
     for (rel, git_rel) in rels.iter().zip(&git_rels) {
@@ -355,10 +425,10 @@ fn collect_explicit_files_with_git(
             rel,
             git_rel,
             &mut diff_files,
-        );
+        )?;
         files.insert(rel.clone(), entry);
     }
-    files
+    Ok(files)
 }
 
 fn resolve_explicit_git_entry(
@@ -367,18 +437,18 @@ fn resolve_explicit_git_entry(
     rel: &str,
     git_rel: &str,
     diff_files: &mut BTreeMap<String, ChangedFile>,
-) -> ChangedFile {
+) -> Result<ChangedFile> {
     if let Some(changed) = diff_files.remove(rel) {
-        return changed;
+        return Ok(changed);
     }
-    if git_object_exists(git_root, &format!("HEAD:{git_rel}")) {
-        return ChangedFile::empty(rel.to_string(), false);
+    if git_object_exists(git_root, &format!("HEAD:{git_rel}"))? {
+        return Ok(ChangedFile::empty(rel.to_string(), false));
     }
     let abs_path = canonical_root.join(rel);
     if abs_path.is_file() {
-        return new_untracked_changed_file(rel.to_string(), &abs_path);
+        return Ok(new_untracked_changed_file(rel.to_string(), &abs_path));
     }
-    ChangedFile::empty(rel.to_string(), false)
+    Ok(ChangedFile::empty(rel.to_string(), false))
 }
 
 fn join_scan_relative(scan_relative: &str, rel: &str) -> String {

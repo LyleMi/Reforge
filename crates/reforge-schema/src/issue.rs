@@ -98,7 +98,7 @@ impl Subject {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Location {
     pub path: String,
@@ -125,6 +125,17 @@ pub enum FlowResolution {
     Modeled,
     Unresolved,
     Unsupported,
+}
+
+impl FlowResolution {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Modeled => "modeled",
+            Self::Unresolved => "unresolved",
+            Self::Unsupported => "unsupported",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

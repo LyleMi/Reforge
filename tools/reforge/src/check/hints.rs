@@ -9,9 +9,8 @@ use super::git_diff::{DiffScope, normalize_rel_path};
 mod actions;
 mod render;
 use actions::{build_action_hint, rank_reuse_candidates};
-pub(super) use render::{
-    CheckCoverageSummary, CheckProvenanceSummary, render_human, summarize_report_metadata,
-};
+pub(crate) use render::{CheckCoverageSummary, CheckProvenanceSummary, render_human};
+pub(super) use render::summarize_report_metadata;
 
 const EXTRA_REUSE_HINT_RULES: &[&str] = &[
     "reforge.codebase.repeated_error_pattern",
@@ -19,15 +18,28 @@ const EXTRA_REUSE_HINT_RULES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub(super) struct CheckLocation {
-    pub(super) path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) line: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) symbol: Option<String>,
+#[serde(transparent)]
+pub(super) struct CheckLocation(pub(super) Location);
+
+impl std::ops::Deref for CheckLocation {
+    type Target = Location;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for CheckLocation {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl CheckLocation {
+    pub(super) fn new(path: String, line: Option<usize>, symbol: Option<String>) -> Self {
+        Self(Location { path, line, symbol })
+    }
+
     pub(super) fn display(&self) -> String {
         let base = match self.line {
             Some(line) => format!("{}:{line}", self.path),
@@ -79,11 +91,11 @@ impl CheckFinding {
             family: spec.family.to_string(),
             title: format!("{}: {}", spec.title_prefix, spec.kind),
             message: spec.message,
-            changed_locations: vec![CheckLocation {
-                path: spec.path.to_string(),
-                line: Some(spec.line),
-                symbol: Some(spec.kind.to_string()),
-            }],
+            changed_locations: vec![CheckLocation::new(
+                spec.path.to_string(),
+                Some(spec.line),
+                Some(spec.kind.to_string()),
+            )],
             reuse_candidates: Vec::new(),
             action_hint: spec.action.to_string(),
             guidance: spec.action.to_string(),
@@ -99,12 +111,14 @@ pub(super) struct UnknownBaselineEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(super) struct CheckOutput {
+pub(crate) struct CheckOutput {
     pub(super) status: &'static str,
     pub(super) scope: String,
     pub(super) changed_files: Vec<String>,
     pub(super) finding_count: usize,
     pub(super) skipped_preexisting: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) config_changes_allowed: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) unknown_baseline: Vec<UnknownBaselineEntry>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -114,6 +128,12 @@ pub(super) struct CheckOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) suppression: Option<SuppressionSummary>,
     pub(super) findings: Vec<CheckFinding>,
+}
+
+impl CheckOutput {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.finding_count == 0 && self.unknown_baseline.is_empty()
+    }
 }
 
 pub(super) fn build_findings(issues: &[&Issue], scope: &DiffScope) -> Vec<CheckFinding> {
@@ -155,11 +175,11 @@ fn build_finding(issue: &Issue, evidence: Option<&Evidence>, scope: &DiffScope) 
     if changed_locations.is_empty()
         && let Subject::Directory { entity } = &issue.subject
     {
-        changed_locations.push(CheckLocation {
-            path: normalize_rel_path(&entity.path),
-            line: None,
-            symbol: None,
-        });
+        changed_locations.push(CheckLocation::new(
+            normalize_rel_path(&entity.path),
+            None,
+            None,
+        ));
     }
 
     let reuse_candidates = if SHARED_REUSE_RULES.contains(&rule.as_str())
@@ -209,11 +229,11 @@ fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<CheckLoc
             push_unique_location(
                 &mut index,
                 &mut out,
-                CheckLocation {
-                    path: normalize_rel_path(&entity.path),
-                    line: None,
-                    symbol: entity.symbol.clone(),
-                },
+                CheckLocation::new(
+                    normalize_rel_path(&entity.path),
+                    None,
+                    entity.symbol.clone(),
+                ),
             );
         }
     }
@@ -248,11 +268,7 @@ fn append_evidence_locations(
             push_unique_location(
                 index,
                 out,
-                CheckLocation {
-                    path: normalize_rel_path(path),
-                    line,
-                    symbol: Some(symbol.clone()),
-                },
+                CheckLocation::new(normalize_rel_path(path), line, Some(symbol.clone())),
             );
         }
     }
@@ -266,7 +282,7 @@ fn push_unique_location(
     let key = (loc.path.clone(), loc.line);
     if let Some(&existing_idx) = index.get(&key) {
         if out[existing_idx].symbol.is_none() && loc.symbol.is_some() {
-            out[existing_idx].symbol = loc.symbol;
+            out[existing_idx].symbol = loc.0.symbol;
         }
         return;
     }
@@ -275,11 +291,11 @@ fn push_unique_location(
 }
 
 fn from_schema_location(location: &Location) -> CheckLocation {
-    CheckLocation {
-        path: normalize_rel_path(&location.path),
-        line: location.line,
-        symbol: location.symbol.clone(),
-    }
+    CheckLocation::new(
+        normalize_rel_path(&location.path),
+        location.line,
+        location.symbol.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -347,6 +363,7 @@ mod tests {
             ChangedFile {
                 path: "forms/signup_email_validator.py".into(),
                 is_new: true,
+                is_deleted: false,
                 net_lines: 10,
                 ranges: Vec::new(),
                 added_lines: Vec::new(),
@@ -412,6 +429,7 @@ mod tests {
             ChangedFile {
                 path: "src/app.py".into(),
                 is_new: true,
+                is_deleted: false,
                 net_lines: 100,
                 ranges: Vec::new(),
                 added_lines: Vec::new(),

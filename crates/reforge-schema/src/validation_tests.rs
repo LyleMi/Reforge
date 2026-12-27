@@ -1,20 +1,36 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CoverageLimitation,
-    CoverageStatus, EntityRef, Evidence, Issue, IssueInput, IssueKind, Location, Measurement,
-    Producer, REPORT_SCHEMA_VERSION, Report, ReportInput, RuleActivation, RuleExecution, Subject,
-    SuppressionSummary, Target, canonical_path, default_provenance,
+    AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CapabilityReceipt,
+    CoverageLimitation, CoverageStatus, EntityRef, Evidence, FlowEndpoint, FlowResolution,
+    FlowStep, FlowWitness, Issue, IssueInput, IssueKind, LanguageCoverage, Location, Measurement,
+    Producer, REPORT_SCHEMA_VERSION, Report, ReportInput, RuleActivation, RuleExecution,
+    RuleMaturity, Subject, SuppressionSummary, Target, canonical_path, content_fingerprint,
+    default_provenance,
 };
 
+fn observed_rule() -> RuleExecution {
+    RuleExecution {
+        status: CoverageStatus::Observed,
+        maturity: RuleMaturity::Preview,
+        enabled_source: RuleActivation::Enable,
+        observations: Vec::new(),
+        limitations: Vec::new(),
+    }
+}
+
 fn single_issue_report(evidence: Vec<Evidence>) -> Report {
+    let mut rules = BTreeMap::new();
+    for item in &evidence {
+        rules.entry(item.rule.clone()).or_insert_with(observed_rule);
+    }
     let coverage = BTreeMap::from([(
         "codebase".into(),
         AnalysisCoverage {
             status: CoverageStatus::Observed,
             scanned_files: 1,
             languages: BTreeMap::new(),
-            rules: BTreeMap::new(),
+            rules,
             limitations: Vec::new(),
         },
     )]);
@@ -143,11 +159,191 @@ fn rejects_non_finite_measurement_values_and_thresholds() {
 }
 
 #[test]
+fn validates_location_and_witness_paths() {
+    for bad_path in ["", "   ", "./src\\lib.rs", "src//lib.rs", "src/a/../lib.rs"] {
+        let mut loc_ev = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "large");
+        loc_ev.locations.push(Location {
+            path: bad_path.into(),
+            line: Some(1),
+            symbol: None,
+        });
+        let err = single_issue_report(vec![loc_ev])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("evidence location path"), "{bad_path}: {err}");
+
+        let make_witness = |src: &str, sink: &str, step: &str| {
+            let mut ev = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "flow");
+            ev.witness = Some(FlowWitness {
+                source: FlowEndpoint {
+                    path: src.into(),
+                    symbol: "a".into(),
+                    language: "rust".into(),
+                    line: Some(1),
+                },
+                sink: FlowEndpoint {
+                    path: sink.into(),
+                    symbol: "b".into(),
+                    language: "rust".into(),
+                    line: Some(2),
+                },
+                ordered_steps: vec![FlowStep {
+                    path: step.into(),
+                    symbol: "s".into(),
+                    line: Some(1),
+                    operation: "call".into(),
+                    resolution: FlowResolution::Exact,
+                }],
+                function_hops: 1,
+                module_hops: 1,
+                resolution: FlowResolution::Exact,
+            });
+            single_issue_report(vec![ev]).validate()
+        };
+
+        assert!(
+            make_witness(bad_path, "src/b.rs", "src/a.rs")
+                .unwrap_err()
+                .to_string()
+                .contains("flow witness source path")
+        );
+        assert!(
+            make_witness("src/a.rs", bad_path, "src/a.rs")
+                .unwrap_err()
+                .to_string()
+                .contains("flow witness sink path")
+        );
+        assert!(
+            make_witness("src/a.rs", "src/b.rs", bad_path)
+                .unwrap_err()
+                .to_string()
+                .contains("flow witness step path")
+        );
+    }
+}
+
+#[test]
+fn validates_evidence_rules_exist_in_coverage_and_are_active_and_supported() {
+    let mut missing_rule = large_file_report();
+    missing_rule
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .clear();
+    assert!(
+        missing_rule
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("absent from coverage")
+    );
+
+    let mut disabled_rule = large_file_report();
+    disabled_rule
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .get_mut("reforge.codebase.large_file")
+        .unwrap()
+        .enabled_source = RuleActivation::Disabled;
+    assert!(
+        disabled_rule
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("disabled in coverage")
+    );
+
+    let mut unsupported_rule = large_file_report();
+    unsupported_rule
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .get_mut("reforge.codebase.large_file")
+        .unwrap()
+        .status = CoverageStatus::Unsupported;
+    assert!(
+        unsupported_rule
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported coverage")
+    );
+}
+
+#[test]
+fn validates_strict_lowercase_hex_format_for_issue_and_evidence_ids() {
+    for bad_hex in [
+        "nothex0123456789abcd",
+        "ABCDEF0123456789abcd",
+        "0123456789abcdef",
+        "0123456789abcdef01234",
+    ] {
+        let mut bad_ev = large_file_report();
+        bad_ev.issues[0].evidence[0].id = format!("re7-{bad_hex}");
+        bad_ev.issues[0].content_fingerprint = content_fingerprint(&bad_ev.issues[0]);
+        assert!(
+            bad_ev
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("valid schema 28 evidence ID"),
+            "expected re7-{bad_hex} to fail"
+        );
+
+        let mut bad_issue = large_file_report();
+        bad_issue.issues[0].id = format!("ri7-{bad_hex}");
+        assert!(
+            bad_issue
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("valid schema 28 issue ID"),
+            "expected ri7-{bad_hex} to fail"
+        );
+
+        let mut bad_baseline = large_file_report();
+        let present_id = bad_baseline.issues[0].id.clone();
+        bad_baseline.baseline_comparison = Some(BaselineComparison {
+            issues: BTreeMap::from([
+                (
+                    present_id,
+                    BaselineEntry {
+                        state: BaselineState::Unchanged,
+                        reason: None,
+                    },
+                ),
+                (
+                    format!("ri7-{bad_hex}"),
+                    BaselineEntry {
+                        state: BaselineState::Absent,
+                        reason: None,
+                    },
+                ),
+            ]),
+        });
+        assert!(
+            bad_baseline
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("valid schema 28 issue ID"),
+            "expected baseline ri7-{bad_hex} to fail"
+        );
+    }
+}
+
+#[test]
 fn validates_suppression_counts_baseline_comparison_and_observed_limitations() {
     let mut bad_suppression = large_file_report();
     bad_suppression.suppression = SuppressionSummary {
         evidence_count: 2,
         by_rule: BTreeMap::from([("reforge.codebase.large_file".into(), 1)]),
+        unused_config_suppressions: Vec::new(),
     };
     assert!(
         bad_suppression
@@ -214,102 +410,113 @@ fn validates_suppression_counts_baseline_comparison_and_observed_limitations() {
 }
 
 #[test]
-fn observed_and_not_applicable_rule_coverage_are_not_comparable() {
-    let rule_exec = |status| RuleExecution {
-        status,
-        maturity: "preview".into(),
-        enabled_source: RuleActivation::Enable,
-        observations: Vec::new(),
-        limitations: Vec::new(),
+fn coverage_downgrade_detects_capability_and_limitation_regressions_within_partial() {
+    let lim = |code: &str, count| CoverageLimitation {
+        code: code.into(),
+        count,
+        message: "limitation".into(),
     };
     let mut baseline = large_file_report();
-    baseline.coverage.get_mut("codebase").unwrap().rules.insert(
-        "reforge.codebase.large_file".into(),
-        rule_exec(CoverageStatus::Observed),
+    let cov = baseline.coverage.get_mut("codebase").unwrap();
+    cov.status = CoverageStatus::Partial;
+    cov.limitations = vec![lim("unresolved_flow_edge", 2)];
+    cov.languages.insert(
+        "rust".into(),
+        LanguageCoverage {
+            status: CoverageStatus::Partial,
+            files: 2,
+            functions: 4,
+            capabilities: BTreeMap::from([
+                (
+                    "direct_calls".into(),
+                    CapabilityReceipt {
+                        status: CoverageStatus::Observed,
+                        limitations: Vec::new(),
+                    },
+                ),
+                (
+                    "field_flow".into(),
+                    CapabilityReceipt {
+                        status: CoverageStatus::Partial,
+                        limitations: vec![lim("unresolved_field_flow", 1)],
+                    },
+                ),
+            ]),
+            limitations: vec![lim("parse_failure", 1)],
+        },
     );
-    let mut current = baseline.clone();
-    current.issues.clear();
-    current.summary.issue_count = 0;
-    current.summary.evidence_count = 0;
-    current.coverage.get_mut("codebase").unwrap().rules.insert(
-        "reforge.codebase.large_file".into(),
-        rule_exec(CoverageStatus::NotApplicable),
-    );
-    let entry = &current.compare_to(&baseline).issues[&baseline.issues[0].id];
-    assert_eq!(entry.state, BaselineState::Unknown);
-    assert_eq!(entry.reason.as_deref(), Some("coverage_changed"));
-}
 
-#[test]
-fn partial_unsupported_language_rule_coverage_is_comparable_only_when_unchanged() {
-    let unsupported = |count| RuleExecution {
-        status: CoverageStatus::Partial,
-        maturity: "preview".into(),
-        enabled_source: RuleActivation::Enable,
-        observations: Vec::new(),
-        limitations: vec![CoverageLimitation {
-            code: "unsupported_language".into(),
-            count,
-            message: format!("rule does not analyze {count} source file(s)"),
-        }],
-    };
-    let mut baseline = large_file_report();
-    baseline
+    // Same Partial coverage is not a downgrade.
+    assert!(baseline.coverage_downgrades(&baseline).is_empty());
+
+    // Capability status drop inside Partial -> Partial.
+    let mut cap_drop = baseline.clone();
+    cap_drop
         .coverage
         .get_mut("codebase")
         .unwrap()
-        .rules
-        .insert("reforge.codebase.large_file".into(), unsupported(2));
+        .languages
+        .get_mut("rust")
+        .unwrap()
+        .capabilities
+        .get_mut("direct_calls")
+        .unwrap()
+        .status = CoverageStatus::Partial;
+    assert_eq!(cap_drop.coverage_downgrades(&baseline), ["codebase"]);
 
-    let same = baseline.clone();
-    assert_eq!(
-        same.compare_to(&baseline).issues[&baseline.issues[0].id].state,
-        BaselineState::Unchanged
-    );
-
-    let mut changed_count = baseline.clone();
-    changed_count
+    // Capability limitation increase inside Partial -> Partial.
+    let mut cap_lim_growth = baseline.clone();
+    cap_lim_growth
         .coverage
         .get_mut("codebase")
         .unwrap()
-        .rules
-        .insert("reforge.codebase.large_file".into(), unsupported(3));
-    assert_eq!(
-        changed_count.compare_to(&baseline).issues[&baseline.issues[0].id].state,
-        BaselineState::Unknown
-    );
+        .languages
+        .get_mut("rust")
+        .unwrap()
+        .capabilities
+        .get_mut("field_flow")
+        .unwrap()
+        .limitations[0]
+        .count = 3;
+    assert_eq!(cap_lim_growth.coverage_downgrades(&baseline), ["codebase"]);
 
-    let mut parse_failed = baseline.clone();
-    parse_failed
+    // Top-level unresolved_* count increase inside Partial -> Partial.
+    let mut unresolved_growth = baseline.clone();
+    unresolved_growth
         .coverage
         .get_mut("codebase")
         .unwrap()
-        .rules
-        .get_mut("reforge.codebase.large_file")
-        .unwrap()
-        .limitations
-        .push(CoverageLimitation {
-            code: "parse_failure".into(),
-            count: 1,
-            message: "source files could not be parsed".into(),
-        });
+        .limitations[0]
+        .count = 5;
     assert_eq!(
-        parse_failed.compare_to(&baseline).issues[&baseline.issues[0].id].state,
-        BaselineState::Unknown
+        unresolved_growth.coverage_downgrades(&baseline),
+        ["codebase"]
     );
+
+    // Language limitation increase inside Partial -> Partial.
+    let mut lang_lim_growth = baseline.clone();
+    lang_lim_growth
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .languages
+        .get_mut("rust")
+        .unwrap()
+        .limitations[0]
+        .count = 2;
+    assert_eq!(lang_lim_growth.coverage_downgrades(&baseline), ["codebase"]);
+
+    // Decreasing limitations is an improvement, not a downgrade.
+    let mut improved = baseline.clone();
+    improved
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .limitations[0]
+        .count = 1;
+    assert!(improved.coverage_downgrades(&baseline).is_empty());
 }
 
-#[test]
-fn schema_version_validation_distinguishes_older_and_newer_versions() {
-    let mut older = large_file_report();
-    older.schema_version = REPORT_SCHEMA_VERSION - 1;
-    let older_err = older.validate().unwrap_err().to_string();
-    assert!(older_err.contains("older Reforge report schema"));
-    assert!(!older_err.contains("Reforge 0.2"));
 
-    let mut newer = large_file_report();
-    newer.schema_version = REPORT_SCHEMA_VERSION + 1;
-    let newer_err = newer.validate().unwrap_err().to_string();
-    assert!(newer_err.contains("newer Reforge report schema"));
-    assert!(!newer_err.contains("Reforge 0.2"));
-}
+#[path = "validation_tests/coverage_tests.rs"]
+mod coverage_tests;

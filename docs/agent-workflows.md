@@ -1,39 +1,36 @@
-# Diff check & optional agent guard
+# Diff check & agent guardrails
 
-Use `reforge check` as a fast diff-scoped guardrail in local hooks, coding-agent Stop hooks, or CI pull requests. For native plugins, skills, and Stop hooks across Antigravity (`agy`), DeepSeek Harness (`dsh`), OpenAI Codex (`codex`), and Claude Code (`claude`), see [Agent & CI Integrations](integrations.md); for pull-request automation, see [GitHub Action](github-action.md).
+Use `reforge check` as a fast diff-scoped guardrail in local git hooks, coding-agent Stop hooks (`reforge hook stop`), or CI pull requests. For native plugins, skills, and Stop hooks across Antigravity (`agy`), DeepSeek Harness (`dsh`), OpenAI Codex (`codex`), and Claude Code (`claude`), see [Agent & CI Integrations](integrations.md); for pull-request automation, see [GitHub Action](github-action.md).
 
 ## Diff check guards (`reforge check`)
 
-- **Diff targets:** check working-tree changes (`reforge check .`), staged edits (`reforge check . --staged`), a git ref range (`reforge check . --diff main...HEAD`), or explicit paths (`reforge check . --files src/auth.ts`).
-- **Anti-gaming guards:** by default, `reforge check` fails closed on weakening edits to `reforge.toml` (`reforge.anti_gaming.config_tampering`, opt out with `--allow-config-changes` after human review), added test skips / tautological or deleted test assertions (`reforge.anti_gaming.test_weakening`), and baseline suppression or `unresolved_*` limitation growth when baseline Issues disappear (`reforge.anti_gaming.coverage_regression`). Pass `--advisory` to report without exiting non-zero.
-- **Architecture surface ratchets (`reforge.architecture.surface_ratchet`):** opt-in diff-scoped ratchets configured under `[architecture.ratchets]` in `reforge.toml` (all flags default to `false`):
+- **Diff targets:** check working-tree changes (`reforge check .`), staged edits (`reforge check . --staged`), a git ref range (`reforge check . --diff main...HEAD`), or explicit paths (`reforge check . --files src/auth.ts`). `--diff` refs are passed after `--end-of-options` to prevent git flag injection.
+- **Anti-gaming guards (fail-closed by default):**
+  - `reforge.anti_gaming.config_tampering`: blocks weakening edits to `reforge.toml` — including **deleting `reforge.toml`**, **gutting `[architecture]` layers/owners/effects/ratchets or `[[dataflow.policies]]` in place**, relaxing thresholds/presets, disabling rules, or adding suppressions/ignores — even when `--files` omits `reforge.toml`. Opt out only after human review via `--allow-config-changes` (visibly recorded as `config_changes_allowed: true` in JSON, human, and `reforge summary` output).
+  - `reforge.anti_gaming.test_weakening`: blocks added test skips/ignores (`@Disabled`, `@Ignore`, `[Fact(Skip =`, `test.todo(`, `#[cfg(any())]`, `@pytest.mark.skip`), single-line or **multi-line vacuous assertions** (`assert!(\n true\n);`), **deleted test files** (`git rm`), and weakened assertions inside both standalone test files (`tests.rs`, `*_tests.rs`, `FooTest.java`, `FooTests.cs`, `FooSpec.scala`) and Rust inline `#[cfg(test)]` modules.
+  - `reforge.anti_gaming.coverage_regression`: blocks baseline suppression growth or `unresolved_*` coverage limitation growth on modified analyses.
+- **Advisory mode:** pass `--advisory` to report findings without exiting `1` (exit code `2` operational/config errors still fail closed).
 
-  ```toml
-  [architecture.ratchets]
-  forbid-new-cli-flags = true       # flags added CLI flag declarations (Rust #[arg(...)], argparse add_argument, .option)
-  forbid-new-env-vars = true        # flags added env reads (os.getenv, os.environ, process.env., std::env::var, env::var)
-  forbid-new-compat-branches = true # flags added if/elif/else if/def/fn/function lines containing legacy/compat/fallback
-  ```
+## Architecture contracts & surface ratchets
 
-  Evaluates only unignored production code files in the diff scope (honors `scope.ignore-paths` / `--ignore-path` and skips comment-only lines, non-code extensions, and test files/directories). Runs automatically when any ratchet flag is enabled, or selectively via `--rule reforge.architecture.surface_ratchet` (or `--rule reforge.codebase.architecture_contract`). Setting an enabled `forbid-new-*` flag back to `false` in `reforge.toml` is blocked by `reforge.anti_gaming.config_tampering` unless `--allow-config-changes` is passed after review.
+Declare repository boundaries under `[architecture]` in `reforge.toml` (evaluated by `reforge.codebase.architecture_contract` and `reforge.architecture.surface_ratchet`):
 
-## Optional approval guard (`reforge-workflow`)
+```toml
+[[architecture.layers]]
+name = "domain-isolation"
+from = ["src/domain/**"]
+forbid-import = ["src/infra", "sqlx"]
 
-`reforge-workflow` is an optional report consumer (never invokes Reforge analyzers). Inputs must be schema 27 reports sharing workspace identity and source revision; conflicting content for one Issue ID fails.
-
-```bash
-reforge analyze . --output json --output-file report.json --reproducible
-reforge-workflow start --report report.json --goal "split the boundary"
-reforge-workflow plan --artifact plan.json
-reforge-workflow approve
-reforge-workflow mark-applied
-reforge-workflow check --kind lint -- cargo clippy --workspace
-reforge-workflow check --kind test -- cargo test --workspace
-reforge-workflow verify --report report-after.json
+[architecture.ratchets]
+forbid-new-cli-flags = true       # flags added CLI flag declarations (Rust #[arg]/Arg::new, argparse, click, typer, flag/cobra, yargs, .option)
+forbid-new-env-vars = true        # flags added env reads (os.getenv, os.environ, process.env, std::env::var/var_os, os.Getenv, System.getenv)
+forbid-new-compat-branches = true # flags added legacy/compat/fallback branches or functions
 ```
 
-State lives in `--run <dir>` (default `.reforge-workflow`) using only `run.json`, `reports/`, `plan.json`, `approval.json`, `application.json`, `checks.json`, and `verification.json` (`status` and `validate` are read-only; legacy artifact versions are rejected).
+Surface ratchets evaluate unignored production code files in the diff scope (honoring `scope.ignore-paths` / `--ignore-path` and skipping single-line and `/* ... */` multi-line comments, non-code extensions, and test files). Disabling an enabled ratchet or weakening any `[architecture]` layer/owner/effect rule fires `reforge.anti_gaming.config_tampering` unless `--allow-config-changes` is passed after review.
 
-- **Lifecycle (Artifact v6):** `Imported -> Planned -> Approved -> Applied -> Verified` (artifact v5 runs must restart).
-- **Plan & scope:** `plan.json` declares selection, `notes`, changes, target-relative write set, and required checks. `approve` freezes plan hash, write set, and workspace snapshot; `mark-applied` rejects edits outside the write set; `check` executes commands directly with timeout and no shell.
-- **Verification:** `pass` requires selected Issues absent, every required check passing (≥1 `test`), no coverage downgrade, no suppression growth, no `unresolved_*` coverage limitation growth in selected analyses, no new Issues, and consistent scope. Missing reports/producers or unobservable coverage yields `needs_input`; remaining/new Issues, failed checks, suppression growth, or coverage/limitation degradation yields `failed`.
+## Native Stop hooks & summaries
+
+- **Stop hooks (`reforge hook stop --agent <agy|claude|codex|dsh>`):** cross-platform native binary command that parses stdin JSON with `serde_json`, enforces loop guards (`continuationActive` / `stop_hook_active`), runs `reforge check` directly, and **fails closed** on BOTH findings (exit `1`) and broken/invalid `reforge.toml` (exit `2`). Set `REFORGE_STOP_HOOK_SKIP=1` only as an explicit emergency bypass.
+- **Step summaries (`reforge summary --input <json> --mode <check|analyze>`):** renders deterministic GitHub Step Summary Markdown disclosing findings, coverage receipts, limitations, suppressions, stale `unused_config_suppressions`, and `config_changes_allowed` notices.
+- **Guardrail init (`reforge init --profile agent-guard`):** generates a `reforge.toml` with the full Agent Guard rule profile so `reforge init` never downgrades `reforge check`.

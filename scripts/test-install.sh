@@ -20,10 +20,6 @@ case "$(uname -m)" in
     arm64|aarch64) architecture=aarch64 ;;
     *) printf '%s\n' "error: unsupported CPU architecture: $(uname -m)" >&2; exit 1 ;;
 esac
-if [ "$platform" = linux ] && [ "$architecture" != x86_64 ]; then
-    printf '%s\n' "error: Linux releases currently support x86_64 only" >&2
-    exit 1
-fi
 asset="reforge-$platform-$architecture.tar.gz"
 
 compute_sha256() {
@@ -80,6 +76,13 @@ test ! -e "$test_root/claude/skills/reforge-analyze/agents/openai.yaml"
 "$repo_root/scripts/install.sh" --version "$release_tag" --bin-dir "$test_root/bin" --agent agy
 test -f "$test_root/agy/skills/reforge-analyze/SKILL.md"
 
+# Default Antigravity global skill path when AGY_CONFIG_HOME is unset (~/.gemini/config)
+agy_default_home="$test_root/agy-default-home"
+mkdir -p "$agy_default_home"
+env -u AGY_CONFIG_HOME HOME="$agy_default_home" \
+    "$repo_root/scripts/install.sh" --version "$release_tag" --bin-dir "$test_root/agy-default-bin" --agent agy
+test -f "$agy_default_home/.gemini/config/skills/reforge-analyze/SKILL.md"
+
 "$repo_root/scripts/install.sh" --version "$release_tag" --bin-dir "$test_root/bin" --agent dsh
 test -f "$test_root/dsh/skills/reforge-analyze/SKILL.md"
 
@@ -96,6 +99,20 @@ test -f "$test_root/all-dsh/skills/reforge-analyze/SKILL.md"
 skip_root="$test_root/skip-codex"
 CODEX_HOME="$skip_root" "$repo_root/scripts/install.sh" --bin-dir "$test_root/skip-bin" --skip-skill
 test ! -e "$skip_root/skills/reforge-analyze/SKILL.md"
+
+# Verify GITHUB_TOKEN host restriction in install.sh (github.com HTTPS and loopback only)
+token_check_script="$test_root/check-token-host.sh"
+sed -n '/^should_send_github_token()/,/^}/p' "$repo_root/scripts/install.sh" > "$token_check_script"
+sh -c "
+    . '$token_check_script'
+    should_send_github_token 'https://github.com/LyleMi/Reforge/releases/latest'
+    should_send_github_token 'http://127.0.0.1:8080/releases/latest'
+    should_send_github_token 'http://localhost:8080/releases/latest'
+    should_send_github_token 'http://[::1]:8080/releases/latest'
+    ! should_send_github_token 'http://github.com/LyleMi/Reforge/releases/latest'
+    ! should_send_github_token 'https://evil.example.com/releases/latest'
+    ! should_send_github_token 'https://github.com@evil.example.com/releases/latest'
+"
 
 if "$repo_root/scripts/install.sh" --bin-dir "$test_root/bad-agent-bin" --agent bogus >/dev/null 2>&1; then
     printf '%s\n' 'unsupported --agent unexpectedly succeeded' >&2

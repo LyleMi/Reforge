@@ -3,14 +3,19 @@ use tree_sitter::Node;
 use crate::model::{FlowEdgeKind, FlowNodeKind, FlowResolution};
 
 use super::super::NODE_IDENTIFIER;
-use super::super::model::{CallTransition, FlowEdge, NodeId};
+use super::super::model::{CallTransition, ExternalCallSite, FlowEdge, NodeId};
 use super::FunctionAnalyzer;
-use super::resolution::{resolve_function, resolve_method};
-use super::{dedup, text};
+use super::closures::{eval_closure_with_args, find_node_by_span};
+use super::resolution::{expand_external_call_target, resolve_function};
+use super::stdlib::{
+    is_known_constructor, is_known_conversion_call, is_known_noop_or_destructor,
+};
+use super::{ResolvedCallSite, dedup, text, unwrap_parens};
 
-struct ResolvedCallSite {
-    target: String,
-    target_index: usize,
+struct UnresolvedCallSite<'a> {
+    raw_target: &'a str,
+    argument_nodes: Vec<NodeId>,
+    arg_sources: Vec<Vec<NodeId>>,
     line: usize,
     call_ordinal: usize,
 }
@@ -29,7 +34,14 @@ impl FunctionAnalyzer<'_> {
             return self.eval_method_call(function, call, line, call_ordinal);
         }
 
-        let (argument_nodes, arg_sources) = self.eval_call_arguments(call, call_ordinal);
+        let unwrapped_fn = unwrap_parens(function);
+        if unwrapped_fn.kind() == "closure_expression" {
+            let (_, arg_sources, arg_types) = self.eval_call_arguments_with_types(call, call_ordinal);
+            return eval_closure_with_args(self, unwrapped_fn, &arg_sources, &arg_types);
+        }
+
+        let (argument_nodes, arg_sources, arg_types) =
+            self.eval_call_arguments_with_types(call, call_ordinal);
         if !matches!(function.kind(), NODE_IDENTIFIER | "scoped_identifier") {
             self.unresolved("unsupported Rust method or function-value call");
             return Vec::new();
@@ -37,6 +49,15 @@ impl FunctionAnalyzer<'_> {
         let Some(raw_target) = text(function, self.file) else {
             return Vec::new();
         };
+
+        if function.kind() == NODE_IDENTIFIER
+            && let Some((start, end)) = self.resolve_local_closure(&raw_target)
+            && let Some(closure_node) =
+                find_node_by_span(self.file.tree.root_node(), start, end, "closure_expression")
+        {
+            return eval_closure_with_args(self, closure_node, &arg_sources, &arg_types);
+        }
+
         let resolved = {
             let ctx = self.resolve_context();
             resolve_function(&ctx, &raw_target, argument_nodes.len())
@@ -51,106 +72,89 @@ impl FunctionAnalyzer<'_> {
             return self.record_resolved_call(&site, argument_nodes);
         }
 
-        let carried = dedup(arg_sources.into_iter().flatten().collect());
-        if is_known_constructor(&raw_target) {
-            return if carried.is_empty() {
-                Vec::new()
-            } else {
-                self.emit_construction(&carried, line, &raw_target)
-            };
-        }
-        if is_known_conversion_call(&raw_target) {
-            return if carried.is_empty() {
-                Vec::new()
-            } else {
-                self.emit_transformation(&carried, line, &format!("convert via {raw_target}"))
-            };
-        }
+        self.handle_unresolved_direct_call(UnresolvedCallSite {
+            raw_target: &raw_target,
+            argument_nodes,
+            arg_sources,
+            line,
+            call_ordinal,
+        })
+    }
 
-        self.unresolved(format!("unresolved Rust call {raw_target}"));
+    fn handle_unresolved_direct_call(&mut self, call: UnresolvedCallSite<'_>) -> Vec<NodeId> {
+        let canonical_target = {
+            let ctx = self.resolve_context();
+            expand_external_call_target(&ctx, call.raw_target)
+        };
+        self.record_external_call(
+            canonical_target,
+            call.raw_target.to_owned(),
+            call.argument_nodes,
+            call.line,
+            call.call_ordinal,
+        );
+
+        let carried = dedup(call.arg_sources.into_iter().flatten().collect());
+        if is_known_constructor(call.raw_target) {
+            return if carried.is_empty() {
+                Vec::new()
+            } else {
+                self.emit_construction(&carried, call.line, call.raw_target)
+            };
+        }
+        if is_known_conversion_call(call.raw_target) {
+            return if carried.is_empty() {
+                Vec::new()
+            } else {
+                self.emit_transformation(
+                    &carried,
+                    call.line,
+                    &format!("convert via {}", call.raw_target),
+                )
+            };
+        }
+        if is_known_noop_or_destructor(call.raw_target) {
+            return Vec::new();
+        }
+        self.unresolved(format!("unresolved Rust call {}", call.raw_target));
         Vec::new()
     }
 
-    fn eval_method_call(
+    pub(super) fn record_external_call(
         &mut self,
-        function: Node<'_>,
-        call: Node<'_>,
+        target: String,
+        raw_target: String,
+        argument_nodes: Vec<NodeId>,
         line: usize,
         call_ordinal: usize,
-    ) -> Vec<NodeId> {
-        let Some(receiver_node) = function.child_by_field_name("value") else {
-            return Vec::new();
-        };
-        let Some(method_name) = function
-            .child_by_field_name("field")
-            .and_then(|field| text(field, self.file))
-        else {
-            return Vec::new();
-        };
-        let receiver_sources = self.eval_expr(receiver_node);
-        let receiver_type = self.infer_expr_type(receiver_node);
-        let (explicit_arg_nodes, explicit_arg_sources) =
-            self.eval_call_arguments(call, call_ordinal);
-
-        let resolved = receiver_type.and_then(|ty| {
-            let ctx = self.resolve_context();
-            resolve_method(&ctx, &ty, &method_name, 1 + explicit_arg_nodes.len())
+    ) {
+        let function = &self.graph.functions[self.function_index];
+        self.graph.external_calls.push(ExternalCallSite {
+            language: "rust".into(),
+            target,
+            raw_target,
+            argument_nodes,
+            caller_path: self.file.file.display_path.clone(),
+            stable_path: self.stable_path.clone(),
+            caller_module: function.module.clone(),
+            caller_function: function.symbol.clone(),
+            line,
+            call_ordinal,
         });
-        if let Some((target, target_index)) = resolved {
-            let receiver_arg = self.add_node(
-                FlowNodeKind::Argument,
-                receiver_node.start_position().row + 1,
-                "receiver",
-                &format!("arg-{call_ordinal}-self"),
-            );
-            self.connect_sources(
-                &receiver_sources,
-                receiver_arg,
-                receiver_node.start_position().row + 1,
-                "receiver".into(),
-            );
-            let mut all_args = Vec::with_capacity(1 + explicit_arg_nodes.len());
-            all_args.push(receiver_arg);
-            all_args.extend(explicit_arg_nodes);
-            let site = ResolvedCallSite {
-                target,
-                target_index,
-                line,
-                call_ordinal,
-            };
-            return self.record_resolved_call(&site, all_args);
-        }
-
-        if is_known_conversion_method(&method_name) {
-            if receiver_sources.is_empty() {
-                return Vec::new();
-            }
-            let mut combined = receiver_sources;
-            for sources in explicit_arg_sources {
-                combined.extend(sources);
-            }
-            let combined = dedup(combined);
-            return self.emit_transformation(
-                &combined,
-                line,
-                &format!("convert via .{method_name}"),
-            );
-        }
-
-        self.unresolved(format!("unresolved Rust method {method_name}"));
-        Vec::new()
     }
 
-    fn eval_call_arguments(
+    pub(super) fn eval_call_arguments_with_types(
         &mut self,
         call: Node<'_>,
         call_ordinal: usize,
-    ) -> (Vec<NodeId>, Vec<Vec<NodeId>>) {
+    ) -> (Vec<NodeId>, Vec<Vec<NodeId>>, Vec<Option<String>>) {
         let mut argument_nodes = Vec::new();
         let mut argument_sources = Vec::new();
+        let mut argument_types = Vec::new();
         if let Some(arguments) = call.child_by_field_name("arguments") {
             let mut cursor = arguments.walk();
             for (index, argument) in arguments.named_children(&mut cursor).enumerate() {
+                let arg_type = self.infer_expr_type(argument);
                 let sources = self.eval_expr(argument);
                 let node = self.add_node(
                     FlowNodeKind::Argument,
@@ -166,12 +170,13 @@ impl FunctionAnalyzer<'_> {
                 );
                 argument_nodes.push(node);
                 argument_sources.push(sources);
+                argument_types.push(arg_type);
             }
         }
-        (argument_nodes, argument_sources)
+        (argument_nodes, argument_sources, argument_types)
     }
 
-    fn record_resolved_call(
+    pub(super) fn record_resolved_call(
         &mut self,
         site: &ResolvedCallSite,
         argument_nodes: Vec<NodeId>,
@@ -248,82 +253,4 @@ pub(super) fn unwrap_generic_function(mut node: Node<'_>) -> Node<'_> {
         }
     }
     node
-}
-
-fn is_known_constructor(raw_target: &str) -> bool {
-    matches!(
-        raw_target,
-        "Some"
-            | "Ok"
-            | "Err"
-            | "Option::Some"
-            | "Result::Ok"
-            | "Result::Err"
-            | "Box::new"
-            | "Arc::new"
-            | "Rc::new"
-            | "RefCell::new"
-            | "Cell::new"
-            | "Mutex::new"
-            | "RwLock::new"
-            | "Pin::new"
-            | "Cow::Owned"
-            | "Cow::Borrowed"
-            | "Vec::new"
-            | "Vec::from"
-            | "Vec::with_capacity"
-            | "String::new"
-            | "BTreeMap::new"
-            | "BTreeMap::from"
-            | "BTreeSet::new"
-            | "BTreeSet::from"
-            | "HashMap::new"
-            | "HashMap::from"
-            | "HashSet::new"
-            | "HashSet::from"
-            | "VecDeque::new"
-            | "VecDeque::from"
-    )
-}
-
-fn is_known_conversion_call(raw_target: &str) -> bool {
-    matches!(
-        raw_target,
-        "String::from"
-            | "String::from_utf8"
-            | "String::from_utf8_lossy"
-            | "PathBuf::from"
-            | "OsString::from"
-            | "Path::new"
-            | "From::from"
-            | "Into::into"
-            | "ToString::to_string"
-            | "TryFrom::try_from"
-            | "TryInto::try_into"
-    )
-}
-
-fn is_known_conversion_method(method_name: &str) -> bool {
-    matches!(
-        method_name,
-        "into"
-            | "to_string"
-            | "to_owned"
-            | "to_path_buf"
-            | "to_lowercase"
-            | "to_uppercase"
-            | "as_str"
-            | "as_bytes"
-            | "as_path"
-            | "as_ref"
-            | "as_mut"
-            | "as_deref"
-            | "clone"
-            | "cloned"
-            | "copied"
-            | "unwrap"
-            | "expect"
-            | "ok"
-            | "err"
-    )
 }

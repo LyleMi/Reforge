@@ -13,7 +13,10 @@ fn registry_covers_every_executable_rule_once() {
             .iter()
             .map(|entry| entry.analysis.as_str())
             .collect::<std::collections::BTreeSet<_>>(),
-        std::collections::BTreeSet::from(["codebase", "dataflow"])
+        std::collections::BTreeSet::from([
+            reforge_schema::ANALYSIS_CODEBASE,
+            reforge_schema::ANALYSIS_DATAFLOW,
+        ])
     );
     assert!(registry.iter().all(|entry| {
         !entry.rule.is_empty()
@@ -114,6 +117,38 @@ fn detector_language_and_metric_contracts_match_implementations() {
             .collect::<Vec<_>>(),
         ["go", "javascript", "python", "rust", "tsx", "typescript"]
     );
+    assert_eq!(
+        rule_spec(Rule::DeviantEntryGuard)
+            .language_capabilities
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["javascript", "python", "tsx", "typescript"]
+    );
+    assert_eq!(
+        rule_spec(Rule::AntiGaming)
+            .language_capabilities
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "csharp",
+            "go",
+            "java",
+            "javascript",
+            "kotlin",
+            "php",
+            "python",
+            "rust",
+            "tsx",
+            "typescript"
+        ]
+    );
+    assert!(
+        !rule_spec(Rule::AntiGaming)
+            .language_capabilities
+            .contains_key("ruby")
+    );
     assert!(
         rule_spec(Rule::ImportHeavyFile)
             .language_capabilities
@@ -134,9 +169,55 @@ fn detector_language_and_metric_contracts_match_implementations() {
 }
 
 #[test]
+fn deterministic_core_rules_are_stable_and_heuristics_remain_preview() {
+    let expected_stable = std::collections::BTreeSet::from([
+        Rule::LargeFile,
+        Rule::LargeDirectory,
+        Rule::LongFunction,
+        Rule::ComplexFunction,
+        Rule::DeepNesting,
+        Rule::ManyParameters,
+        Rule::LargeType,
+        Rule::LargePublicSurface,
+        Rule::ImportHeavyFile,
+        Rule::DuplicateFile,
+        Rule::DependencyCycle,
+        Rule::RedefinedName,
+        Rule::AntiGaming,
+        Rule::ArchitectureContract,
+    ]);
+    assert_eq!(expected_stable.len(), 14);
+
+    let mut actual_stable = std::collections::BTreeSet::new();
+    for entry in rule_registry() {
+        let expected = if expected_stable.contains(&entry.kind) {
+            RuleMaturity::Stable
+        } else {
+            RuleMaturity::Preview
+        };
+        assert_eq!(
+            entry.maturity, expected,
+            "unexpected maturity for {:?}",
+            entry.kind
+        );
+        for (lang, cap) in &entry.language_capabilities {
+            assert_eq!(
+                cap.maturity, expected,
+                "language capability maturity mismatch for {:?}/{lang}",
+                entry.kind
+            );
+        }
+        if entry.maturity == RuleMaturity::Stable {
+            actual_stable.insert(entry.kind);
+        }
+    }
+    assert_eq!(actual_stable, expected_stable);
+}
+
+#[test]
 fn low_module_cohesion_has_the_preview_file_contract() {
     let entry = rule_spec(Rule::LowModuleCohesion);
-    assert_eq!(entry.analysis, "codebase");
+    assert_eq!(entry.analysis, reforge_schema::ANALYSIS_CODEBASE);
     assert_eq!(entry.family, IssueFamily::ResponsibilityDecomposition);
     assert_eq!(entry.allowed_subjects, [SubjectKind::File]);
     assert_eq!(entry.semantic_version, "1.1.0");

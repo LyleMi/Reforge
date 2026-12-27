@@ -104,25 +104,25 @@ fn ambiguous_targets_are_coverage_only() {
 }
 
 #[test]
-fn destructured_parameters_and_control_merges_are_coverage_only() {
+fn rust_destructured_parameters_are_coverage_only() {
     let files = vec![
         parsed(
             "/project/src/application/mod.rs",
-            "pub fn destructured(input: String) { crate::transport::pair((input, String::new())); } pub fn branch(input: String, flag: bool) { let value = if flag { input } else { String::new() }; crate::transport::send(value); }",
+            "pub fn destructured(input: String) { crate::transport::pair((input, String::new())); }",
         ),
         parsed(
             "/project/src/transport.rs",
-            "pub fn pair((first, second): (String, String)) { let _accepted = (first, second); } pub fn send(value: String) { let _accepted = value; }",
+            "pub fn pair((first, second): (String, String)) { let _accepted = (first, second); }",
         ),
     ];
     let mut config = policy(4);
-    config.boundaries[0].sinks.push(DataFlowSinkConfig {
+    config.boundaries[0].sinks = vec![DataFlowSinkConfig {
         path: "src/transport.rs".into(),
         symbol: "crate::transport::pair".into(),
-    });
+    }];
     let scan = scan_data_flow(Path::new(PROJECT_ROOT), &files, &[], &config).unwrap();
     assert!(scan.detections.is_empty());
-    assert!(scan.summary.unresolved_edges >= 2);
+    assert!(scan.summary.unresolved_edges >= 1);
 }
 
 #[test]

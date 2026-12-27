@@ -37,7 +37,7 @@ function Resolve-DefaultVersion {
             }
         }
     }
-    return "v0.4.0"
+    return "v0.5.0"
 }
 
 function Parse-BoolInput {
@@ -102,9 +102,13 @@ function Invoke-NativeStreaming {
     }
 }
 
+function Test-IsPrEvent {
+    return ($env:GITHUB_EVENT_NAME -in @("pull_request", "pull_request_target"))
+}
+
 function Resolve-PrBaseSha {
     if ($env:REFORGE_PR_BASE_SHA) { return $env:REFORGE_PR_BASE_SHA.Trim() }
-    if ($env:GITHUB_EVENT_NAME -notin @("pull_request", "pull_request_target")) { return "" }
+    if (-not (Test-IsPrEvent)) { return "" }
     if (-not $env:GITHUB_EVENT_PATH -or -not (Test-Path -LiteralPath $env:GITHUB_EVENT_PATH -PathType Leaf)) { return "" }
     try {
         $evt = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
@@ -123,8 +127,7 @@ function Resolve-PrDiffRange {
     )
     $catRes = Invoke-NativeCapture -Executable $GitExe -Arguments @("-C", $GitDir, "cat-file", "-e", "${PrBase}^{commit}")
     if ($catRes.ExitCode -ne 0) {
-        Write-WarningNote "PR base commit $PrBase is unavailable in local git history (tip: use actions/checkout with fetch-depth: 0); falling back to staged/working-tree scope."
-        return ""
+        Fail-Action "PR base commit $PrBase is unavailable in local git history (shallow clone). Configure actions/checkout with 'fetch-depth: 0' or pass an explicit 'diff' input so pull request checks do not silently skip changed files."
     }
     $mbRes = Invoke-NativeCapture -Executable $GitExe -Arguments @("-C", $GitDir, "merge-base", $PrBase, "HEAD")
     $range = if ($mbRes.ExitCode -eq 0) { "${PrBase}...HEAD" } else { "${PrBase}..HEAD" }
@@ -172,8 +175,10 @@ function Resolve-CheckDiffStrategy {
 
     $prBase = Resolve-PrBaseSha
     if ($prBase -and $prBase -ne ("0" * 40)) {
-        $prRange = Resolve-PrDiffRange -GitExe $repo.Exe -GitDir $repo.Dir -PrBase $prBase
-        if ($prRange) { $strategy.Diff = $prRange; return $strategy }
+        $strategy.Diff = Resolve-PrDiffRange -GitExe $repo.Exe -GitDir $repo.Dir -PrBase $prBase
+        return $strategy
+    } elseif (Test-IsPrEvent) {
+        Fail-Action "Pull request base SHA is unavailable. Configure actions/checkout with 'fetch-depth: 0' and pass an explicit 'diff' input if event metadata is omitted."
     }
     if (Test-UnbornHeadStaged -GitExe $repo.Exe -GitDir $repo.Dir) {
         $strategy.Staged = $true
@@ -213,7 +218,6 @@ function Test-NonEmptyFile {
 
 . (Join-Path $PSScriptRoot "action\args.ps1")
 . (Join-Path $PSScriptRoot "action\binary.ps1")
-. (Join-Path $PSScriptRoot "action\summary.ps1")
 
 # ---------- 1. Read & validate inputs ----------
 
@@ -251,7 +255,8 @@ $stepSummaryEnabled = Parse-BoolInput "step-summary" $stepSummaryRaw
 
 $sarifFile = if ($env:INPUT_SARIF_FILE) { $env:INPUT_SARIF_FILE.Trim() } else { "" }
 $htmlFile = if ($env:INPUT_HTML_FILE) { $env:INPUT_HTML_FILE.Trim() } else { "" }
-$jsonFile = if ($env:INPUT_JSON_FILE) { $env:INPUT_JSON_FILE.Trim() } else { "" }
+$jsonFileInput = if ($env:INPUT_JSON_FILE) { $env:INPUT_JSON_FILE.Trim() } else { "" }
+$jsonFile = $jsonFileInput
 $extraArgs = Split-ExtraArgs $env:INPUT_EXTRA_ARGS
 $binaryInput = if ($env:INPUT_BINARY_PATH) { $env:INPUT_BINARY_PATH.Trim() } else { "" }
 $repository = if ($env:INPUT_REPOSITORY) { $env:INPUT_REPOSITORY.Trim() } else { "LyleMi/Reforge" }
@@ -261,10 +266,32 @@ if ($repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
 }
 $releaseBaseUrl = if ($env:INPUT_RELEASE_BASE_URL) { $env:INPUT_RELEASE_BASE_URL.Trim().TrimEnd('/') } else { "" }
 
+if (Test-ExtraArgsHasFlag $extraArgs $FlagAnalysis) {
+    Fail-Action "Use the 'analysis' input instead of passing '--analysis' in extra-args"
+}
+if ($configPath -and (Test-ExtraArgsHasFlag $extraArgs "--config")) {
+    Fail-Action "Conflicting '--config' in extra-args while 'config' input is already set"
+}
+if ($baselinePath -and (Test-ExtraArgsHasFlag $extraArgs "--baseline")) {
+    Fail-Action "Conflicting '--baseline' in extra-args while 'baseline' input is already set"
+}
+
+$FlagOutputFile = "--output-file"
 if ($mode -eq $ModeCheck) {
+    if ((Test-ExtraArgsHasFlag $extraArgs "--output") -or (Test-ExtraArgsHasFlag $extraArgs $FlagOutputFile)) {
+        Fail-Action "Do not pass '--output' or '--output-file' in extra-args in check mode; use the 'json-file' input instead"
+    }
+    if ($diffRange -and ((Test-ExtraArgsHasFlag $extraArgs "--diff") -or (Test-ExtraArgsHasFlag $extraArgs "--staged") -or (Test-ExtraArgsHasFlag $extraArgs "--files"))) {
+        Fail-Action "Conflicting diff scope flag in extra-args while 'diff' input is already set"
+    }
     if ($gateMode -or @($gateRules).Count -gt 0) { Fail-Action "'gate' and 'gate-rules' are only supported when mode is 'analyze'" }
     if ($sarifFile -or $htmlFile) { Fail-Action "'sarif-file' and 'html-file' are only supported when mode is 'analyze'" }
 } else {
+    if ($gateMode -and (Test-ExtraArgsHasFlag $extraArgs "--gate")) { Fail-Action "Conflicting '--gate' in extra-args while 'gate' input is already set" }
+    if (@($gateRules).Count -gt 0 -and (Test-ExtraArgsHasFlag $extraArgs "--gate-rule")) { Fail-Action "Conflicting '--gate-rule' in extra-args while 'gate-rules' input is already set" }
+    if ($sarifFile -and (Test-ExtraArgsHasFlag $extraArgs "--sarif-output")) { Fail-Action "Conflicting '--sarif-output' in extra-args while 'sarif-file' input is already set" }
+    if ($htmlFile -and (Test-ExtraArgsHasFlag $extraArgs "--html-output")) { Fail-Action "Conflicting '--html-output' in extra-args while 'html-file' input is already set" }
+    if ($jsonFileInput -and (Test-ExtraArgsHasFlag $extraArgs "--json-output")) { Fail-Action "Conflicting '--json-output' in extra-args while 'json-file' input is already set" }
     if (@($gateRules).Count -gt 0 -and -not $gateMode) { Fail-Action "'gate-rules' requires 'gate' ('new' or 'all')" }
     if ($gateMode -eq "new" -and -not $baselinePath) { Fail-Action "'gate: new' requires 'baseline'" }
     if ($allowConfigChanges) { Write-WarningNote "'allow-config-changes' only applies in 'check' mode and is ignored in 'analyze' mode" }
@@ -308,13 +335,15 @@ try {
         if ($configPath) { [void]$cmdArgs.Add("--config"); [void]$cmdArgs.Add($configPath) }
         if ($strategy.Diff) { [void]$cmdArgs.Add("--diff"); [void]$cmdArgs.Add($strategy.Diff) }
         elseif ($strategy.Staged) { [void]$cmdArgs.Add("--staged") }
-        if ($analysisRaw -ne $AnalysisCodebase) { Add-AnalysisArgs -ArgsList $cmdArgs -AnalysisSelection $analysisRaw }
+        Add-AnalysisArgs -ArgsList $cmdArgs -AnalysisSelection $analysisRaw
         if ($baselinePath) { [void]$cmdArgs.Add("--baseline"); [void]$cmdArgs.Add($baselinePath) }
-        if ($allowConfigChanges) { [void]$cmdArgs.Add("--allow-config-changes") }
-        [void]$cmdArgs.Add("--output"); [void]$cmdArgs.Add("json"); [void]$cmdArgs.Add("--output-file"); [void]$cmdArgs.Add($jsonFile)
+        if ($allowConfigChanges -and -not (Test-ExtraArgsHasFlag $extraArgs "--allow-config-changes")) {
+            [void]$cmdArgs.Add("--allow-config-changes")
+        }
+        [void]$cmdArgs.Add("--output"); [void]$cmdArgs.Add("json"); [void]$cmdArgs.Add($FlagOutputFile); [void]$cmdArgs.Add($jsonFile)
         foreach ($extra in @($extraArgs)) { [void]$cmdArgs.Add($extra) }
 
-        Write-Host "Running: reforge check $targetPath"
+        Write-Host "Running: reforge check $targetPath (analysis=$analysisRaw)"
         $rawExitCode = Invoke-NativeStreaming -Executable $reforgeBin -Arguments $cmdArgs.ToArray()
     } else {
         $cmdArgs = New-Object System.Collections.Generic.List[string]
@@ -325,31 +354,25 @@ try {
         Add-AnalysisArgs -ArgsList $cmdArgs -AnalysisSelection $analysisRaw
         if ($baselinePath) { [void]$cmdArgs.Add("--baseline"); [void]$cmdArgs.Add($baselinePath) }
 
-        if ((Test-ExtraArgsHasFlag $extraArgs "--output") -or (Test-ExtraArgsHasFlag $extraArgs "--output-file")) {
-            if (-not (Test-ExtraArgsHasFlag $extraArgs "--json-output")) {
-                [void]$cmdArgs.Add("--json-output")
-                [void]$cmdArgs.Add($jsonFile)
-            }
+        if ((Test-ExtraArgsHasFlag $extraArgs "--output") -or (Test-ExtraArgsHasFlag $extraArgs $FlagOutputFile)) {
+            [void]$cmdArgs.Add("--json-output")
+            [void]$cmdArgs.Add($jsonFile)
         } else {
             [void]$cmdArgs.Add("--output")
             [void]$cmdArgs.Add("json")
-            [void]$cmdArgs.Add("--output-file")
+            [void]$cmdArgs.Add($FlagOutputFile)
             [void]$cmdArgs.Add($jsonFile)
         }
 
         if ($sarifFile) {
             Ensure-ParentDirectory $sarifFile
-            if (-not (Test-ExtraArgsHasFlag $extraArgs "--sarif-output")) {
-                [void]$cmdArgs.Add("--sarif-output")
-                [void]$cmdArgs.Add($sarifFile)
-            }
+            [void]$cmdArgs.Add("--sarif-output")
+            [void]$cmdArgs.Add($sarifFile)
         }
         if ($htmlFile) {
             Ensure-ParentDirectory $htmlFile
-            if (-not (Test-ExtraArgsHasFlag $extraArgs "--html-output")) {
-                [void]$cmdArgs.Add("--html-output")
-                [void]$cmdArgs.Add($htmlFile)
-            }
+            [void]$cmdArgs.Add("--html-output")
+            [void]$cmdArgs.Add($htmlFile)
         }
 
         if ($gateMode) { [void]$cmdArgs.Add("--gate"); [void]$cmdArgs.Add($gateMode) }
@@ -377,39 +400,38 @@ try {
     }
 
     $validReport = $false
-    $findingsCount = 0
-    $summaryLines = New-Object System.Collections.Generic.List[string]
-    $statusLabel = if ($rawExitCode -eq 0) { "PASS" } elseif ($advisory) { "FAIL (advisory)" } else { "FAIL" }
+    $findingsCount = "0"
+    $summaryMdFile = Join-Path $workTmp "step-summary.md"
+    $metaFile = Join-Path $workTmp "report-meta.txt"
 
     if (Test-NonEmptyFile $jsonFile) {
-        try {
-            $data = Get-Content -LiteralPath $jsonFile -Raw | ConvertFrom-Json
-            $summaryCtx = @{
-                StatusLabel  = $statusLabel
-                RawExitCode  = $rawExitCode
-                AnalysisReq  = $analysisRaw
-                JsonPath     = $jsonFile
-                EmittedSarif = $emittedSarif
-                EmittedHtml  = $emittedHtml
-            }
-            $rendered = if ($mode -eq $ModeCheck) {
-                Format-CheckReportSummary -Data $data -Ctx $summaryCtx
-            } else {
-                Format-AnalyzeReportSummary -Data $data -Ctx $summaryCtx
-            }
-            $validReport = $rendered.Valid
-            $findingsCount = $rendered.FindingsCount
-            $summaryLines = $rendered.Lines
-        } catch {
-            Write-WarningNote "Failed to parse Reforge JSON report at ${jsonFile}: $($_.Exception.Message)"
+        $summaryArgs = New-Object System.Collections.Generic.List[string]
+        [void]$summaryArgs.Add("summary")
+        [void]$summaryArgs.Add("--input"); [void]$summaryArgs.Add($jsonFile)
+        [void]$summaryArgs.Add("--mode"); [void]$summaryArgs.Add($mode)
+        [void]$summaryArgs.Add($FlagOutputFile); [void]$summaryArgs.Add($summaryMdFile)
+        [void]$summaryArgs.Add("--findings-count-file"); [void]$summaryArgs.Add($metaFile)
+        [void]$summaryArgs.Add("--exit-code"); [void]$summaryArgs.Add([string]$rawExitCode)
+        [void]$summaryArgs.Add("--analysis"); [void]$summaryArgs.Add($analysisRaw)
+        if ($advisory) { [void]$summaryArgs.Add("--advisory") }
+        if ($emittedSarif) { [void]$summaryArgs.Add("--sarif-file"); [void]$summaryArgs.Add($emittedSarif) }
+        if ($emittedHtml) { [void]$summaryArgs.Add("--html-file"); [void]$summaryArgs.Add($emittedHtml) }
+
+        $summaryRes = Invoke-NativeCapture -Executable $reforgeBin -Arguments $summaryArgs.ToArray()
+        if ($summaryRes.ExitCode -eq 0 -and (Test-Path -LiteralPath $metaFile -PathType Leaf)) {
+            $validReport = $true
+            $parsedCount = (Get-Content -LiteralPath $metaFile -Raw).Trim()
+            if ($parsedCount) { $findingsCount = $parsedCount }
+        } elseif ($summaryRes.Output) {
+            Write-WarningNote "reforge summary failed: $($summaryRes.Output)"
         }
     }
 
     if ($stepSummaryEnabled -and $env:GITHUB_STEP_SUMMARY) {
         Ensure-ParentDirectory $env:GITHUB_STEP_SUMMARY
         $bt = [string][char]96
-        $md = if ($summaryLines.Count -gt 0) {
-            ($summaryLines -join "`n") + "`n"
+        $md = if (Test-NonEmptyFile $summaryMdFile) {
+            Get-Content -LiteralPath $summaryMdFile -Raw
         } else {
             "## Reforge (${bt}${mode}${bt})`n`n- **Status:** ${bt}ERROR${bt}`n- **Exit code:** ${bt}${rawExitCode}${bt}`n- **Note:** Reforge exited before writing a valid JSON report.`n`n"
         }
@@ -418,14 +440,14 @@ try {
 
     $emittedJson = if ($validReport -and (Test-Path -LiteralPath $jsonFile -PathType Leaf)) { $jsonFile } else { "" }
     Write-GitHubOutput "exit-code" ([string]$rawExitCode)
-    Write-GitHubOutput "findings-count" ([string]$findingsCount)
+    Write-GitHubOutput "findings-count" $findingsCount
     Write-GitHubOutput "json-file" $emittedJson
     Write-GitHubOutput "sarif-file" $emittedSarif
     Write-GitHubOutput "html-file" $emittedHtml
     Write-GitHubOutput "binary-path" $reforgeBin
 
     if ($rawExitCode -ne 0) {
-        if ($advisory -and $validReport) {
+        if ($rawExitCode -eq 1 -and $advisory -and $validReport) {
             Write-Host "Reforge $mode exited with code $rawExitCode ($findingsCount finding(s)); continuing because advisory=true."
             exit 0
         }

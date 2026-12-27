@@ -42,9 +42,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             fh.write(f"{self.command} {self.path} {auth}\n")
         if self.path == "/LyleMi/Reforge/releases/latest":
             self.send_response(302)
-            self.send_header("Location", f"http://127.0.0.1:{port}/LyleMi/Reforge/releases/tag/v0.4.0")
+            self.send_header("Location", f"http://127.0.0.1:{port}/LyleMi/Reforge/releases/tag/v0.5.0")
             self.end_headers()
-        elif self.path == "/LyleMi/Reforge/releases/tag/v0.4.0":
+        elif self.path == "/LyleMi/Reforge/releases/tag/v0.5.0":
             self.send_response(200)
             self.end_headers()
             if self.command == "GET":
@@ -75,7 +75,7 @@ try {
     }
 
     $resolvedTag = & $PsExe -NoProfile -ExecutionPolicy Bypass -Command "function Fail-Action([string]`$m) { throw `$m }; . '$binaryHelper'; `$env:NO_PROXY = '127.0.0.1,localhost'; `$env:REFORGE_LATEST_VERSION = `$null; `$env:REFORGE_LATEST_URL = 'http://127.0.0.1:$port/LyleMi/Reforge/releases/latest'; `$env:GITHUB_TOKEN = 'test-secret-token'; Resolve-ReleaseTag -RequestedVersion 'latest' -Repository 'LyleMi/Reforge'"
-    Assert-Condition ($LASTEXITCODE -eq 0 -and ($resolvedTag | Out-String).Trim() -eq "v0.4.0") "Resolve-ReleaseTag redirect failed: $resolvedTag"
+    Assert-Condition ($LASTEXITCODE -eq 0 -and ($resolvedTag | Out-String).Trim() -eq "v0.5.0") "Resolve-ReleaseTag redirect failed: $resolvedTag"
     $authContent = Get-Content -LiteralPath $authLog -Raw
     Assert-Condition ($authContent.Contains("Bearer test-secret-token")) "Expected Authorization header with GITHUB_TOKEN in redirect request: $authContent"
 } finally {

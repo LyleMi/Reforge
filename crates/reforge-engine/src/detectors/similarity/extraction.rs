@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use tree_sitter::Node;
 
@@ -43,7 +43,7 @@ fn collect_named_functions(
     }
 
     if let Some((name, category, body)) = extract_function_parts(node, extraction) {
-        let tokens = normalize_tokens(body, extraction.source.as_bytes(), interner);
+        let tokens = normalize_tokens(body, extraction.source.as_bytes(), &name, interner);
         if tokens.len() >= extraction.min_tokens {
             let token_counts = token_counts(&tokens);
             candidates.push(FunctionCandidate {
@@ -171,17 +171,36 @@ fn standard_function_category(node: Node<'_>, family: LanguageFamily) -> Option<
             METHOD_DECLARATION | "constructor_declaration" | "local_function_statement",
         )
         | (LanguageFamily::Ruby, "method" | "singleton_method") => Some(FunctionCategory::Method),
+        (LanguageFamily::Python, FUNCTION_DEFINITION) => Some(
+            if is_python_class_method(node) {
+                FunctionCategory::Method
+            } else {
+                FunctionCategory::Function
+            },
+        ),
         (
             LanguageFamily::JavaScriptTypeScript,
             FUNCTION_DECLARATION | GENERATOR_FUNCTION_DECLARATION,
         )
-        | (
-            LanguageFamily::Python | LanguageFamily::Php | LanguageFamily::Bash,
-            FUNCTION_DEFINITION,
-        )
+        | (LanguageFamily::Php | LanguageFamily::Bash, FUNCTION_DEFINITION)
         | (LanguageFamily::Go, FUNCTION_DECLARATION) => Some(FunctionCategory::Function),
         _ => None,
     }
+}
+
+fn is_python_class_method(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let owner = if parent.kind() == "decorated_definition" {
+        parent.parent()
+    } else {
+        Some(parent)
+    };
+    owner
+        .filter(|container| container.kind() == "block")
+        .and_then(|block| block.parent())
+        .is_some_and(|grandparent| grandparent.kind() == "class_definition")
 }
 
 fn node_name_text(node: Node<'_>, source: &str) -> Option<String> {
@@ -198,16 +217,57 @@ fn should_skip_rust_test_module(node: Node<'_>, extraction: CandidateExtraction<
         && has_rust_cfg_test_attribute(node, extraction.source)
 }
 
-fn normalize_tokens(node: Node<'_>, source: &[u8], interner: &mut TokenInterner) -> Vec<TokenId> {
+struct AlphaNormalizer<'a> {
+    source: &'a [u8],
+    self_name: &'a str,
+    interner: &'a mut TokenInterner,
+    var_slots: HashMap<String, TokenId>,
+    next_slot: usize,
+}
+
+impl<'a> AlphaNormalizer<'a> {
+    fn intern_var(&mut self, ident: &str) -> TokenId {
+        if let Some(&token_id) = self.var_slots.get(ident) {
+            return token_id;
+        }
+        let label = format!("$v{}", self.next_slot);
+        self.next_slot += 1;
+        let token_id = self.interner.intern(&label);
+        self.var_slots.insert(ident.to_string(), token_id);
+        token_id
+    }
+
+    fn intern_callee(&mut self, ident: &str) -> TokenId {
+        if ident == self.self_name {
+            self.interner.intern("$self")
+        } else {
+            let label = format!("CALL:{ident}");
+            self.interner.intern(&label)
+        }
+    }
+}
+
+fn normalize_tokens(
+    node: Node<'_>,
+    source: &[u8],
+    self_name: &str,
+    interner: &mut TokenInterner,
+) -> Vec<TokenId> {
     let mut tokens = Vec::new();
-    normalize_node(node, source, interner, &mut tokens);
+    let mut normalizer = AlphaNormalizer {
+        source,
+        self_name,
+        interner,
+        var_slots: HashMap::new(),
+        next_slot: 0,
+    };
+    normalize_node(node, &mut normalizer, &mut tokens);
     tokens
 }
 
 fn normalize_node(
     node: Node<'_>,
-    source: &[u8],
-    interner: &mut TokenInterner,
+    normalizer: &mut AlphaNormalizer<'_>,
     tokens: &mut Vec<TokenId>,
 ) {
     let kind = node.kind();
@@ -216,37 +276,82 @@ fn normalize_node(
         return;
     }
 
-    if let Some(token) = normalized_named_token(kind) {
-        tokens.push(interner.intern(token));
+    if is_string_kind(kind) {
+        tokens.push(normalizer.interner.intern("STR"));
+        return;
+    }
+    if is_number_kind(kind) {
+        tokens.push(normalizer.interner.intern("NUM"));
+        return;
+    }
+    if is_identifier_like_kind(kind) && node.child_count() == 0 {
+        if let Ok(text) = node.utf8_text(normalizer.source) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let tok = if is_callee_identifier_node(node) {
+                    normalizer.intern_callee(trimmed)
+                } else {
+                    normalizer.intern_var(trimmed)
+                };
+                tokens.push(tok);
+                return;
+            }
+        }
+        tokens.push(normalizer.interner.intern("ID"));
         return;
     }
 
     if node.child_count() == 0 {
         if node.is_named() {
-            tokens.push(interner.intern(kind));
-        } else if let Ok(text) = node.utf8_text(source)
+            tokens.push(normalizer.interner.intern(kind));
+        } else if let Ok(text) = node.utf8_text(normalizer.source)
             && !text.trim().is_empty()
         {
-            tokens.push(interner.intern(text));
+            tokens.push(normalizer.interner.intern(text));
         }
         return;
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        normalize_node(child, source, interner, tokens);
+        normalize_node(child, normalizer, tokens);
     }
 }
 
-fn normalized_named_token(kind: &str) -> Option<&'static str> {
-    if is_identifier_like_kind(kind) {
-        Some("ID")
-    } else if is_string_kind(kind) {
-        Some("STR")
-    } else if is_number_kind(kind) {
-        Some("NUM")
-    } else {
-        None
+/// Returns true when `node` is the direct or member/scoped callee target of a
+/// function/method/command call. Preserving callee names prevents unrelated
+/// functions that share only a control-flow skeleton from scoring `1.00`.
+fn is_callee_identifier_node(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "call_expression" | "call" | "function_call_expression" | "invocation_expression" => {
+            parent
+                .child_by_field_name("function")
+                .or_else(|| parent.child_by_field_name("method"))
+                .is_some_and(|callee| callee.id() == node.id())
+        }
+        "method_invocation" | "member_call_expression" => parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name.id() == node.id()),
+        "command_name" => true,
+        "member_expression"
+        | "field_expression"
+        | "attribute"
+        | "selector_expression"
+        | "scoped_identifier"
+        | "member_access_expression"
+        | "navigation_expression" => {
+            let is_member_leaf = parent
+                .child_by_field_name("property")
+                .or_else(|| parent.child_by_field_name("field"))
+                .or_else(|| parent.child_by_field_name("attribute"))
+                .or_else(|| parent.child_by_field_name("name"))
+                .is_some_and(|leaf| leaf.id() == node.id());
+            is_member_leaf && is_callee_identifier_node(parent)
+        }
+        _ => false,
     }
 }
 

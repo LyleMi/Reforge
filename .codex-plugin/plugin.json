@@ -1,6 +1,6 @@
 {
   "name": "reforge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Codebase, Dataflow, diff-scoped check, and anti-gaming analysis for Codex",
   "author": {
     "name": "Reforge contributors",
@@ -14,7 +14,7 @@
   "interface": {
     "displayName": "Reforge",
     "shortDescription": "Structural drift, dataflow, and diff checks",
-    "longDescription": "Run Reforge check, map, comments, and Codebase/Dataflow analyses to inspect schema 27 Issues, Evidence, typed Dataflow witnesses, anti-gaming guards, and coverage limitations.",
+    "longDescription": "Run Reforge check, map, comments, hook, summary, and Codebase/Dataflow analyses to inspect schema 28 Issues, Evidence, typed Dataflow witnesses, anti-gaming guards, and coverage limitations.",
     "developerName": "Reforge contributors",
     "category": "Developer Tools",
     "capabilities": ["Read"],

@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CoverageAlert, CoveragePanel } from "./coveragePanel";
+import { IssueBrowser } from "./issueBrowser";
 import { IssueDetail } from "./issueDetail";
 import {
   initialLocale,
   persistLocale,
   replaceUrl,
   t,
-  translatedLabel,
   type Locale,
   type MessageKey,
 } from "./locale";
@@ -17,12 +17,8 @@ import {
   parseEmbeddedReport,
   type IssueFilters,
   type ListedIssue,
+  type Report,
 } from "./reportModel";
-import type { Report } from "./reportTypes";
-
-const KIND_OPTIONS = ["policy", "advisory"] as const;
-const MATURITY_OPTIONS = ["stable", "preview", "experimental", "unknown"] as const;
-const BASELINE_OPTIONS = ["new", "updated", "unknown", "unchanged", "absent"] as const;
 
 function readHashIssue(): string {
   const match = window.location.hash.match(/^#issue=(.*)$/);
@@ -98,17 +94,47 @@ function LanguagePicker({
   );
 }
 
-function useIssueSelection(issues: ListedIssue[]) {
+export function nextSelectionState(params: {
+  selectedId: string;
+  visibleIds: readonly string[];
+  allIssueIds: ReadonlySet<string>;
+  filtersActive: boolean;
+}): { activeId: string; nextSelectedId: string; hashToSync: string | null } {
+  const { selectedId, visibleIds, allIssueIds, filtersActive } = params;
+  if (visibleIds.length === 0) {
+    if (allIssueIds.size === 0) {
+      return { activeId: "", nextSelectedId: "", hashToSync: "" };
+    }
+    return { activeId: "", nextSelectedId: selectedId, hashToSync: null };
+  }
+  if (selectedId && visibleIds.includes(selectedId)) {
+    return { activeId: selectedId, nextSelectedId: selectedId, hashToSync: selectedId };
+  }
+  if (filtersActive && selectedId && allIssueIds.has(selectedId)) {
+    return { activeId: visibleIds[0], nextSelectedId: selectedId, hashToSync: null };
+  }
+  return { activeId: visibleIds[0], nextSelectedId: visibleIds[0], hashToSync: visibleIds[0] };
+}
+
+function useIssueSelection(
+  issues: ListedIssue[],
+  allIssueIds: ReadonlySet<string>,
+  filtersActive: boolean,
+) {
   const [selectedId, setSelectedId] = useState(readHashIssue);
   const detailHeading = useRef<HTMLHeadingElement>(null);
   const focusFrame = useRef<number | null>(null);
-  const selected = issues.find(item => item.issue.id === selectedId) ?? issues[0];
+  const visibleIds = useMemo(() => issues.map(item => item.issue.id), [issues]);
+  const state = useMemo(
+    () => nextSelectionState({ selectedId, visibleIds, allIssueIds, filtersActive }),
+    [selectedId, visibleIds, allIssueIds, filtersActive],
+  );
+  const selected = issues.find(item => item.issue.id === state.activeId);
 
   useEffect(() => {
-    const next = selected?.issue.id ?? "";
-    if (next !== selectedId) setSelectedId(next);
-    syncIssueHash(next);
-  }, [selected?.issue.id, selectedId]);
+    if (state.nextSelectedId !== selectedId) setSelectedId(state.nextSelectedId);
+    if (state.hashToSync !== null) syncIssueHash(state.hashToSync);
+  }, [state.nextSelectedId, state.hashToSync, selectedId]);
 
   useEffect(() => {
     const syncHash = () => setSelectedId(readHashIssue());
@@ -121,6 +147,7 @@ function useIssueSelection(issues: ListedIssue[]) {
 
   const choose = (id: string, moveToDetail = false) => {
     setSelectedId(id);
+    syncIssueHash(id);
     if (!moveToDetail || !window.matchMedia("(max-width: 760px)").matches) return;
     if (focusFrame.current !== null) cancelAnimationFrame(focusFrame.current);
     focusFrame.current = requestAnimationFrame(() => {
@@ -168,19 +195,6 @@ function ReportSummary({ report, locale }: { report: Report; locale: Locale }) {
   );
 }
 
-type IssueFilterBarProps = {
-  resultCount: number;
-  totalCount: number;
-  hasBaseline: boolean;
-  filtersActive: boolean;
-  analyses: string[];
-  filters: IssueFilters;
-  locale: Locale;
-  searchRef: React.RefObject<HTMLInputElement | null>;
-  onFilterChange: (name: keyof IssueFilters, value: string) => void;
-  onResetFilters: () => void;
-};
-
 function useSearchShortcut(searchRef: React.RefObject<HTMLInputElement | null>) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -192,216 +206,6 @@ function useSearchShortcut(searchRef: React.RefObject<HTMLInputElement | null>) 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [searchRef]);
-}
-
-function SearchBox({
-  query,
-  locale,
-  searchRef,
-  onChange,
-}: {
-  query: string;
-  locale: Locale;
-  searchRef: React.RefObject<HTMLInputElement | null>;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <div className="search-wrap">
-      <input
-        ref={searchRef}
-        aria-label={t(locale, "filter")}
-        placeholder={t(locale, "search")}
-        type="search"
-        value={query}
-        onChange={event => onChange(event.target.value)}
-        onKeyDown={event => {
-          if (event.key !== "Escape") return;
-          if (query) onChange("");
-          else event.currentTarget.blur();
-        }}
-      />
-      {!query ? (
-        <kbd className="search-kbd" aria-hidden="true">
-          /
-        </kbd>
-      ) : null}
-    </div>
-  );
-}
-
-function buildFilterSelects(analyses: string[], hasBaseline: boolean): ReadonlyArray<{
-  name: keyof IssueFilters;
-  label: MessageKey;
-  emptyLabel: MessageKey;
-  options: readonly string[];
-  disabled?: boolean;
-}> {
-  return [
-    { name: "analysis", label: "analysis", emptyLabel: "allAnalyses", options: analyses },
-    { name: "kind", label: "kind", emptyLabel: "allKinds", options: KIND_OPTIONS },
-    { name: "maturity", label: "maturity", emptyLabel: "allMaturities", options: MATURITY_OPTIONS },
-    {
-      name: "baseline",
-      label: "baselineState",
-      emptyLabel: hasBaseline ? "allBaseline" : "baselineUnavailable",
-      options: BASELINE_OPTIONS,
-      disabled: !hasBaseline,
-    },
-  ];
-}
-
-function IssueFilterBar({
-  resultCount,
-  totalCount,
-  hasBaseline,
-  filtersActive,
-  analyses,
-  filters,
-  locale,
-  searchRef,
-  onFilterChange,
-  onResetFilters,
-}: IssueFilterBarProps) {
-  const selects = buildFilterSelects(analyses, hasBaseline);
-  const countText =
-    filtersActive && totalCount !== resultCount
-      ? `${resultCount} / ${totalCount} ${t(locale, "results")}`
-      : `${resultCount} ${t(locale, "results")}`;
-
-  return (
-    <div className="browser-heading">
-      <div className="browser-title-row">
-        <h2>{t(locale, "list")}</h2>
-        <div className="browser-status">
-          <span aria-live="polite">{countText}</span>
-          {filtersActive && resultCount > 0 ? (
-            <button type="button" className="reset-inline" onClick={onResetFilters}>
-              {t(locale, "clearFilters")}
-            </button>
-          ) : null}
-        </div>
-      </div>
-      <SearchBox
-        query={filters.query}
-        locale={locale}
-        searchRef={searchRef}
-        onChange={value => onFilterChange("query", value)}
-      />
-      <div className="filters">
-        {selects.map(({ name, label, emptyLabel, options, disabled }) => (
-          <select
-            key={name}
-            aria-label={t(locale, label)}
-            value={filters[name]}
-            onChange={event => onFilterChange(name, event.target.value)}
-            disabled={disabled}
-          >
-            <option value="">{t(locale, emptyLabel)}</option>
-            {options.map(value => (
-              <option value={value} key={value}>
-                {translatedLabel(locale, value)}
-              </option>
-            ))}
-          </select>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-type IssueBrowserProps = {
-  report: Report;
-  issues: ListedIssue[];
-  selectedId?: string;
-  locale: Locale;
-  analyses: string[];
-  filters: IssueFilters;
-  searchRef: React.RefObject<HTMLInputElement | null>;
-  onFilterChange: (name: keyof IssueFilters, value: string) => void;
-  onResetFilters: () => void;
-  choose: (id: string, moveToDetail?: boolean) => void;
-  navigateList: (event: React.KeyboardEvent, index: number) => void;
-};
-
-function IssueBrowser({
-  report,
-  issues,
-  selectedId,
-  locale,
-  analyses,
-  filters,
-  searchRef,
-  onFilterChange,
-  onResetFilters,
-  choose,
-  navigateList,
-}: IssueBrowserProps) {
-  const filtersActive = Object.values(filters).some(Boolean);
-
-  return (
-    <aside className="issue-browser" aria-label={t(locale, "issueList")}>
-      <IssueFilterBar
-        resultCount={issues.length}
-        totalCount={report.issues.length}
-        hasBaseline={Boolean(report.baseline_comparison)}
-        filtersActive={filtersActive}
-        analyses={analyses}
-        filters={filters}
-        locale={locale}
-        searchRef={searchRef}
-        onFilterChange={onFilterChange}
-        onResetFilters={onResetFilters}
-      />
-
-      <div className="issue-list" role="listbox" aria-label={t(locale, "issueList")}>
-        {issues.map(({ issue, baseline, subjectText }, index) => {
-          const isSelected = issue.id === selectedId;
-          return (
-            <button
-              id={`issue-option-${index}`}
-              type="button"
-              role="option"
-              aria-selected={isSelected}
-              tabIndex={isSelected || (!selectedId && index === 0) ? 0 : -1}
-              className="issue-option"
-              key={issue.id}
-              onClick={() => choose(issue.id, true)}
-              onKeyDown={event => navigateList(event, index)}
-            >
-              <span className="option-meta">
-                <b className={`kind-mark ${issue.kind}`}>{translatedLabel(locale, issue.kind)}</b>
-                {baseline ? <i>{translatedLabel(locale, baseline)}</i> : null}
-                <small>{translatedLabel(locale, issue.analysis)}</small>
-              </span>
-              <strong>{issue.title}</strong>
-              <span>{subjectText}</span>
-              <span className="option-foot">
-                <code>{issue.evidence[0]?.rule ?? issue.family}</code>
-                {issue.evidence.length > 1 ? (
-                  <em>
-                    {issue.evidence.length} {t(locale, "evidenceItems")}
-                  </em>
-                ) : null}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {!issues.length ? (
-        <div className="empty">
-          <strong>
-            {report.issues.length ? t(locale, "noMatchingIssues") : t(locale, "noReportedIssues")}
-          </strong>
-          {filtersActive ? (
-            <button type="button" onClick={onResetFilters}>
-              {t(locale, "clearFilters")}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-    </aside>
-  );
 }
 
 function ReportTopbar({
@@ -425,6 +229,41 @@ function ReportTopbar({
   );
 }
 
+function IssueDetailPane({
+  selected,
+  locale,
+  detailHeading,
+  activeRuleFilter,
+  onFilterRule,
+}: {
+  selected?: ListedIssue;
+  locale: Locale;
+  detailHeading: React.RefObject<HTMLHeadingElement | null>;
+  activeRuleFilter: string;
+  onFilterRule: (rule: string) => void;
+}) {
+  return (
+    <section className="detail-pane">
+      {selected ? (
+        <IssueDetail
+          issue={selected.issue}
+          subjectText={selected.subjectText}
+          maturity={selected.maturity}
+          baseline={selected.baseline}
+          locale={locale}
+          headingRef={detailHeading}
+          activeRuleFilter={activeRuleFilter}
+          onFilterRule={onFilterRule}
+        />
+      ) : (
+        <div className="empty-detail">
+          <p>{t(locale, "selectIssue")}</p>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function ReportView({
   report,
   locale,
@@ -439,11 +278,20 @@ function ReportView({
   const coverageRef = useRef<HTMLDetailsElement>(null);
   const analyses = useMemo(() => Object.keys(report.coverage).sort(), [report]);
   const indexedIssues = useMemo(() => indexIssues(report), [report]);
+  const allIssueIds = useMemo(
+    () => new Set(report.issues.map(issue => issue.id)),
+    [report.issues],
+  );
+  const filtersActive = Object.values(filters).some(Boolean);
   const issues = useMemo(
     () => filterAndSortIssues(indexedIssues, filters, locale),
     [indexedIssues, filters, locale],
   );
-  const { selected, detailHeading, choose, navigateList } = useIssueSelection(issues);
+  const { selected, detailHeading, choose, navigateList } = useIssueSelection(
+    issues,
+    allIssueIds,
+    filtersActive,
+  );
   useSearchShortcut(searchRef);
 
   const inspectCoverage = () => {
@@ -478,24 +326,13 @@ function ReportView({
           choose={choose}
           navigateList={navigateList}
         />
-        <section className="detail-pane">
-          {selected ? (
-            <IssueDetail
-              issue={selected.issue}
-              subjectText={selected.subjectText}
-              maturity={selected.maturity}
-              baseline={selected.baseline}
-              locale={locale}
-              headingRef={detailHeading}
-              activeRuleFilter={filters.query}
-              onFilterRule={filterByRule}
-            />
-          ) : (
-            <div className="empty-detail">
-              <p>{t(locale, "selectIssue")}</p>
-            </div>
-          )}
-        </section>
+        <IssueDetailPane
+          selected={selected}
+          locale={locale}
+          detailHeading={detailHeading}
+          activeRuleFilter={filters.query}
+          onFilterRule={filterByRule}
+        />
       </section>
       <CoveragePanel report={report} analyses={analyses} locale={locale} panelRef={coverageRef} />
       <footer>

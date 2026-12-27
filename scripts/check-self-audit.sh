@@ -35,9 +35,13 @@ cmp "$audit_dir/combined.json" "$audit_dir/combined-repeat.json"
 cmp "$audit_dir/metrics.json" "$audit_dir/metrics-repeat.json"
 cmp "$audit_dir/flow-ir.json" "$audit_dir/flow-ir-repeat.json"
 
-test "$(jq '.schema_version' "$audit_dir/codebase.json")" = "27"
-test "$(jq '.schema_version' "$audit_dir/dataflow.json")" = "27"
-test "$(jq '.schema_version' "$audit_dir/combined.json")" = "27"
+test "$(jq '.schema_version' "$audit_dir/codebase.json")" = "28"
+test "$(jq '.schema_version' "$audit_dir/dataflow.json")" = "28"
+test "$(jq '.schema_version' "$audit_dir/combined.json")" = "28"
+
+jq -e '(.suppression.unused_config_suppressions // []) | length == 0' "$audit_dir/codebase.json" >/dev/null
+jq -e '(.suppression.unused_config_suppressions // []) | length == 0' "$audit_dir/dataflow.json" >/dev/null
+jq -e '(.suppression.unused_config_suppressions // []) | length == 0' "$audit_dir/combined.json" >/dev/null
 
 codebase_issue_count=$(jq '.summary.issue_count' "$audit_dir/codebase.json")
 if [ "$codebase_issue_count" != "0" ]; then
@@ -72,4 +76,4 @@ jq -e '
   ))
 ' "$audit_dir/dataflow.json" >/dev/null
 
-echo "Self-audit gate passed: deterministic schema 27 reports, zero Codebase and Dataflow issues, isolated/combined parity."
+echo "Self-audit gate passed: deterministic schema 28 reports, zero Codebase and Dataflow issues, zero stale suppressions, isolated/combined parity."

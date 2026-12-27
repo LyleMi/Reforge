@@ -37,6 +37,10 @@ jobs:
         working-directory: web/report-app
         run: npm ci
 
+      - name: Typecheck report app
+        working-directory: web/report-app
+        run: npm run typecheck
+
       - name: Run report app tests
         working-directory: web/report-app
         run: npm test
@@ -123,20 +127,23 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   msrv:
-    name: msrv (1.85)
+    name: msrv (1.88)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Install Rust 1.85
-        uses: dtolnay/rust-toolchain@1.85
+      - name: Install Rust 1.88
+        uses: dtolnay/rust-toolchain@1.88
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Check workspace on MSRV
+      - name: Check workspace on MSRV (all features)
         run: cargo check --locked --workspace --all-targets --all-features
+
+      - name: Check workspace on MSRV (no default features)
+        run: cargo check --locked --workspace --no-default-features
 
   package:
     name: crates.io packages
@@ -154,6 +161,9 @@ jobs:
       - name: Package core crates
         run: |
           cargo package --locked -p reforge-schema
+          cargo package --locked --no-verify -p reforge-output
+          cargo package --locked --no-verify -p reforge-engine
+          cargo package --locked --no-verify -p reforge-cli
           cargo package --locked --list -p reforge-output > target/reforge-output-package-files.txt
           cargo package --locked --list -p reforge-engine > target/reforge-engine-package-files.txt
           cargo package --locked --list -p reforge-cli > target/reforge-cli-package-files.txt
@@ -182,8 +192,11 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
+      - name: Run tests (all features)
         run: cargo test --locked --workspace --all-targets --all-features
+
+      - name: Run tests (lean default without extended-comments)
+        run: cargo test --locked --workspace --no-default-features
 
       - name: Test PowerShell agent workflow distribution
         if: runner.os == 'Windows'
@@ -216,7 +229,7 @@ jobs:
           cargo run --locked -p reforge-cli -- analyze . --analysis codebase --analysis dataflow --output json --output-file target/combined.json --reproducible
           $codebase = Get-Content target/codebase.json -Raw | ConvertFrom-Json
           $report = Get-Content target/combined.json -Raw | ConvertFrom-Json
-          if ($codebase.schema_version -ne 27) { throw "unexpected report schema" }
+          if ($codebase.schema_version -ne 28) { throw "unexpected report schema" }
           if ($codebase.provenance.identity_scheme -ne "reforge-identity-v7") { throw "unexpected identity scheme" }
           if (-not $codebase.coverage.codebase.rules) { throw "missing Codebase rule coverage" }
           if (-not $report.coverage.dataflow.languages) { throw "missing Dataflow language coverage" }

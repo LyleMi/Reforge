@@ -16,13 +16,10 @@ function cachedLoad(cache, key, loader) {
 
 export function fetchReport(id) {
   return cachedLoad(reportCache, id, async () => {
-    const response = await fetch(`reports/${id}/index.html`);
+    const response = await fetch(`reports/${id}/report.json`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const parsed = new DOMParser().parseFromString(await response.text(), "text/html");
-    const data = parsed.getElementById("reforge-report-data")?.textContent;
-    if (!data) throw new Error("Missing #reforge-report-data");
-    const report = JSON.parse(data);
-    if (report.schema_version !== 27 || !Array.isArray(report.issues)) {
+    const report = await response.json();
+    if (report.schema_version !== 28 || !Array.isArray(report.issues)) {
       throw new Error("Unsupported report schema");
     }
     return report;

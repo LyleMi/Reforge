@@ -1,5 +1,42 @@
 use super::*;
 
+fn test_provenance(
+    coverage: &BTreeMap<String, reforge_schema::AnalysisCoverage>,
+    issues: &[reforge_schema::Issue],
+) -> reforge_schema::ReportProvenance {
+    let analyses = coverage
+        .keys()
+        .map(|analysis| {
+            (
+                analysis.clone(),
+                reforge_schema::AnalysisProvenance {
+                    config_digest: format!("cfg7-{analysis}"),
+                    policy_digest: format!("pol7-{analysis}"),
+                },
+            )
+        })
+        .collect();
+    let rules = issues
+        .iter()
+        .flat_map(|issue| issue.evidence.iter().map(|ev| ev.rule.clone()))
+        .map(|rule| {
+            (
+                rule.clone(),
+                reforge_schema::RuleProvenance {
+                    semantic_version: "1.0.0".into(),
+                    evaluation_digest: format!("eval7-{rule}"),
+                },
+            )
+        })
+        .collect();
+    reforge_schema::ReportProvenance {
+        identity_scheme: reforge_schema::IDENTITY_SCHEME.into(),
+        scope_digest: "scope7-test".into(),
+        analyses,
+        rules,
+    }
+}
+
 fn gate_report(kind: reforge_schema::IssueKind) -> Report {
     let issue = reforge_schema::Issue::new(reforge_schema::IssueInput {
         kind,
@@ -27,6 +64,7 @@ fn gate_report(kind: reforge_schema::IssueKind) -> Report {
         },
     )]);
     let issues = vec![issue];
+    let provenance = test_provenance(&coverage, &issues);
     Report::new(reforge_schema::ReportInput {
         producer: reforge_schema::Producer {
             name: "reforge.analyze".into(),
@@ -38,7 +76,7 @@ fn gate_report(kind: reforge_schema::IssueKind) -> Report {
             workspace_identity: "rw5-test".into(),
             source_revision: None,
         },
-        provenance: reforge_schema::default_provenance(&coverage, &issues),
+        provenance,
         suppression: reforge_schema::SuppressionSummary::default(),
         coverage,
         issues,
@@ -122,6 +160,7 @@ fn distributed_agent_contracts_use_current_schema_versions() {
         return;
     };
     let version = env!("CARGO_PKG_VERSION");
+    let schema_version = reforge_schema::REPORT_SCHEMA_VERSION;
     let bundle: serde_json::Value =
         serde_json::from_str(&read_workspace_file(&root, ".codex-plugin/bundle.json")).unwrap();
     let plugin: serde_json::Value =
@@ -146,7 +185,7 @@ fn distributed_agent_contracts_use_current_schema_versions() {
     assert_eq!(bundle["cli_version"], version);
     assert_eq!(bundle["binaries"]["reforge"]["version"], version);
     assert_eq!(plugin["version"], version);
-    assert_eq!(bundle["report_schema"], 27);
+    assert_eq!(bundle["report_schema"], schema_version);
     assert_eq!(claude_plugin["name"], "reforge");
     assert_eq!(claude_plugin["version"], version);
     assert_eq!(claude_marketplace["metadata"]["version"], version);
@@ -160,12 +199,12 @@ fn distributed_agent_contracts_use_current_schema_versions() {
     assert!(!claude_stop.is_empty());
 
     let expected_tag = format!("v{version}");
-    let action_yml: serde_yaml::Value =
-        serde_yaml::from_str(&read_workspace_file(&root, "action.yml")).unwrap();
-    assert_eq!(
-        action_yml["inputs"]["version"]["default"].as_str(),
-        Some(expected_tag.as_str()),
-        "action.yml default version must match v{version}"
+    let action_yml = read_workspace_file(&root, "action.yml");
+    assert!(
+        action_yml.contains(&format!("default: '{expected_tag}'"))
+            || action_yml.contains(&format!("default: \"{expected_tag}\""))
+            || action_yml.contains(&format!("default: {expected_tag}")),
+        "action.yml default version must match {expected_tag}"
     );
     let action_sh = read_workspace_file(&root, "scripts/action-run.sh");
     assert!(
@@ -181,28 +220,13 @@ fn distributed_agent_contracts_use_current_schema_versions() {
         "scripts/action-run.ps1 fallback version must match {expected_tag}"
     );
 
-    let template = read_workspace_file(&root, "skills/SKILL.template.md");
-    assert!(template.contains(&format!("CLI_VERSION={version} ")));
-    assert!(template.contains(&format!("version `{version}`")));
-    let investigator = read_workspace_file(
-        &root,
-        "tools/reforge-workflow/agents/reforge-investigator.toml",
-    );
-    assert!(investigator.contains(&format!("Require CLI {version} and")));
-
-    for rel in [
-        "skills/SKILL.template.md",
-        "skills/reforge-analyze/SKILL.md",
-        "tools/reforge-workflow/skills/reforge-plan/SKILL.md",
-        "tools/reforge-workflow/skills/reforge-apply/SKILL.md",
-        "tools/reforge-workflow/skills/reforge-verify/SKILL.md",
-    ] {
+    let schema_phrase = format!("report schema `{schema_version}`");
+    for rel in ["skills/SKILL.template.md", "skills/reforge-analyze/SKILL.md"] {
         let contract = read_workspace_file(&root, rel);
-        assert!(contract.contains("report schema `27`"), "{rel}");
-        assert!(contract.contains("artifact schema `6`"), "{rel}");
+        assert!(contract.contains(&schema_phrase), "{rel}");
         if rel != "skills/SKILL.template.md" {
             assert!(
-                contract.contains(&format!("CLI `{version}`,")),
+                contract.contains(&format!("CLI `{version}`")),
                 "distributed skill {rel} must require CLI {version}"
             );
         }
@@ -216,6 +240,31 @@ fn nested_override_updates_effective_value() {
     assert_eq!(
         value_at(&value, "dataflow.search.max-path-steps").and_then(toml::Value::as_integer),
         Some(24)
+    );
+}
+
+#[test]
+fn malformed_set_override_fails_cleanly_instead_of_coercing_to_string() {
+    let mut value: toml::Value = toml::from_str(default_config()).unwrap();
+    for bad in [
+        "rules.enable=[unclosed",
+        "codebase.preset=\"unterminated",
+        "codebase.max-file-lines=12abc",
+        "codebase.preset=",
+        "scope.ignore-paths=['a', 'b'",
+    ] {
+        let err = apply_override(&mut value, bad).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid TOML value")
+                || err.to_string().contains("must not be empty"),
+            "expected clean TOML error for `{bad}`, got: {err}"
+        );
+    }
+    // Clean bare-word enum values still work ergonomically.
+    apply_override(&mut value, "codebase.preset=strict").unwrap();
+    assert_eq!(
+        value_at(&value, "codebase.preset").and_then(toml::Value::as_str),
+        Some("strict")
     );
 }
 
@@ -260,7 +309,7 @@ fn config_show_materializes_all_preset_threshold_sources() {
     }
     assert_eq!(
         value_at(&value, "codebase.function-similarity").and_then(toml::Value::as_float),
-        Some(0.88)
+        Some(0.80)
     );
     assert_eq!(
         sources
@@ -282,7 +331,11 @@ fn baseline_identity_includes_selected_analyses() {
     ));
     std::fs::create_dir_all(root.join("src/application")).unwrap();
     std::fs::create_dir_all(root.join("src/adapters")).unwrap();
-    std::fs::write(root.join("src/lib.rs"), "pub mod application;\npub mod transport;\n").unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub mod application;\npub mod transport;\n",
+    )
+    .unwrap();
     std::fs::write(
         root.join("src/transport.rs"),
         "pub fn send(payload: String) { drop(payload); }\n",
@@ -369,7 +422,7 @@ symbol = "crate::transport::send"
     assert_ne!(codebase_only.provenance, dataflow_only.provenance);
     assert_ne!(codebase_only.provenance, combined.provenance);
 
-    let comparison = combined.compare_to(&codebase_only);
+    let comparison = compare_reports(&combined, &codebase_only).unwrap();
     let codebase_issue = combined
         .issues
         .iter()

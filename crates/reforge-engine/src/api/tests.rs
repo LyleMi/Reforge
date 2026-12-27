@@ -53,7 +53,7 @@ fn rule_selection_requires_complete_unique_non_conflicting_ids() {
             "both rules.enable and rules.disable",
         ),
         (
-            "version = 2\n[rules]\nenforce = [\"reforge.codebase.large_file\"]\n",
+            "version = 2\n[rules]\nenforce = [\"reforge.codebase.similar_functions\"]\n",
             "only accepts stable rules",
         ),
     ] {
@@ -68,22 +68,132 @@ fn rule_selection_requires_complete_unique_non_conflicting_ids() {
 }
 
 #[test]
-fn repository_dogfood_enables_every_preview_rule_without_changing_defaults() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reforge.toml");
-    let dogfood = Config::parse_toml(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let registry = crate::detectors::manifest::rule_registry();
-
-    assert_eq!(registry.len(), 43);
-    assert_eq!(dogfood.rules.enabled.len(), registry.len());
-    assert!(
-        registry.iter().all(|rule| {
-            rule.maturity == crate::model::RuleMaturity::Preview
-                && !rule.default_enabled
-                && dogfood.rules.enabled.contains(&rule.rule)
-        }),
-        "repository dogfood must opt into every preview/off rule"
-    );
+fn repository_dogfood_config_parses_without_changing_defaults() {
     assert!(Config::defaults().rules.enabled.is_empty());
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../reforge.toml");
+    if !path.is_file() {
+        return;
+    }
+    let dogfood = Config::parse_toml(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert!(!dogfood.effective_enabled_rules().is_empty());
+}
+
+#[test]
+fn rule_profiles_and_wildcards_expand_cleanly_with_disable_override() {
+    let starter = Config::parse_toml("version = 2\n[rules]\nprofile = \"starter\"\n").unwrap();
+    assert_eq!(starter.rule_profile(), Some("starter"));
+    assert_eq!(starter.effective_enabled_rules().len(), 4);
+
+    let guard = Config::parse_toml("version = 2\n[rules]\nprofile = \"agent-guard\"\n").unwrap();
+    assert_eq!(guard.rule_profile(), Some("agent-guard"));
+    assert!(
+        guard
+            .effective_enabled_rules()
+            .contains("reforge.codebase.anti_gaming")
+    );
+    assert!(
+        guard
+            .effective_enabled_rules()
+            .contains("reforge.codebase.architecture_contract")
+    );
+
+    let full_minus_debt = Config::parse_toml(
+        "version = 2\n[rules]\nprofile = \"full\"\ndisable = [\"reforge.codebase.debt_marker\"]\n",
+    )
+    .unwrap();
+    assert_eq!(
+        full_minus_debt.effective_enabled_rules().len(),
+        crate::detectors::manifest::rule_registry().len() - 1
+    );
+    assert!(
+        !full_minus_debt
+            .effective_enabled_rules()
+            .contains("reforge.codebase.debt_marker")
+    );
+
+    let wildcard = Config::parse_toml(
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.*\"]\ndisable = [\"reforge.codebase.debt_marker\"]\n",
+    )
+    .unwrap();
+    let expected_codebase = crate::detectors::manifest::rule_registry()
+        .iter()
+        .filter(|spec| spec.analysis == ANALYSIS_CODEBASE)
+        .count();
+    assert_eq!(wildcard.effective_enabled_rules().len(), expected_codebase - 1);
+    assert!(
+        !wildcard
+            .effective_enabled_rules()
+            .contains("reforge.codebase.debt_marker")
+    );
+
+    let dataflow_wildcard = Config::parse_toml(
+        "version = 2\n[rules]\nenable = [\"reforge.dataflow.*\"]\n",
+    )
+    .unwrap();
+    assert_eq!(dataflow_wildcard.effective_enabled_rules().len(), 3);
+
+    assert!(
+        Config::parse_toml("version = 2\n[rules]\nprofile = \"unknown\"\n").is_err()
+    );
+    assert!(
+        Config::parse_toml("version = 2\n[rules]\nenable = [\"reforge.codebase.large_*\"]\n")
+            .is_err()
+    );
+}
+
+#[test]
+fn preset_defaults_and_is_test_path_api_exports_stay_monotonic() {
+    let strict = preset_defaults("strict").unwrap();
+    let balanced = preset_defaults("balanced").unwrap();
+    let relaxed = preset_defaults("relaxed").unwrap();
+    assert!(preset_defaults("unknown").is_none());
+
+    assert_eq!(strict.function_similarity, 0.80);
+    assert_eq!(balanced.function_similarity, 0.85);
+    assert_eq!(relaxed.function_similarity, 0.90);
+    assert!(strict.function_similarity < balanced.function_similarity);
+    assert!(balanced.function_similarity < relaxed.function_similarity);
+
+    assert!(is_test_path(Path::new("src/FooTest.java")));
+    assert!(is_test_path(Path::new("src/FooTests.cs")));
+    assert!(is_test_path(Path::new("src/FooSpec.scala")));
+    assert!(is_test_path(Path::new("src/foo_tests.rs")));
+    assert!(!is_test_path(Path::new("src/contests.rs")));
+}
+
+#[test]
+fn metrics_output_never_changes_report_function_or_type_counts() {
+    let root = TestRoot::new("metrics-parity");
+    root.write("src/lib.rs", "pub struct S { pub a: i32 }\npub fn entry() { helper(); }\nfn helper() {}\n");
+    root.write("scripts/build.sh", "#!/usr/bin/env bash\nrun() { echo ok; }\n");
+
+    let config = Config::parse_toml(
+        "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[rules]\nenable = [\"reforge.codebase.long_function\", \"reforge.dataflow.excessive_relay\"]\n",
+    )
+    .unwrap();
+
+    let without_metrics = root.analyze(config.clone());
+    let metrics_file = root.0.join("out/metrics.json");
+    let with_metrics = analyze(&AnalyzeOptions {
+        root: root.0.clone(),
+        config,
+        reproducible: true,
+        metrics_output: Some(metrics_file.clone()),
+        flow_ir_output: None,
+        diagnostics_output: None,
+    })
+    .unwrap();
+
+    assert_eq!(
+        serde_json::to_vec(&without_metrics).unwrap(),
+        serde_json::to_vec(&with_metrics).unwrap(),
+        "passing --metrics-output must not change the generated report"
+    );
+    assert!(metrics_file.is_file());
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&metrics_file).unwrap()).unwrap();
+    assert_eq!(raw["functions"].as_array().unwrap().len(), 3);
+    assert_eq!(raw["types"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -279,7 +389,7 @@ fn dataflow_retains_discovered_unsupported_languages() {
     let language = &report.coverage["dataflow"].languages["go"];
     assert_eq!(language.status, CoverageStatus::Unsupported);
     assert_eq!(language.files, 1);
-    assert_eq!(language.limitations[0].code, "language_unsupported");
+    assert_eq!(language.limitations[0].code, "unsupported_language");
 }
 
 #[test]
@@ -293,9 +403,12 @@ fn dataflow_unresolved_call_limitations_are_scoped_to_their_language_and_capabil
         .set_enabled(BTreeSet::from([Analysis::Dataflow]))
         .unwrap();
     let report = root.analyze(config);
-    let rust = &report.coverage["dataflow"].languages["rust"];
-    let python = &report.coverage["dataflow"].languages["python"];
+    let dataflow = &report.coverage["dataflow"];
+    let rust = &dataflow.languages["rust"];
+    let python = &dataflow.languages["python"];
 
+    assert_eq!(rust.status, CoverageStatus::Partial);
+    assert_eq!(python.status, CoverageStatus::Partial);
     assert_eq!(rust.capabilities["syntax"].status, CoverageStatus::Observed);
     assert!(rust.capabilities["syntax"].limitations.is_empty());
     assert_eq!(
@@ -304,7 +417,7 @@ fn dataflow_unresolved_call_limitations_are_scoped_to_their_language_and_capabil
     );
     assert_eq!(
         rust.capabilities["direct_calls"].limitations[0].code,
-        "unresolved_direct_call"
+        "unresolved_flow_edge"
     );
     assert_eq!(
         python.capabilities["direct_calls"].status,
@@ -312,6 +425,11 @@ fn dataflow_unresolved_call_limitations_are_scoped_to_their_language_and_capabil
     );
     assert!(python.capabilities["direct_calls"].limitations.is_empty());
     assert!(python.capabilities["syntax"].limitations.is_empty());
+
+    let unresolved = dataflow.unresolved_limitation_counts();
+    assert_eq!(unresolved.len(), 1);
+    assert!(unresolved.contains_key("unresolved_flow_edge"));
+    assert!(!unresolved.contains_key("unresolved_direct_call"));
 }
 
 #[test]

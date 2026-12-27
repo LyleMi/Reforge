@@ -1,13 +1,14 @@
+use std::collections::BTreeSet;
 use std::io::Write;
 
 use anyhow::Result;
-use reforge_schema::Report;
+use reforge_schema::{BaselineEntry, BaselineState, Report};
 
 pub(super) fn write_human(mut writer: impl Write, report: &Report) -> Result<()> {
     writeln!(
         writer,
-        "{} {} report (schema 27)",
-        report.producer.name, report.producer.version
+        "{} {} report (schema {})",
+        report.producer.name, report.producer.version, report.schema_version
     )?;
     writeln!(writer, "Target: {}", report.target.root)?;
     writeln!(
@@ -23,8 +24,14 @@ pub(super) fn write_human(mut writer: impl Write, report: &Report) -> Result<()>
     let mut issues = report.issues.iter().collect::<Vec<_>>();
     issues.sort_by_cached_key(|issue| issue_sort_key(report, issue));
     for issue in issues {
-        write_human_issue(&mut writer, issue)?;
+        let baseline = report
+            .baseline_comparison
+            .as_ref()
+            .and_then(|comparison| comparison.issues.get(&issue.id));
+        write_human_issue(&mut writer, issue, baseline)?;
     }
+    write_human_baseline_summary(&mut writer, report)?;
+    write_human_suppressions(&mut writer, report)?;
     writeln!(writer, "\nCoverage:")?;
     for (analysis, coverage) in &report.coverage {
         write_human_coverage(&mut writer, analysis, coverage)?;
@@ -45,11 +52,11 @@ fn issue_sort_key<'a>(
         .as_ref()
         .and_then(|comparison| comparison.issues.get(&issue.id))
         .map(|entry| match entry.state {
-            reforge_schema::BaselineState::New => 0,
-            reforge_schema::BaselineState::Updated => 1,
-            reforge_schema::BaselineState::Unknown => 2,
-            reforge_schema::BaselineState::Unchanged => 3,
-            reforge_schema::BaselineState::Absent => 4,
+            BaselineState::New => 0,
+            BaselineState::Updated => 1,
+            BaselineState::Unknown => 2,
+            BaselineState::Unchanged => 3,
+            BaselineState::Absent => 4,
         })
         .unwrap_or(5);
     (
@@ -62,9 +69,16 @@ fn issue_sort_key<'a>(
     )
 }
 
-fn write_human_issue(writer: &mut impl Write, issue: &reforge_schema::Issue) -> Result<()> {
+fn write_human_issue(
+    writer: &mut impl Write,
+    issue: &reforge_schema::Issue,
+    baseline: Option<&BaselineEntry>,
+) -> Result<()> {
     writeln!(writer, "\n{}  {}", issue.id, issue.title)?;
     writeln!(writer, "  kind: {:?}", issue.kind)?;
+    if let Some(entry) = baseline {
+        writeln!(writer, "  baseline: {}", format_baseline_entry(entry))?;
+    }
     writeln!(writer, "  family: {}", issue.family)?;
     writeln!(writer, "  subject: {}", issue.subject.display_name())?;
     writeln!(writer, "  guidance: {}", issue.guidance)?;
@@ -101,6 +115,87 @@ fn write_human_issue(writer: &mut impl Write, issue: &reforge_schema::Issue) -> 
                 witness.module_hops,
                 witness.resolution,
             )?;
+        }
+    }
+    Ok(())
+}
+
+fn format_baseline_entry(entry: &BaselineEntry) -> String {
+    let state = match entry.state {
+        BaselineState::New => "new",
+        BaselineState::Updated => "updated",
+        BaselineState::Unchanged => "unchanged",
+        BaselineState::Absent => "absent",
+        BaselineState::Unknown => "unknown",
+    };
+    match entry.reason.as_deref() {
+        Some(reason) if !reason.is_empty() => format!("{state} ({reason})"),
+        _ => state.to_owned(),
+    }
+}
+
+fn write_human_baseline_summary(writer: &mut impl Write, report: &Report) -> Result<()> {
+    let Some(comparison) = &report.baseline_comparison else {
+        return Ok(());
+    };
+    let present = report
+        .issues
+        .iter()
+        .map(|issue| issue.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let absent = comparison
+        .issues
+        .iter()
+        .filter(|(id, entry)| {
+            !present.contains(id.as_str()) && entry.state == BaselineState::Absent
+        })
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>();
+    let missing_unknown = comparison
+        .issues
+        .iter()
+        .filter(|(id, entry)| {
+            !present.contains(id.as_str()) && entry.state == BaselineState::Unknown
+        })
+        .collect::<Vec<_>>();
+    if absent.is_empty() && missing_unknown.is_empty() {
+        return Ok(());
+    }
+    writeln!(writer, "\nBaseline:")?;
+    if !absent.is_empty() {
+        writeln!(writer, "  Absent ({}): {}", absent.len(), absent.join(", "))?;
+    }
+    if !missing_unknown.is_empty() {
+        writeln!(
+            writer,
+            "  Unknown (not in current report, {}):",
+            missing_unknown.len()
+        )?;
+        for (id, entry) in missing_unknown {
+            writeln!(writer, "    - {id}: {}", format_baseline_entry(entry))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_human_suppressions(writer: &mut impl Write, report: &Report) -> Result<()> {
+    if report.suppression.by_rule.is_empty()
+        && report.suppression.unused_config_suppressions.is_empty()
+    {
+        return Ok(());
+    }
+    writeln!(writer, "\nSuppressions:")?;
+    for (rule, count) in &report.suppression.by_rule {
+        writeln!(writer, "  {rule}: {count}")?;
+    }
+    if !report.suppression.unused_config_suppressions.is_empty() {
+        writeln!(
+            writer,
+            "  unused config suppressions ({}):",
+            report.suppression.unused_config_suppressions.len()
+        )?;
+        for unused in &report.suppression.unused_config_suppressions {
+            writeln!(writer, "    - {unused}")?;
         }
     }
     Ok(())
@@ -190,7 +285,7 @@ fn write_human_rules(
     if disabled > 0 {
         writeln!(
             writer,
-            "    {disabled} disabled rule(s) omitted; JSON and YAML retain full coverage"
+            "    {disabled} disabled rule(s) omitted; JSON retains full coverage"
         )?;
     }
     Ok(())

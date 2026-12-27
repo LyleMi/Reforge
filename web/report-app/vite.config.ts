@@ -11,6 +11,8 @@ export default defineConfig({
     rollupOptions: {
       input: "src/main.tsx",
       output: {
+        format: "iife",
+        inlineDynamicImports: true,
         entryFileNames: "report-app.js",
         chunkFileNames: "report-app.js",
         assetFileNames: (assetInfo) =>

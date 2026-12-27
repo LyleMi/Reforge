@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::{CheckLocation, CheckOutput};
 
 #[derive(Debug, Clone, Serialize)]
-pub(in crate::check) struct CheckCoverageSummary {
+pub(crate) struct CheckCoverageSummary {
     pub(in crate::check) status: CoverageStatus,
     pub(in crate::check) scanned_files: usize,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -19,7 +19,7 @@ pub(in crate::check) struct CheckCoverageSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(in crate::check) struct CheckProvenanceSummary {
+pub(crate) struct CheckProvenanceSummary {
     pub(in crate::check) identity_scheme: String,
     pub(in crate::check) scope_digest: String,
     pub(in crate::check) analyses: BTreeMap<String, AnalysisProvenance>,
@@ -69,7 +69,10 @@ fn collect_summary_limitations(cov: &AnalysisCoverage) -> Vec<CoverageLimitation
     let mut unsupported_files = 0usize;
     for (lang, receipt) in &cov.languages {
         for lim in &receipt.limitations {
-            if lim.code == "language_unsupported" {
+            if matches!(
+                lim.code.as_str(),
+                "unsupported_language" | "language_unsupported"
+            ) {
                 unsupported_langs.push(lang.as_str());
                 unsupported_files += lim.count;
             } else {
@@ -79,9 +82,9 @@ fn collect_summary_limitations(cov: &AnalysisCoverage) -> Vec<CoverageLimitation
     }
     if unsupported_files > 0 {
         by_code.insert(
-            "language_unsupported".to_string(),
+            "unsupported_language".to_string(),
             CoverageLimitation {
-                code: "language_unsupported".to_string(),
+                code: "unsupported_language".to_string(),
                 count: unsupported_files,
                 message: format!(
                     "unsupported language(s) skipped: {}",
@@ -102,13 +105,22 @@ fn merge_limitation_max(
     by_code: &mut BTreeMap<String, CoverageLimitation>,
     lim: &CoverageLimitation,
 ) {
+    let code = if lim.code == "language_unsupported" {
+        "unsupported_language".to_string()
+    } else {
+        lim.code.clone()
+    };
     by_code
-        .entry(lim.code.clone())
+        .entry(code.clone())
         .and_modify(|existing| existing.count = existing.count.max(lim.count))
-        .or_insert_with(|| lim.clone());
+        .or_insert_with(|| CoverageLimitation {
+            code,
+            count: lim.count,
+            message: lim.message.clone(),
+        });
 }
 
-pub(in crate::check) fn render_human(output: &CheckOutput) -> String {
+pub(crate) fn render_human(output: &CheckOutput) -> String {
     let mut lines = Vec::new();
     if output.findings.is_empty() && output.unknown_baseline.is_empty() {
         lines.push(format!(
@@ -116,7 +128,7 @@ pub(in crate::check) fn render_human(output: &CheckOutput) -> String {
             output.changed_files.len(),
             output.skipped_preexisting
         ));
-        append_coverage_and_suppression_notices(output, &mut lines);
+        append_audit_and_metadata_notices(output, &mut lines);
         return lines.join("\n");
     }
 
@@ -163,11 +175,19 @@ pub(in crate::check) fn render_human(output: &CheckOutput) -> String {
         }
         lines.push(format!("   Action:  {}", finding.action_hint));
     }
-    append_coverage_and_suppression_notices(output, &mut lines);
+    append_audit_and_metadata_notices(output, &mut lines);
     lines.join("\n")
 }
 
-fn append_coverage_and_suppression_notices(output: &CheckOutput, lines: &mut Vec<String>) {
+fn append_audit_and_metadata_notices(output: &CheckOutput, lines: &mut Vec<String>) {
+    if output.config_changes_allowed {
+        lines.push(String::new());
+        lines.push(
+            "Notice: --allow-config-changes is active (config_tampering guard bypassed)"
+                .to_string(),
+        );
+    }
+
     let mut cov_notices = Vec::new();
     for (analysis, summary) in &output.coverage {
         if summary.status == CoverageStatus::Observed && summary.limitations.is_empty() {
@@ -192,28 +212,36 @@ fn append_coverage_and_suppression_notices(output: &CheckOutput, lines: &mut Vec
         lines.extend(cov_notices);
     }
 
-    if let Some(suppression) = output
-        .suppression
-        .as_ref()
-        .filter(|supp| supp.evidence_count > 0)
-    {
-        let details = suppression
-            .by_rule
-            .iter()
-            .map(|(rule, count)| format!("{rule}: {count}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(String::new());
-        if details.is_empty() {
+    if let Some(suppression) = output.suppression.as_ref() {
+        if suppression.evidence_count > 0 {
+            let details = suppression
+                .by_rule
+                .iter()
+                .map(|(rule, count)| format!("{rule}: {count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(String::new());
+            if details.is_empty() {
+                lines.push(format!(
+                    "Suppressions active: {} suppressed evidence item(s)",
+                    suppression.evidence_count
+                ));
+            } else {
+                lines.push(format!(
+                    "Suppressions active: {} suppressed evidence item(s) ({details})",
+                    suppression.evidence_count
+                ));
+            }
+        }
+        if !suppression.unused_config_suppressions.is_empty() {
+            lines.push(String::new());
             lines.push(format!(
-                "Suppressions active: {} suppressed evidence item(s)",
-                suppression.evidence_count
+                "Stale suppressions ({} unused [[suppressions]] entry/entries in reforge.toml):",
+                suppression.unused_config_suppressions.len()
             ));
-        } else {
-            lines.push(format!(
-                "Suppressions active: {} suppressed evidence item(s) ({details})",
-                suppression.evidence_count
-            ));
+            for entry in &suppression.unused_config_suppressions {
+                lines.push(format!("  - {entry}"));
+            }
         }
     }
 }

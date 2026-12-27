@@ -50,7 +50,7 @@ export type AnalysisCoverage = {
   }>;
   rules?: Record<string, {
     status: CoverageStatus;
-    maturity: "experimental" | "preview" | "stable";
+    maturity: "preview" | "stable";
     enabled_source: "default" | "enable" | "enforce" | "disabled" | "internal";
     observations?: CoverageObservation[];
     limitations?: CoverageLimitation[];
@@ -64,7 +64,7 @@ export type CapabilityReceipt = {
 export type CoverageObservation = { name: string; count: number; unit: string };
 export type CoverageLimitation = { code: string; count: number; message: string };
 export type Report = {
-  schema_version: 27;
+  schema_version: 28;
   producer: Producer;
   target: Target;
   provenance: {
@@ -74,7 +74,11 @@ export type Report = {
     rules: Record<string, { semantic_version: string; evaluation_digest: string }>;
   };
   summary: { issue_count: number; evidence_count: number; scanned_files: number };
-  suppression: { evidence_count: number; by_rule: Record<string, number> };
+  suppression: {
+    evidence_count: number;
+    by_rule: Record<string, number>;
+    unused_config_suppressions?: string[];
+  };
   coverage: Record<string, AnalysisCoverage>;
   issues: Issue[];
   baseline_comparison?: {

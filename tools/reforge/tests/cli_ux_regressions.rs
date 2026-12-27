@@ -165,7 +165,10 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    assert!(String::from_utf8_lossy(&first.stdout).contains("schema 27"));
+    assert!(
+        String::from_utf8_lossy(&first.stdout)
+            .contains(&format!("schema {}", reforge_schema::REPORT_SCHEMA_VERSION))
+    );
 
     let second = run(&json_b, &sarif_b, &html_b, &[]);
     assert!(second.status.success());
@@ -179,7 +182,10 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
     assert_eq!(html_bytes_a, std::fs::read(&html_b).unwrap());
 
     let parsed_json: serde_json::Value = serde_json::from_slice(&json_bytes_a).unwrap();
-    assert_eq!(parsed_json["schema_version"], 27);
+    assert_eq!(
+        parsed_json["schema_version"],
+        reforge_schema::REPORT_SCHEMA_VERSION
+    );
     assert_eq!(parsed_json["issues"].as_array().unwrap().len(), 1);
     let parsed_sarif: serde_json::Value = serde_json::from_slice(&sarif_bytes_a).unwrap();
     assert_eq!(parsed_sarif["version"], "2.1.0");

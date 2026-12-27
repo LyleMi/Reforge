@@ -23,6 +23,8 @@ fn parse_js_ts_route_line(lines: &[&str], path: &str, index: usize) -> Option<Bo
     let (_, tail) = match_js_route_prefix(header_joined.trim())?;
     let route = first_quoted_literal(tail).unwrap_or_default();
     let guards = extract_js_middleware_guards(tail);
+    let body_slice = &lines[index..end_line.min(lines.len())];
+    let request_bindings = extract_js_ts_request_bindings(tail, body_slice);
     Some(BoundaryEntry {
         path: path.to_string(),
         line: index + 1,
@@ -35,8 +37,86 @@ fn parse_js_ts_route_line(lines: &[&str], path: &str, index: usize) -> Option<Bo
         has_file_write: false,
         has_write_call: false,
         write_lines: Vec::new(),
-        request_bindings: Vec::new(),
+        request_bindings,
     })
+}
+
+fn extract_js_ts_request_bindings(tail: &str, body_lines: &[&str]) -> Vec<(String, String)> {
+    let mut bindings = Vec::new();
+    // 1. Typed handler parameter annotations: `(req: Request, payload: CreateOrderRequest) => ...`
+    if let Some(open) = tail.find('(')
+        && let Some(close) = tail[open + 1..].find(')')
+    {
+        for param in tail[open + 1..open + 1 + close].split(',') {
+            if let Some((var, ty)) = parse_ts_typed_binding(param) {
+                bindings.push((var, ty));
+            }
+        }
+    }
+    // 2. Typed body bindings: `const payload: CreateOrderRequest = req.body;` or `const payload = req.body as CreateOrderRequest;`
+    for line in body_lines {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("const ")
+            .or_else(|| trimmed.strip_prefix("let "))
+            .or_else(|| trimmed.strip_prefix("var "))
+        else {
+            continue;
+        };
+        if let Some((lhs, rhs)) = rest.split_once('=') {
+            if let Some((var, ty)) = parse_ts_typed_binding(lhs) {
+                push_unique_binding(&mut bindings, var, ty);
+            } else if let Some((_, as_ty)) = rhs.rsplit_once(" as ") {
+                let var = lhs.trim();
+                let ty = extract_upper_type_name(as_ty);
+                if is_simple_js_ident(var)
+                    && let Some(ty) = ty
+                {
+                    push_unique_binding(&mut bindings, var.to_string(), ty);
+                }
+            }
+        }
+    }
+    bindings
+}
+
+fn push_unique_binding(bindings: &mut Vec<(String, String)>, var: String, ty: String) {
+    if !bindings.iter().any(|(v, t)| v == &var && t == &ty) {
+        bindings.push((var, ty));
+    }
+}
+
+fn parse_ts_typed_binding(fragment: &str) -> Option<(String, String)> {
+    let (lhs, rhs) = fragment.split_once(':')?;
+    let var = lhs.trim().trim_end_matches('?').trim();
+    if !is_simple_js_ident(var) {
+        return None;
+    }
+    let ty = extract_upper_type_name(rhs)?;
+    Some((var.to_string(), ty))
+}
+
+fn extract_upper_type_name(raw: &str) -> Option<String> {
+    let ty = raw
+        .trim()
+        .split(['=', ' ', '|', '&', '<', '>', ';', ')', ','])
+        .find(|part| !part.is_empty())?;
+    (ty.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+        && ty
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then(|| ty.to_string())
+}
+
+fn is_simple_js_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || matches!(ch, '_' | '$'))
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$'))
 }
 
 fn find_js_call_end_line(lines: &[&str], start_idx: usize) -> usize {

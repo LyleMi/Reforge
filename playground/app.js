@@ -26,6 +26,31 @@ const ZH_LABELS = {
   exact: "精确",
   modeled: "建模",
   unresolved: "未解析",
+  policy: "策略",
+  advisory: "建议",
+  new: "新增",
+  updated: "已更新",
+  unchanged: "未变化",
+  absent: "已消失",
+  functions: "函数",
+  files: "文件",
+  lines: "行",
+  items: "项",
+  edges: "条边",
+  steps: "步",
+  modules: "模块",
+  sinks: "汇点",
+  branches: "分支",
+  clusters: "簇",
+  percent: "%",
+  call: "调用",
+  return: "返回",
+  sink: "汇点",
+  source: "源点",
+  forward: "传递",
+  assign: "赋值",
+  parameter: "参数",
+  param: "参数",
 };
 
 const humanize = (value, currentLocale = locale) => {
@@ -242,7 +267,7 @@ function renderSpecialEvidence(issue, evidence) {
     const steps = (witness.ordered_steps ?? [])
       .map(
         (step, index) =>
-          `<li><i>${index + 1}</i><div><strong>${escapeHtml(step.operation)}</strong>`
+          `<li><i>${index + 1}</i><div><strong>${escapeHtml(humanize(step.operation))}</strong>`
           + `<small>${formatLocation(step.path, step.line)} · ${escapeHtml(step.symbol)} · ${escapeHtml(formatResolution(step.resolution))}</small>`
           + `</div></li>`,
       )
@@ -301,7 +326,7 @@ function renderReport(report) {
   byId("measurements").innerHTML = (evidence.measurements ?? [])
     .map(
       item =>
-        `<div><dt>${escapeHtml(item.name)}</dt><dd><strong>${item.value}</strong> ${escapeHtml(item.unit)}`
+        `<div><dt>${escapeHtml(item.name)}</dt><dd><strong>${item.value}</strong> ${escapeHtml(locale === "zh-CN" ? humanize(item.unit) : item.unit)}`
         + `${item.threshold === undefined ? "" : `<small>${escapeHtml(copy[locale].threshold)} ${item.threshold}</small>`}</dd></div>`,
     )
     .join("");

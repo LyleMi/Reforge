@@ -401,19 +401,36 @@ fn inline_rust_cfg_test_modules_are_excluded_from_production_facts() {
     let root = Path::new(".");
     let rust_src = SourceFile::new(
         "src/module.rs",
-        r#"
+        r##"
 pub fn prod() -> usize { 1 }
 
 #[cfg(test)]
 mod tests {
     #[allow(warnings)]
     fn fixture() {
-        let _ = "SELECT id FROM fake_table WHERE org_id = 1";
+        let open = '{';
+        let raw = r#"
+            { unmatched open brace in raw string {
+            }
+        "#;
+        let _ = (open, raw, "SELECT id FROM fake_table WHERE org_id = 1");
     }
 }
-"#,
+
+pub fn after_tests() -> usize {
+    #[allow(dead_code)]
+    let x = 2;
+    x
+}
+"##,
     );
     let facts = extract_workspace_facts(root, &[], &[rust_src]);
-    assert!(facts.gaming.is_empty(), "{:#?}", facts.gaming);
+    assert_eq!(
+        facts.gaming.len(),
+        1,
+        "only post-test-module unreasoned allow should remain, test module must be skipped despite char/raw braces: {:#?}",
+        facts.gaming
+    );
+    assert!(facts.gaming[0].message.contains("dead_code"));
     assert!(facts.resources.is_empty(), "{:#?}", facts.resources);
 }

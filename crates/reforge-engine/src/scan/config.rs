@@ -59,7 +59,9 @@ pub(crate) struct ConfigFile {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct ConfigSuppression {
+pub(crate) struct ConfigSuppression {
+    #[serde(default)]
+    pub rule: Option<String>,
     pub kind: Option<String>,
     pub path: String,
     pub line: Option<usize>,
@@ -69,9 +71,9 @@ pub(super) struct ConfigSuppression {
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedConfig {
     pub(crate) args: EffectiveConfig,
-    pub(super) suppressions: Vec<ConfigSuppression>,
-    pub(super) data_flow: DataFlowConfig,
-    pub(super) architecture: ArchitectureConfig,
+    pub(crate) suppressions: Vec<ConfigSuppression>,
+    pub(crate) data_flow: DataFlowConfig,
+    pub(crate) architecture: ArchitectureConfig,
 }
 
 impl From<&ConfigFile> for ConfigThresholdDefaults {
@@ -140,11 +142,13 @@ pub(crate) fn parse_config_value(config: &toml::Value) -> Result<ConfigFile> {
                     .as_table()
                     .cloned()
                     .context("suppressions entries must be tables")?;
-                if let Some(rule) = table.remove("rule") {
-                    let rule = rule.as_str().context("suppression rule must be a string")?;
+                if let Some(rule) = table.get("rule").cloned() {
+                    let rule_str = rule.as_str().context("suppression rule must be a string")?;
                     table.insert(
                         "kind".into(),
-                        toml::Value::String(rule.rsplit('.').next().unwrap_or(rule).into()),
+                        toml::Value::String(
+                            rule_str.rsplit('.').next().unwrap_or(rule_str).into(),
+                        ),
                     );
                 }
                 Ok(toml::Value::Table(table))
@@ -290,7 +294,9 @@ fn validate_data_flow_boundary(boundary: &DataFlowBoundaryConfig) -> Result<()> 
         validate_boundary_pattern(&boundary.name, pattern)?;
     }
     for sink in &boundary.sinks {
-        validate_boundary_pattern(&boundary.name, &sink.path)?;
+        if !sink.path.trim().is_empty() {
+            validate_boundary_pattern(&boundary.name, &sink.path)?;
+        }
         if sink.symbol.trim().is_empty() {
             bail!(
                 "dataflow policy {:?} contains an empty sink symbol",
@@ -372,6 +378,30 @@ mod tests {
             ..DataFlowConfig::default()
         };
         validate_data_flow_config(&config).unwrap();
+    }
+
+    #[test]
+    fn allows_external_or_omitted_path_for_data_flow_policy_sinks() {
+        let parsed: toml::Value = toml::from_str(
+            r#"
+version = 2
+[[dataflow.policies]]
+name = "network-egress"
+language = "rust"
+protected-paths = ["src/domain/**"]
+adapter-paths = ["src/http/**"]
+sinks = [
+  { symbol = "reqwest::get" },
+  { path = "*", symbol = "std::fs::write" },
+  { path = "external", symbol = "fetch" },
+]
+"#,
+        )
+        .unwrap();
+        let cfg = parse_config_value(&parsed).unwrap();
+        assert_eq!(cfg.data_flow.boundaries.len(), 1);
+        assert_eq!(cfg.data_flow.boundaries[0].sinks[0].path, "");
+        assert_eq!(cfg.data_flow.boundaries[0].sinks[0].symbol, "reqwest::get");
     }
 
     #[test]

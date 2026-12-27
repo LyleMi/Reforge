@@ -5,18 +5,18 @@
 # Do not edit cordis.yml directly; dsh regenerates cordis.yml on boot.
 #
 # Requires @deepseek-ai/dsh-hooks-claude-code in your dsh environment and
-# the `reforge` CLI on PATH. The bridged Claude Code Stop hook runs
-# `reforge check` on dirty git worktrees, guards against loops via
-# `stop_hook_active`, and fails open if `reforge` is missing or no files
-# have changed.
+# the `reforge` CLI on PATH. The Stop hook invokes the native cross-platform
+# command `reforge hook stop --agent dsh` (configured in hooks/dsh-hooks.json),
+# guards against infinite loops via `stop_hook_active`, and fails closed on
+# both check findings and invalid `reforge.toml` (set REFORGE_STOP_HOOK_SKIP=1
+# only to bypass explicitly).
 #
-# Replace /absolute/path/to/reforge-repo with the absolute path to your
-# Reforge checkout (or staged plugin directory containing hooks/hooks.json
-# and hooks/reforge-claude-stop.sh).
+# Running `scripts/install-agent-workflow.{sh,ps1} --agent dsh` automatically
+# writes `cordis.patch.reforge.yml` with the resolved hooks directory substituted.
 - insert:
     - id: reforge-hooks
       name: '@deepseek-ai/dsh-hooks-claude-code'
       config:
-        configPath: /absolute/path/to/reforge-repo/hooks/hooks.json
-        pluginRoot: /absolute/path/to/reforge-repo
+        configPath: __REFORGE_DSH_HOOKS_CONFIG__
+        pluginRoot: __REFORGE_DSH_PLUGIN_ROOT__
         defaultTimeoutMs: 30000

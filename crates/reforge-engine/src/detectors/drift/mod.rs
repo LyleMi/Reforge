@@ -5,7 +5,7 @@ use crate::detectors::concepts::{is_useful_concept_word, split_identifier_words}
 use crate::detectors::similarity::SourceFile;
 use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::model::{DetectedEvidence, RelatedLocation, Rule};
-use crate::scan::asmdef::is_test_source;
+use crate::index::is_test_path;
 
 #[derive(Debug, Clone)]
 pub struct ConceptDriftOptions {
@@ -178,7 +178,7 @@ fn collect_file_signals(
     signals: &mut DriftSignals,
     wanted: &impl Fn(Rule) -> bool,
 ) {
-    let is_test = is_test_source(&file.path);
+    let is_test = is_test_path(&file.path);
     let file_words = path_words(&file.path);
 
     if is_test && wanted(Rule::FixtureFactoryDrift) {
@@ -238,8 +238,6 @@ fn is_operational_entrypoint_source(file_words: &[String]) -> bool {
                 | "benches"
                 | "benchmark"
                 | "benchmarks"
-                | "differential"
-                | "oracle"
         )
     })
 }
@@ -347,8 +345,30 @@ fn collect_type_shapes(file: &SourceFile, signals: &mut DriftSignals) {
 fn braced_type_fields(lines: &[&str], index: usize) -> (BTreeSet<String>, usize) {
     let mut fields: BTreeSet<String> = field_names_from_line(lines[index]).into_iter().collect();
     let mut depth = brace_delta(lines[index]);
+    let mut saw_open = depth > 0 || strip_line_comment(lines[index]).contains('{');
     let mut scan_index = index + 1;
+    let header_limit = (index + 8).min(lines.len());
     while scan_index < lines.len() {
+        if !saw_open {
+            if scan_index >= header_limit {
+                break;
+            }
+            let line = lines[scan_index];
+            let active = strip_line_comment(line);
+            if active.contains(';') && !active.contains('{') {
+                return (BTreeSet::new(), scan_index + 1);
+            }
+            depth += brace_delta(line);
+            if active.contains('{') {
+                saw_open = true;
+                fields.extend(field_names_from_line(line));
+            }
+            scan_index += 1;
+            if saw_open && depth <= 0 {
+                break;
+            }
+            continue;
+        }
         let started_at_top = depth == 1;
         if started_at_top {
             fields.extend(field_names_from_line(lines[scan_index]));
@@ -504,7 +524,7 @@ fn collect_boundary_bypasses(
     boundaries: BoundaryInventory,
     signals: &mut DriftSignals,
 ) {
-    if is_test_source(&file.path) {
+    if is_test_path(&file.path) {
         return;
     }
     let rules = active_bypass_rules(boundaries, &file.path);

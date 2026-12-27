@@ -1,14 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::{AnalysisProvenance, RuleProvenance, stable_id};
 use crate::{
-    AnalysisCoverage, AnalysisProvenance, BaselineComparison, BaselineState, Issue,
-    REPORT_SCHEMA_VERSION, ReportProvenance, RuleProvenance, comparison_entry,
-    coverage_is_downgraded, stable_id, validate_baseline_comparison, validate_coverage,
-    validate_issues, validate_namespace, validate_provenance, validate_rule_provenance,
-    validate_suppression,
+    AnalysisCoverage, BaselineComparison, BaselineState, Issue, REPORT_SCHEMA_VERSION,
+    ReportProvenance, comparison_entry, coverage_is_downgraded, validate_baseline_comparison,
+    validate_coverage, validate_issues, validate_namespace, validate_provenance,
+    validate_rule_provenance, validate_suppression,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +45,8 @@ pub struct ReportSummary {
 pub struct SuppressionSummary {
     pub evidence_count: usize,
     pub by_rule: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unused_config_suppressions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +182,8 @@ impl Report {
             .collect()
     }
 
-    pub fn compare_to(&self, baseline: &Self) -> BaselineComparison {
+    pub fn compare_to(&self, baseline: &Self) -> Result<BaselineComparison> {
+        self.validate_baseline(baseline)?;
         let mut previous = baseline
             .issues
             .iter()
@@ -203,11 +209,12 @@ impl Report {
                 comparison_entry(self, baseline, before, BaselineState::Absent),
             );
         }
-        BaselineComparison { issues }
+        Ok(BaselineComparison { issues })
     }
 }
 
-pub fn default_provenance(
+#[cfg(test)]
+pub(crate) fn default_provenance(
     coverage: &BTreeMap<String, AnalysisCoverage>,
     issues: &[Issue],
 ) -> ReportProvenance {

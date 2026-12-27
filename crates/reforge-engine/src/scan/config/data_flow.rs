@@ -51,6 +51,7 @@ pub(crate) struct DataFlowBoundaryConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct DataFlowSinkConfig {
+    #[serde(default)]
     pub path: String,
     pub symbol: String,
 }

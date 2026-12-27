@@ -5,7 +5,7 @@
 <h1 align="center">Reforge</h1>
 
 <p align="center">
-  Catch the architectural drift, duplicated logic, and anti-gaming that coding agents and fast PRs leave behind.
+  Deterministic, offline code-quality guardrails that prevent coding agents and fast PRs from degrading your codebase.
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
   <a href="https://lylemi.github.io/Reforge/"><img alt="Documentation" src="https://img.shields.io/badge/docs-read-1556ad"></a>
 </p>
 
-The patch works. The tests pass. Yet a coding agent copied an old workaround, bypassed a service boundary, closed a dependency cycle, or weakened a test to make CI green. Reforge runs offline across your entire repository to catch those cross-file patterns deterministically—backing every finding with exact source locations, measurements, and explicit coverage receipts instead of black-box health scores, severity theater, or unverified defect claims.
+The patch works. The tests pass. Yet a coding agent copied an old workaround, bypassed a service boundary, closed a dependency cycle, weakened or deleted a test, or quietly loosened config to make CI green. Reforge runs 100% offline across your entire repository to catch those cross-file regressions and anti-gaming patterns deterministically—backing every finding with exact source locations, measurements, ordered witnesses, and explicit coverage receipts instead of opaque health scores or severity theater.
 
 <p align="center">
   <a href="https://lylemi.github.io/Reforge/playground/"><strong>Agent-code Playground →</strong></a>
@@ -33,52 +33,56 @@ The patch works. The tests pass. Yet a coding agent copied an old workaround, by
 
 | Tool class | What it sees | What it misses | Why teams can (or cannot) trust it |
 | --- | --- | --- | --- |
-| **Single-file linters** | Syntax and local style in one file at a time | Cross-file duplication, boundary bypasses, dependency cycles, and split resource ownership | Deterministic, but easy for agents to game via bare waivers, wrapper churn, or weakened tests |
+| **Single-file linters** | Syntax and local style in one file at a time | Cross-file duplication, boundary bypasses, dependency cycles, and split resource ownership | Deterministic, but easy for agents to game via bare waivers, wrapper churn, config edits, or weakened tests |
 | **LLM PR reviewers** | Diff hunks and partial file context | Repository-wide patterns outside the diff; silently skips unread files | Non-deterministic prose, uploads source code, and cannot prove what was actually covered |
-| **Reforge** | Whole-repository AST, symbol, dependency graph, and Flow IR index | Declares every unsupported language, parse error, or partial surface up front in `coverage` | 100% offline and reproducible; exact `Issue` evidence and anti-gaming guards—no health scores or severity guessing |
+| **Reforge** | Whole-repository AST, symbol, dependency graph, and Flow IR index | Declares every unsupported language, parse error, stale suppression, or partial surface up front in `coverage` and `suppression` | 100% offline and reproducible; exact Schema 28 `Issue` evidence, native Stop hooks, and fail-closed anti-gaming guards |
 
 ## Quick start
 
 ```sh
-# Linux / macOS verified binary + skill (Windows & --agent options: docs/user-guide.md#install)
-curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/v0.4.0/scripts/install.sh | sh -s -- --version v0.4.0
-# Or CLI only from crates.io
-cargo install reforge-cli --version 0.4.0 --locked
+# Linux (x86_64/aarch64) & macOS verified binary + skill (Windows & --agent options: docs/user-guide.md#install)
+curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/v0.5.0/scripts/install.sh | sh -s -- --version v0.5.0
+# Or CLI only from crates.io (lean core grammars by default; add --features extended-comments for 13 extra comment-cleanup grammars)
+cargo install reforge-cli --version 0.5.0 --locked
 
+reforge init --profile agent-guard                             # generate v0.5.0 guardrail reforge.toml
 reforge check . --staged                                       # diff-scoped structural & anti-gaming guard
-reforge map .                                                  # deterministic architectural truth tables
+reforge map .                                                  # deterministic architectural truth tables + coverage receipt
 reforge analyze . --output html --output-file report.html      # full workspace scan + offline HTML workbench
 reforge comments pick . --candidates                           # AST-based comment inventory & cleanup
 ```
 
-Generate a customizable `reforge.toml` with `reforge init` (default `reforge analyze .` enables 4 starter Codebase preview rules; `reforge check` enables structural, agent-signal, and anti-gaming checks scoped to your diff).
+`reforge init` defaults to `--profile agent-guard` (also supports `starter` and `full`), so initializing `reforge.toml` never weakens `reforge check`. Exit codes are distinct: `0` pass/clean, `1` findings or gate failure, `2` usage, invalid `reforge.toml`, or git/IO error.
 
 ## Agent & CI integrations
 
-Drop Reforge directly into your coding agent loop or pull-request CI:
+Drop Reforge directly into your coding agent loop or pull-request CI with zero shell/AWK/Python wrappers:
 
 - **GitHub Actions** ([docs/github-action.md](docs/github-action.md)):
 
   ```yaml
-  - uses: LyleMi/Reforge@v0.4.0
+  - uses: actions/checkout@v7
     with:
-      mode: check # diff-scoped structural review + anti-gaming guards + Job Summary
+      fetch-depth: 0
+  - uses: LyleMi/Reforge@v0.5.0
+    with:
+      mode: check # diff-scoped structural review + anti-gaming guards + native `reforge summary`
   ```
 
-- **Claude Code (`claude`)**: native plugin manifest (`.claude-plugin/plugin.json`) + `Stop` hook (`hooks/hooks.json`), or install skills via `--agent claude`.
-- **Antigravity (`agy`)**: native plugin manifest (`.antigravity-plugin/plugin.json`) + root `hooks.json` `Stop` hook, or install via `--agent agy`.
-- **DeepSeek Harness (`dsh`)**: ready-to-use hook snippet (`integrations/dsh/cordis.patch.yml`) + `.dsh/skills/reforge-analyze`, or install via `--agent dsh`.
-- **OpenAI Codex (`codex`)**: native plugin manifest (`.codex-plugin/plugin.json`) + investigator agent + bundled `reforge-analyze` skill (`--agent codex`).
+- **Antigravity (`agy`)**: native plugin manifest (`.antigravity-plugin/plugin.json`) + root `hooks.json` invoking `reforge hook stop --agent agy` directly.
+- **Claude Code (`claude`)**: native plugin manifest (`.claude-plugin/plugin.json`) + `hooks/hooks.json` invoking `reforge hook stop --agent claude` directly.
+- **DeepSeek Harness (`dsh`)**: Cordis snippet (`integrations/dsh/cordis.patch.yml`) + `hooks/dsh-hooks.json` invoking `reforge hook stop --agent dsh` directly.
+- **OpenAI Codex (`codex`)**: native plugin manifest (`.codex-plugin/plugin.json`, `.codex-plugin/bundle.json`) + bundled `reforge-analyze` skill (`--agent codex`).
 
 ```sh
-# Install verified v0.4.0 binary + skill for your coding agent (codex | claude | agy | dsh | all)
-curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/v0.4.0/scripts/install.sh | sh -s -- --version v0.4.0 --agent claude
+# Install verified v0.5.0 binary + skill for your coding agent (codex | claude | agy | dsh | all)
+curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/v0.5.0/scripts/install.sh | sh -s -- --version v0.5.0 --agent claude
 
-# Or install full native plugin, hooks, and instructions from a checkout
+# Or install full native plugin, hooks, and non-destructive managed instructions from a checkout
 scripts/install-agent-workflow.sh --agent agy --skip-cli
 ```
 
-See [docs/integrations.md](docs/integrations.md) for per-agent global and project-local setups, Stop hook loop guards, and PowerShell commands.
+See [docs/integrations.md](docs/integrations.md) for per-agent global and project-local setups, native `reforge hook stop` fail-closed guarantees, managed-block instruction upserts, and PowerShell commands.
 
 ## What Reforge checks
 
@@ -86,8 +90,8 @@ See [docs/integrations.md](docs/integrations.md) for per-agent global and projec
 | --- | --- |
 | Responsibilities | Oversized files/types/directories, long/complex functions, deep nesting, broad public surfaces, low module cohesion |
 | Duplication | Similar functions, duplicate files, repeated literals, repeated test setup, overlapping type shapes |
-| Architecture drift | Dependency cycles/hubs, generic buckets, parallel implementations, shadowed abstractions, boundary bypasses, split resource ownership, architecture contracts |
-| Agent & review guards | Config tampering, test weakening, coverage regressions, line-golf/waiver/wrapper anti-gaming, ignored boundary inputs, deviant entry guards, comment hygiene |
+| Architecture drift | Dependency cycles/hubs, generic buckets, parallel implementations, shadowed abstractions, boundary bypasses, split resource ownership, architecture contracts & surface ratchets |
+| Agent & review guards | Config tampering (including deleted `reforge.toml` and gutted contracts), test weakening (including deleted test files, multi-line vacuous assertions, and Rust `#[cfg(test)]`), coverage regressions, line-golf/waiver/wrapper anti-gaming, ignored boundary inputs, deviant entry guards, comment hygiene |
 
 **Codebase languages:** Rust, JS/TS/TSX, Vue, Python, Go, Java, C#, Kotlin, PHP, Ruby, Bash, PowerShell (+ C/C++ dependency graph).
 
@@ -108,12 +112,13 @@ reforge check . --diff main...HEAD --baseline reforge-baseline.json
 # AST-safe comment cleanup (protected comments kept unless --all; see docs/comments.md)
 reforge comments clean . --text 'your code here' [--apply | --all --apply]
 
-# Deterministic SARIF & opt-in Dataflow (alone or combined over one workspace index)
+# Deterministic SARIF, Step Summary Markdown, & opt-in Dataflow (alone or combined over one workspace index)
 reforge analyze . --output sarif --output-file reforge.sarif --reproducible
-reforge analyze . --analysis codebase --analysis dataflow --output json --reproducible
+reforge analyze . --analysis codebase --analysis dataflow --output json --output-file report.json --reproducible
+reforge summary --input report.json --mode analyze
 ```
 
-Core rules stay honest `preview` advisories by default: `--gate` enforces `stable` rules, while repeatable `--gate-rule <id>` lets a repository explicitly gate selected preview rules and fails closed on incomplete coverage ([gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/agent-workflows.md](docs/agent-workflows.md) for `reforge check` guards and [docs/dataflow.md](docs/dataflow.md) for Dataflow policies and partial-coverage receipts.
+Fourteen deterministic AST/graph/anti-gaming core rules are `stable` and eligible for `rules.enforce` (`policy` Issues gated by `--gate`), while 29 heuristic/drift/similarity/dataflow rules stay honest `preview` advisories (selectively gateable via repeatable `--gate-rule <id>`, failing closed on incomplete coverage; see [gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/agent-workflows.md](docs/agent-workflows.md) for `reforge check` guards and [docs/dataflow.md](docs/dataflow.md) for Dataflow policies and partial-coverage receipts.
 
 ## Documentation & validation
 
@@ -121,5 +126,5 @@ Core rules stay honest `preview` advisories by default: `--gate` enforces `stabl
 
 ```sh
 scripts/check-ci.sh   # full CI gate, or core Rust checks directly:
-cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets --all-features -- -D warnings && cargo test --locked --workspace --all-targets --all-features
+cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets --all-features -- -D warnings && cargo test --locked --workspace --all-targets --all-features && cargo test --locked --workspace --no-default-features
 ```

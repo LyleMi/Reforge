@@ -66,11 +66,33 @@ pub struct CoverageObservation {
     pub unit: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleMaturity {
+    Preview,
+    Stable,
+}
+
+impl RuleMaturity {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Stable => "stable",
+        }
+    }
+}
+
+impl std::fmt::Display for RuleMaturity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleExecution {
     pub status: CoverageStatus,
-    pub maturity: String,
+    pub maturity: RuleMaturity,
     pub enabled_source: RuleActivation,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<CoverageObservation>,

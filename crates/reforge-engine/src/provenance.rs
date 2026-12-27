@@ -1,10 +1,10 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Return the source revision used by the public report target.
+/// Return the Git HEAD revision used by the public report target, if available.
 ///
-/// Configuration, policy, and dirty-state provenance are intentionally not
-/// part of the analyzer model.
+/// Scope, configuration, policy, and per-rule evaluation provenance are
+/// computed separately in `api::report::provenance`.
 pub(crate) fn git_revision(root: &Path) -> Option<String> {
     let root = crate::pathing::strip_verbatim_prefix(root);
     Command::new("git")

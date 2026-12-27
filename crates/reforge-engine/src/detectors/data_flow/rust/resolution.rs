@@ -4,8 +4,21 @@ use std::path::{Component, Path, PathBuf};
 use super::super::model::FlowGraph;
 use super::{ImplContext, RustIndex};
 
+pub(super) fn base_type_name(ty: &str) -> &str {
+    ty.split('<').next().unwrap_or(ty)
+}
+
+struct MethodLookup<'a> {
+    crate_key: &'a str,
+    receiver_type: &'a str,
+    method_name: &'a str,
+    expected_arity: usize,
+    require_public: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FileModule {
+    pub crate_root: PathBuf,
     pub crate_key: String,
     pub symbol: String,
 }
@@ -34,6 +47,7 @@ pub(super) fn file_module(root: &Path, path: &Path) -> FileModule {
     let Some(file) = parts.pop() else {
         return FileModule {
             crate_key: crate_key(root, &crate_root),
+            crate_root,
             symbol: "crate".into(),
         };
     };
@@ -48,8 +62,27 @@ pub(super) fn file_module(root: &Path, path: &Path) -> FileModule {
     };
     FileModule {
         crate_key: crate_key(root, &crate_root),
+        crate_root,
         symbol,
     }
+}
+
+pub(super) fn parse_cargo_crate_name(crate_root: &Path) -> Option<String> {
+    let manifest_path = crate_root.join("Cargo.toml");
+    let content = std::fs::read_to_string(manifest_path).ok()?;
+    let parsed: toml::Value = toml::from_str(&content).ok()?;
+    let raw_name = parsed
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .and_then(toml::Value::as_str)
+        .or_else(|| {
+            parsed
+                .get("package")
+                .and_then(|pkg| pkg.get("name"))
+                .and_then(toml::Value::as_str)
+        })?;
+    let trimmed = raw_name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.replace('-', "_"))
 }
 
 pub(super) fn resolve_function(
@@ -70,7 +103,79 @@ pub(super) fn resolve_function(
     if resolved.len() > 1 {
         return None;
     }
+    if let Some(cross_crate) = resolve_workspace_function(ctx, raw) {
+        return Some(cross_crate);
+    }
     resolve_associated_fallback(ctx, raw, expected_arity)
+}
+
+fn resolve_workspace_function(ctx: &ResolveContext<'_>, raw: &str) -> Option<(String, usize)> {
+    if raw.starts_with("crate::")
+        || raw.starts_with("self::")
+        || raw.starts_with("super::")
+        || raw.starts_with("Self::")
+    {
+        return None;
+    }
+    let raw_candidates = collect_raw_candidates(ctx, raw);
+    let mut resolved = Vec::new();
+    for candidate in raw_candidates {
+        let Some((crate_head, rest)) = candidate.split_once("::") else {
+            continue;
+        };
+        let Some(target_crate_key) = ctx.rust_index.unique_workspace_crate(crate_head) else {
+            continue;
+        };
+        let target_symbol = format!("crate::{rest}");
+        if let Some((symbol, index)) =
+            resolve_candidate(&target_symbol, target_crate_key, ctx.graph)
+            && (target_crate_key == ctx.crate_key || ctx.graph.functions[index].public)
+        {
+            resolved.push((symbol, index));
+        }
+    }
+    resolved.sort_by_key(|(_, index)| *index);
+    resolved.dedup_by_key(|(_, index)| *index);
+    (resolved.len() == 1).then(|| resolved[0].clone())
+}
+
+fn collect_raw_candidates(ctx: &ResolveContext<'_>, raw: &str) -> BTreeSet<String> {
+    let mut candidates = BTreeSet::new();
+    let stripped = raw.strip_prefix("::").unwrap_or(raw);
+    let module_key = resolution_key(ctx.crate_key, ctx.module);
+    let raw_imports = ctx.rust_index.raw_imports.get(&module_key);
+    let raw_globs = ctx.rust_index.raw_glob_imports.get(&module_key);
+
+    if stripped.contains("::") {
+        candidates.insert(stripped.to_owned());
+        if let Some((head, tail)) = stripped.split_once("::")
+            && let Some(target) = raw_imports.and_then(|imports| imports.get(head))
+        {
+            candidates.insert(format!("{target}::{tail}"));
+        }
+    } else if let Some(target) = raw_imports.and_then(|imports| imports.get(stripped)) {
+        candidates.insert(target.clone());
+    }
+    for glob_prefix in raw_globs.into_iter().flatten() {
+        candidates.insert(format!("{glob_prefix}::{stripped}"));
+    }
+    candidates
+}
+
+pub(super) fn expand_external_call_target(ctx: &ResolveContext<'_>, raw: &str) -> String {
+    let stripped = raw.strip_prefix("::").unwrap_or(raw);
+    let module_key = resolution_key(ctx.crate_key, ctx.module);
+    let raw_imports = ctx.rust_index.raw_imports.get(&module_key);
+    if let Some((head, tail)) = stripped.split_once("::") {
+        if let Some(target) = raw_imports.and_then(|imports| imports.get(head)) {
+            return format!("{target}::{tail}");
+        }
+        return stripped.to_owned();
+    }
+    if let Some(target) = raw_imports.and_then(|imports| imports.get(stripped)) {
+        return target.clone();
+    }
+    stripped.to_owned()
 }
 
 fn collect_function_candidates(ctx: &ResolveContext<'_>, raw: &str) -> BTreeSet<String> {
@@ -132,7 +237,34 @@ fn resolve_associated_fallback(
     } else {
         type_part.rsplit("::").next()?
     };
-    resolve_method(ctx, short_type, method_name, expected_arity)
+    if let Some(local) = resolve_method_in_crate(
+        ctx,
+        &MethodLookup {
+            crate_key: ctx.crate_key,
+            receiver_type: short_type,
+            method_name,
+            expected_arity,
+            require_public: false,
+        },
+    ) {
+        return Some(local);
+    }
+    let stripped_type = type_part.strip_prefix("::").unwrap_or(type_part);
+    if let Some((crate_head, _)) = stripped_type.split_once("::")
+        && let Some(target_crate_key) = ctx.rust_index.unique_workspace_crate(crate_head)
+    {
+        return resolve_method_in_crate(
+            ctx,
+            &MethodLookup {
+                crate_key: target_crate_key,
+                receiver_type: short_type,
+                method_name,
+                expected_arity,
+                require_public: target_crate_key != ctx.crate_key,
+            },
+        );
+    }
+    resolve_cross_crate_method(ctx, short_type, method_name, expected_arity)
 }
 
 pub(super) fn resolve_method(
@@ -141,10 +273,82 @@ pub(super) fn resolve_method(
     method_name: &str,
     expected_arity: usize,
 ) -> Option<(String, usize)> {
+    let short_type = base_type_name(receiver_type);
+    if let Some(local) = resolve_method_in_crate(
+        ctx,
+        &MethodLookup {
+            crate_key: ctx.crate_key,
+            receiver_type: short_type,
+            method_name,
+            expected_arity,
+            require_public: false,
+        },
+    ) {
+        return Some(local);
+    }
+    resolve_cross_crate_method(ctx, short_type, method_name, expected_arity)
+}
+
+fn resolve_cross_crate_method(
+    ctx: &ResolveContext<'_>,
+    short_type: &str,
+    method_name: &str,
+    expected_arity: usize,
+) -> Option<(String, usize)> {
+    let module_key = resolution_key(ctx.crate_key, ctx.module);
+    if let Some(target) = ctx
+        .rust_index
+        .raw_imports
+        .get(&module_key)
+        .and_then(|imports| imports.get(short_type))
+        && let Some((crate_head, _)) = target.split_once("::")
+        && let Some(target_crate_key) = ctx.rust_index.unique_workspace_crate(crate_head)
+    {
+        return resolve_method_in_crate(
+            ctx,
+            &MethodLookup {
+                crate_key: target_crate_key,
+                receiver_type: short_type,
+                method_name,
+                expected_arity,
+                require_public: target_crate_key != ctx.crate_key,
+            },
+        );
+    }
+
+    let mut matches = Vec::new();
+    for crate_keys in ctx.rust_index.workspace_crates.values() {
+        for crate_key in crate_keys {
+            if crate_key == ctx.crate_key {
+                continue;
+            }
+            if let Some(found) = resolve_method_in_crate(
+                ctx,
+                &MethodLookup {
+                    crate_key,
+                    receiver_type: short_type,
+                    method_name,
+                    expected_arity,
+                    require_public: true,
+                },
+            ) {
+                matches.push(found);
+            }
+        }
+    }
+    matches.sort_by_key(|(_, index)| *index);
+    matches.dedup_by_key(|(_, index)| *index);
+    (matches.len() == 1).then(|| matches[0].clone())
+}
+
+fn resolve_method_in_crate(
+    ctx: &ResolveContext<'_>,
+    lookup: &MethodLookup<'_>,
+) -> Option<(String, usize)> {
     let key = (
-        ctx.crate_key.to_owned(),
-        receiver_type.to_owned(),
-        method_name.to_owned(),
+        lookup.crate_key.to_owned(),
+        lookup.receiver_type.to_owned(),
+        lookup.method_name.to_owned(),
     );
     for table in [
         &ctx.rust_index.inherent_methods_by_type,
@@ -156,7 +360,10 @@ pub(super) fn resolve_method(
         let matching = indices
             .iter()
             .copied()
-            .filter(|&index| ctx.graph.functions[index].parameter_groups.len() == expected_arity)
+            .filter(|&index| {
+                ctx.graph.functions[index].parameter_groups.len() == lookup.expected_arity
+                    && (!lookup.require_public || ctx.graph.functions[index].public)
+            })
             .collect::<Vec<_>>();
         if matching.len() == 1 {
             let index = matching[0];

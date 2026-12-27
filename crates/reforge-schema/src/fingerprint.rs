@@ -85,29 +85,35 @@ fn hash_measurements(digest: &mut Sha256, measurements: &[Measurement]) {
 }
 
 fn hash_witness(digest: &mut Sha256, witness: &FlowWitness) {
-    hash_part(
-        digest,
-        &format!(
-            "flow:{}:{}:{}:{}:{}:{}",
-            canonical_path(&witness.source.path),
-            witness.source.symbol,
-            canonical_path(&witness.sink.path),
-            witness.sink.symbol,
-            witness.function_hops,
-            witness.module_hops
-        ),
-    );
+    let function_hops = witness.function_hops.to_string();
+    let module_hops = witness.module_hops.to_string();
+    let source_path = canonical_path(&witness.source.path);
+    let sink_path = canonical_path(&witness.sink.path);
+    for part in [
+        "flow",
+        source_path.as_str(),
+        witness.source.symbol.as_str(),
+        witness.source.language.as_str(),
+        sink_path.as_str(),
+        witness.sink.symbol.as_str(),
+        witness.sink.language.as_str(),
+        function_hops.as_str(),
+        module_hops.as_str(),
+        witness.resolution.as_str(),
+    ] {
+        hash_part(digest, part);
+    }
     for step in &witness.ordered_steps {
-        hash_part(
-            digest,
-            &format!(
-                "step:{}:{}:{}:{:?}",
-                canonical_path(&step.path),
-                step.symbol,
-                step.operation,
-                step.resolution
-            ),
-        );
+        let step_path = canonical_path(&step.path);
+        for part in [
+            "step",
+            step_path.as_str(),
+            step.symbol.as_str(),
+            step.operation.as_str(),
+            step.resolution.as_str(),
+        ] {
+            hash_part(digest, part);
+        }
     }
 }
 

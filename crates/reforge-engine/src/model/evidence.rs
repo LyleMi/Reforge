@@ -46,8 +46,5 @@ impl DetectedEvidence {
 }
 
 pub fn serialized_rule(kind: Rule) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|value| value.as_str().map(ToString::to_string))
-        .unwrap_or_else(|| format!("{kind:?}"))
+    kind.as_str().to_owned()
 }

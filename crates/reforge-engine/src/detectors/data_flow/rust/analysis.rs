@@ -6,7 +6,7 @@ use crate::model::FlowEdgeKind;
 
 use super::super::NODE_IDENTIFIER;
 use super::super::model::{FlowGraph, NodeId};
-use super::types::{extract_simple_type_name, pattern_bindings};
+use super::types::{extract_simple_type_name, pattern_bindings, unwrap_pattern_type};
 use super::{AnalyzerInit, FunctionAnalyzer, dedup, text};
 
 impl<'a> FunctionAnalyzer<'a> {
@@ -19,6 +19,7 @@ impl<'a> FunctionAnalyzer<'a> {
             enclosing_impl: init.enclosing_impl,
             scopes: vec![BTreeMap::new()],
             binding_types: vec![BTreeMap::new()],
+            local_closures: vec![BTreeMap::new()],
             ordinal: 0,
             stable_path: init.stable_path,
         }
@@ -43,6 +44,7 @@ impl<'a> FunctionAnalyzer<'a> {
         if !function_body {
             self.scopes.push(BTreeMap::new());
             self.binding_types.push(BTreeMap::new());
+            self.local_closures.push(BTreeMap::new());
         }
         let mut tail = Vec::new();
         let mut cursor = block.walk();
@@ -66,6 +68,7 @@ impl<'a> FunctionAnalyzer<'a> {
         if !function_body {
             self.scopes.pop();
             self.binding_types.pop();
+            self.local_closures.pop();
         }
         tail
     }
@@ -92,6 +95,16 @@ impl<'a> FunctionAnalyzer<'a> {
             return;
         };
         let value = declaration.child_by_field_name("value");
+        if pattern.kind() == NODE_IDENTIFIER
+            && let Some(value_node) = value
+            && value_node.kind() == "closure_expression"
+            && let Some(name) = text(pattern, self.file)
+        {
+            if let Some(closure_scope) = self.local_closures.last_mut() {
+                closure_scope.insert(name, (value_node.start_byte(), value_node.end_byte()));
+            }
+            return;
+        }
         let self_type = self.enclosing_impl.as_ref().map(|ctx| ctx.short_type.as_str());
         let annotated_type = declaration
             .child_by_field_name("type")
@@ -106,6 +119,9 @@ impl<'a> FunctionAnalyzer<'a> {
         let sources = value.map(|value| self.eval_expr(value)).unwrap_or_default();
         let inferred_type =
             annotated_type.or_else(|| value.and_then(|value| self.infer_expr_type(value)));
+        if let Some(alternative) = declaration.child_by_field_name("alternative") {
+            self.process_statement_expression(alternative);
+        }
         self.bind_pattern(pattern, &sources, inferred_type.as_deref());
     }
 
@@ -133,6 +149,7 @@ impl<'a> FunctionAnalyzer<'a> {
         sources: &[NodeId],
         inferred_type: Option<&str>,
     ) {
+        let effective_type = unwrap_pattern_type(pattern, self.file, inferred_type);
         let bindings = pattern_bindings(pattern, self.file);
         let single_binding = bindings.len() == 1;
         for (binding, line) in bindings {
@@ -142,10 +159,10 @@ impl<'a> FunctionAnalyzer<'a> {
                 scope.insert(binding.clone(), vec![node]);
             }
             if single_binding
-                && let Some(ty) = inferred_type
+                && let Some(ty) = &effective_type
                 && let Some(type_scope) = self.binding_types.last_mut()
             {
-                type_scope.insert(binding, ty.to_owned());
+                type_scope.insert(binding, ty.clone());
             }
         }
     }

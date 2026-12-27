@@ -132,6 +132,9 @@ pub(super) fn run(command: CommentsCommand) -> Result<()> {
 }
 
 fn clean(command: CleanCommand) -> Result<()> {
+    if let Some(output_path) = command.output_file.as_deref() {
+        validate_output_destination(output_path, &command.source.path)?;
+    }
     let plan = if let Some(path) = &command.plan {
         load_plan(path, &command.source.path)?
     } else if command.all {
@@ -150,16 +153,16 @@ fn clean(command: CleanCommand) -> Result<()> {
         CleanFormat::Json => serde_json::to_string_pretty(&plan)? + "\n",
         CleanFormat::Diff => engine::diff(&plan)?,
     };
-    write_output(
-        command.output_file.as_deref(),
-        &output,
-        &command.source.path,
-    )?;
     let count = if command.apply {
         engine::apply(&plan)?
     } else {
         plan.files.len()
     };
+    write_output(
+        command.output_file.as_deref(),
+        &output,
+        &command.source.path,
+    )?;
     eprintln!(
         "{} {count} file(s); selected {} comment group(s), protected {}, skipped {} file(s).",
         if command.apply {
@@ -241,19 +244,31 @@ fn render_inventory(inventory: &engine::Inventory) -> String {
     output
 }
 
+fn validate_output_destination(path: &Path, source: &Path) -> Result<()> {
+    // Output artifacts have dedicated extensions and cannot overwrite existing
+    // files. This also prevents symlink/hard-link aliases of source files.
+    if !matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("json" | "diff" | "patch" | "txt")
+    ) {
+        bail!("comment output must use .json, .diff, .patch or .txt");
+    }
+    if source.is_file() && path == source {
+        bail!("output cannot replace source");
+    }
+    if path.exists() {
+        bail!(
+            "cannot create {}; output must not already exist",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn write_output(path: Option<&Path>, text: &str, source: &Path) -> Result<()> {
     if let Some(path) = path {
-        // Output artifacts have dedicated extensions and cannot overwrite existing
-        // files. This also prevents symlink/hard-link aliases of source files.
-        if !matches!(
-            path.extension().and_then(|extension| extension.to_str()),
-            Some("json" | "diff" | "patch" | "txt")
-        ) {
-            bail!("comment output must use .json, .diff, .patch or .txt");
-        }
-        if source.is_file() && path == source {
-            bail!("output cannot replace source");
-        }
+        validate_output_destination(path, source)?;
+        super::ensure_parent_dir(path)?;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

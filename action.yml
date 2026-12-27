@@ -12,9 +12,9 @@ inputs:
     required: false
     default: 'check'
   version:
-    description: "Reforge release tag to download (for example 'v0.4.0' or 'latest'). Ignored when binary-path is provided."
+    description: "Reforge release tag to download (for example 'v0.5.0' or 'latest'). Ignored when binary-path is provided."
     required: false
-    default: 'v0.4.0'
+    default: 'v0.5.0'
   path:
     description: 'Target directory or file to scan.'
     required: false
@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ''
   diff:
-    description: "Optional git ref or range for check mode (for example 'origin/main...HEAD'). When omitted on pull_request events, the action attempts '<base_sha>...HEAD' if git history allows and otherwise falls back gracefully to staged or working-tree changes."
+    description: "Optional git ref or range for check mode (for example 'origin/main...HEAD'). When omitted on pull_request events, the action computes '<base_sha>...HEAD' and fails closed if git history is too shallow (use actions/checkout with fetch-depth: 0 or pass 'diff')."
     required: false
     default: ''
   analysis:
@@ -32,7 +32,7 @@ inputs:
     required: false
     default: 'codebase'
   baseline:
-    description: 'Optional baseline schema 27 JSON report path.'
+    description: 'Optional baseline schema 28 JSON report path.'
     required: false
     default: ''
   gate:

@@ -58,39 +58,65 @@ pub(super) fn shadowed_abstraction_detections(
     functions: &[FunctionSignal],
     _options: &ConceptDriftOptions,
 ) -> Vec<DetectedEvidence> {
-    let threshold = 3;
-    let mut groups = BTreeMap::<(Option<LanguageFamily>, String), Vec<Occurrence>>::new();
+    let mut shared_groups = BTreeMap::<(Option<LanguageFamily>, String), Vec<Occurrence>>::new();
+    let mut local_shadows = BTreeMap::<(Option<LanguageFamily>, String), Vec<Occurrence>>::new();
 
     for function in functions.iter().filter(|function| !function.is_test) {
-        let has_helper_signal = function
+        let is_shared_file = function
             .file_words
             .iter()
             .any(|word| SHADOW_HELPER_WORDS.contains(&word.as_str()));
-        if !has_helper_signal {
-            continue;
-        }
-
         let key = concept_key(&function.words, SHADOW_STOP_WORDS, 3);
         if key.is_empty() {
             continue;
         }
-        groups
-            .entry((function.language, key))
-            .or_default()
-            .push(function.occurrence.clone());
+        if is_shared_file {
+            shared_groups
+                .entry((function.language, key))
+                .or_default()
+                .push(function.occurrence.clone());
+        } else if key.split(' ').count() >= 2 {
+            local_shadows
+                .entry((function.language, key))
+                .or_default()
+                .push(function.occurrence.clone());
+        }
     }
 
-    groups_to_detections(
-        groups.into_iter().map(|((_, key), group)| (key, group)),
+    let mut true_shadow_groups = Vec::new();
+    let mut helper_only_groups = Vec::new();
+    for ((lang, key), mut shared_occurrences) in shared_groups {
+        if let Some(shadows) = local_shadows.remove(&(lang, key.clone())) {
+            shared_occurrences.extend(shadows);
+            true_shadow_groups.push((key, shared_occurrences));
+        } else {
+            helper_only_groups.push((key, shared_occurrences));
+        }
+    }
+
+    let mut detections = groups_to_detections(
+        true_shadow_groups,
         OccurrenceGroupSpec {
-            threshold,
+            threshold: 2,
             min_unique_files: 2,
             kind: Rule::ShadowedAbstraction,
             message: shadowed_abstraction_message,
             unit: "occurrences",
             dedup_by_name: true,
         },
-    )
+    );
+    detections.extend(groups_to_detections(
+        helper_only_groups,
+        OccurrenceGroupSpec {
+            threshold: 3,
+            min_unique_files: 2,
+            kind: Rule::ShadowedAbstraction,
+            message: shadowed_abstraction_message,
+            unit: "occurrences",
+            dedup_by_name: true,
+        },
+    ));
+    detections
 }
 
 pub(super) fn duplicate_type_shape_detections(

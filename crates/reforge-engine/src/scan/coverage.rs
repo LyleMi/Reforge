@@ -3,7 +3,7 @@ use std::path::Path;
 
 use reforge_schema::{CoverageLimitation, CoverageObservation, CoverageStatus, RuleExecution};
 
-use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
+use crate::index::{ParsedSourceFile, SourceFile};
 use crate::model::{
     DependencyGraphNode, FunctionRawMetric, ObservationSource, ParseFailure, Rule, RuleSpec,
     RunStats, SourceFailure, TypeRawMetric,
@@ -61,10 +61,11 @@ fn coverage_languages(
 
 fn rule_execution(entry: &RuleSpec, context: &CoverageContext<'_, '_>) -> RuleExecution {
     let applicable = detector_runtime_applicable(entry, context);
+    let maturity = entry.maturity.to_schema();
     if entry.kind == Rule::AdapterFlowBypass && !context.input.flow_analysis.policy_configured {
         return RuleExecution {
             status: CoverageStatus::NotApplicable,
-            maturity: "preview".into(),
+            maturity,
             enabled_source: reforge_schema::RuleActivation::Internal,
             observations: Vec::new(),
             limitations: vec![CoverageLimitation {
@@ -77,7 +78,7 @@ fn rule_execution(entry: &RuleSpec, context: &CoverageContext<'_, '_>) -> RuleEx
     if entry.kind == Rule::ArchitectureContract && !context.input.architecture_configured {
         return RuleExecution {
             status: CoverageStatus::NotApplicable,
-            maturity: "preview".into(),
+            maturity,
             enabled_source: reforge_schema::RuleActivation::Internal,
             observations: Vec::new(),
             limitations: vec![CoverageLimitation {
@@ -90,7 +91,7 @@ fn rule_execution(entry: &RuleSpec, context: &CoverageContext<'_, '_>) -> RuleEx
     if !applicable {
         return RuleExecution {
             status: CoverageStatus::NotApplicable,
-            maturity: "preview".into(),
+            maturity,
             enabled_source: reforge_schema::RuleActivation::Internal,
             observations: Vec::new(),
             limitations: Vec::new(),
@@ -103,7 +104,7 @@ fn rule_execution(entry: &RuleSpec, context: &CoverageContext<'_, '_>) -> RuleEx
         } else {
             CoverageStatus::Partial
         },
-        maturity: "preview".into(),
+        maturity,
         enabled_source: reforge_schema::RuleActivation::Internal,
         observations: vec![CoverageObservation {
             name: entry.observation_source.metric_name().into(),
@@ -123,7 +124,7 @@ fn is_language_neutral(entry: &RuleSpec) -> bool {
 
 fn rule_supports_path(entry: &RuleSpec, path: &Path) -> bool {
     if entry.kind == Rule::CommentHygiene {
-        return crate::api::comments::supports_comments(path)
+        return crate::lang::comments::supported(path)
             && crate::lang::adapter_for_path(path).is_some();
     }
     if is_language_neutral(entry) {
@@ -147,7 +148,7 @@ fn observation_count(entry: &RuleSpec, context: &CoverageContext<'_, '_>) -> usi
             .input
             .parsed_sources
             .iter()
-            .filter(|parsed| crate::api::comments::supports_comments(&parsed.file.path))
+            .filter(|parsed| crate::lang::comments::supported(&parsed.file.path))
             .count(),
         Rule::AdapterFlowBypass => context.input.flow_analysis.protected_sources_evaluated,
         Rule::ExcessiveRelay | Rule::FlowFanOut => {

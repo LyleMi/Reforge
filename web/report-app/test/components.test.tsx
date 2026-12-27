@@ -1,18 +1,21 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { CoverageAlert } from "../src/coveragePanel";
-import { IssueDetail } from "../src/issueDetail";
-import { ReportErrorBoundary } from "../src/reportApp";
+import { CoverageAlert, CoveragePanel } from "../src/coveragePanel";
+import { IssueDetail, measurementExceedsThreshold } from "../src/issueDetail";
+import { ReportErrorBoundary, nextSelectionState } from "../src/reportApp";
 import type { Issue, Report } from "../src/reportTypes";
 
-const baseReport = (coverage: Report["coverage"]): Report => ({
-  schema_version: 27,
-  producer: { name: "reforge.analyze", version: "0.4.0" },
+const baseReport = (
+  coverage: Report["coverage"],
+  suppression: Report["suppression"] = { evidence_count: 0, by_rule: {} },
+): Report => ({
+  schema_version: 28,
+  producer: { name: "reforge.analyze", version: "0.5.0" },
   target: { root: "/work", workspace_identity: "rw5-test" },
   provenance: { identity_scheme: "reforge-identity-v7", scope_digest: "scope", analyses: {}, rules: {} },
   summary: { issue_count: 1, evidence_count: 1, scanned_files: 2 },
-  suppression: { evidence_count: 0, by_rule: {} },
+  suppression,
   coverage,
   issues: [],
 });
@@ -124,5 +127,56 @@ describe("report components", () => {
       </ReportErrorBoundary>,
     );
     expect(okHtml).toContain("healthy");
+  });
+
+  it("evaluates threshold direction cleanly for minimum-bound and maximum-bound metrics", () => {
+    expect(measurementExceedsThreshold({ name: "file.clustered_function_percent", value: 50, threshold: 50, unit: "percent" })).toBe(true);
+    expect(measurementExceedsThreshold({ name: "file.clustered_function_percent", value: 49, threshold: 50, unit: "percent" })).toBe(false);
+    expect(measurementExceedsThreshold({ name: "flow.relay_ratio_percent", value: 90, threshold: 90, unit: "percent" })).toBe(true);
+    expect(measurementExceedsThreshold({ name: "flow.relay_ratio_percent", value: 89, threshold: 90, unit: "percent" })).toBe(false);
+    expect(measurementExceedsThreshold({ name: "group.size", value: 3, threshold: 3, unit: "items" })).toBe(true);
+    expect(measurementExceedsThreshold({ name: "file.loc", value: 600, threshold: 600, unit: "lines" })).toBe(false);
+    expect(measurementExceedsThreshold({ name: "file.loc", value: 601, threshold: 600, unit: "lines" })).toBe(true);
+  });
+
+  it("renders unused_config_suppressions in CoverageAlert and CoveragePanel", () => {
+    const staleReport = baseReport(
+      { codebase: { status: "observed", scanned_files: 3 } },
+      {
+        evidence_count: 1,
+        by_rule: { "reforge.codebase.large_file": 1 },
+        unused_config_suppressions: ["reforge.codebase.dependency_hub @ src/legacy.rs"],
+      },
+    );
+    const alertHtml = renderToStaticMarkup(
+      <CoverageAlert report={staleReport} analyses={["codebase"]} locale="en" />,
+    );
+    expect(alertHtml).toContain("Unused config suppressions: 1");
+
+    const panelHtml = renderToStaticMarkup(
+      <CoveragePanel report={staleReport} analyses={["codebase"]} locale="en" />,
+    );
+    expect(panelHtml).toContain("Unused config suppressions (1)");
+    expect(panelHtml).toContain("reforge.codebase.dependency_hub @ src/legacy.rs");
+    expect(panelHtml).toContain("reforge.codebase.large_file");
+  });
+
+  it("preserves selection and URL hash across empty or transient filter states", () => {
+    const allIds = new Set(["ri7-a", "ri7-b"]);
+    expect(
+      nextSelectionState({ selectedId: "ri7-b", visibleIds: [], allIssueIds: allIds, filtersActive: true }),
+    ).toEqual({ activeId: "", nextSelectedId: "ri7-b", hashToSync: null });
+
+    expect(
+      nextSelectionState({ selectedId: "ri7-b", visibleIds: ["ri7-a"], allIssueIds: allIds, filtersActive: true }),
+    ).toEqual({ activeId: "ri7-a", nextSelectedId: "ri7-b", hashToSync: null });
+
+    expect(
+      nextSelectionState({ selectedId: "ri7-b", visibleIds: ["ri7-a", "ri7-b"], allIssueIds: allIds, filtersActive: false }),
+    ).toEqual({ activeId: "ri7-b", nextSelectedId: "ri7-b", hashToSync: "ri7-b" });
+
+    expect(
+      nextSelectionState({ selectedId: "not-a-real-issue", visibleIds: ["ri7-a", "ri7-b"], allIssueIds: allIds, filtersActive: false }),
+    ).toEqual({ activeId: "ri7-a", nextSelectedId: "ri7-a", hashToSync: "ri7-a" });
   });
 });

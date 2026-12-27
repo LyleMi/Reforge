@@ -1,17 +1,19 @@
+use crate::check::hints::CheckFinding;
+use crate::check::rules::CONFIG_TAMPERING_RULE;
 use crate::configuration::{
     default_config, effective_config_with_preset, preset_thresholds, value_at,
 };
 
 use super::super::{GuardAlert, guard_finding};
-use super::{ConfigDiff, find_line_number};
-use crate::check::rules::CONFIG_TAMPERING_RULE;
-use crate::check::hints::CheckFinding;
+use super::{ConfigDiff, find_line_number, preset_strictness_rank, str_at};
 
 struct ThresholdComparison<'a> {
     old_raw: &'a toml::Value,
     new_raw: &'a toml::Value,
     old_effective: &'a toml::Value,
     new_effective: &'a toml::Value,
+    preset_tightened: bool,
+    new_preset_similarity: f64,
 }
 
 pub(super) fn check_threshold_relaxations(diff: &ConfigDiff<'_>, out: &mut Vec<CheckFinding>) {
@@ -21,11 +23,18 @@ pub(super) fn check_threshold_relaxations(diff: &ConfigDiff<'_>, out: &mut Vec<C
     ) else {
         return;
     };
+    let old_preset = str_at(diff.old_toml, "codebase.preset").unwrap_or("balanced");
+    let new_preset = str_at(diff.new_toml, "codebase.preset").unwrap_or("balanced");
+    let preset_tightened = preset_strictness_rank(new_preset) > preset_strictness_rank(old_preset);
+    let new_preset_similarity = preset_thresholds(new_preset).function_similarity;
+
     let cmp = ThresholdComparison {
         old_raw: diff.old_toml,
         new_raw: diff.new_toml,
         old_effective: &old_effective,
         new_effective: &new_effective,
+        preset_tightened,
+        new_preset_similarity,
     };
 
     for &(full_key, _) in preset_thresholds("balanced").integers {
@@ -75,10 +84,15 @@ fn evaluate_threshold_key(
     ) else {
         return;
     };
-    let relaxed = if higher_is_relaxed {
-        new_val > old_val + 1e-12
+    let effective_old = if full_key == "codebase.function-similarity" && cmp.preset_tightened {
+        old_val.max(cmp.new_preset_similarity)
     } else {
-        new_val + 1e-12 < old_val
+        old_val
+    };
+    let relaxed = if higher_is_relaxed {
+        new_val > effective_old + 1e-12
+    } else {
+        new_val + 1e-12 < effective_old
     };
     if !relaxed {
         return;

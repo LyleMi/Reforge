@@ -145,6 +145,30 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), handler).serve_forever()
     & (Join-Path $repoRoot "scripts\install.ps1") -Version $releaseTag -BinDir $binDir -Agent agy
     if (-not (Test-Path (Join-Path $env:AGY_CONFIG_HOME "skills\reforge-analyze\SKILL.md"))) { throw "agy skill was not installed" }
 
+    # Default Antigravity global skill path when AGY_CONFIG_HOME is unset (~/.gemini/config)
+    $agyDefaultHome = Join-Path $testRoot "agy-default-home"
+    New-Item -ItemType Directory -Force -Path $agyDefaultHome | Out-Null
+    $psiAgy = New-Object System.Diagnostics.ProcessStartInfo
+    $psiAgy.FileName = (Get-Process -Id $PID).Path
+    $psiAgy.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $repoRoot 'scripts\install.ps1')`" -Version $releaseTag -BinDir `"$testRoot\agy-default-bin`" -Agent agy"
+    $psiAgy.UseShellExecute = $false
+    $psiAgy.RedirectStandardOutput = $true
+    $psiAgy.RedirectStandardError = $true
+    $psiAgy.EnvironmentVariables["USERPROFILE"] = $agyDefaultHome
+    $psiAgy.EnvironmentVariables["HOME"] = $agyDefaultHome
+    $psiAgy.EnvironmentVariables.Remove("AGY_CONFIG_HOME")
+    $psiAgy.EnvironmentVariables["REFORGE_RELEASE_BASE_URL"] = $env:REFORGE_RELEASE_BASE_URL
+    $psiAgy.EnvironmentVariables["REFORGE_LATEST_VERSION"] = $releaseTag
+    $psiAgy.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost"
+    $procAgy = [System.Diagnostics.Process]::Start($psiAgy)
+    $agyOut = $procAgy.StandardOutput.ReadToEndAsync()
+    $agyErr = $procAgy.StandardError.ReadToEndAsync()
+    $procAgy.WaitForExit()
+    if ($procAgy.ExitCode -ne 0) { throw "Default agy install failed: $($agyOut.Result) $($agyErr.Result)" }
+    if (-not (Test-Path (Join-Path $agyDefaultHome ".gemini\config\skills\reforge-analyze\SKILL.md"))) {
+        throw "Default agy global skill was not installed under ~/.gemini/config"
+    }
+
     & (Join-Path $repoRoot "scripts\install.ps1") -Version $releaseTag -BinDir $binDir -Agent dsh
     if (-not (Test-Path (Join-Path $env:DSH_HOME "skills\reforge-analyze\SKILL.md"))) { throw "dsh skill was not installed" }
 

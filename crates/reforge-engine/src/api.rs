@@ -8,6 +8,12 @@ use reforge_schema::{
     Subject, SuppressionSummary, Target,
 };
 
+mod presets;
+pub use presets::{
+    PresetDefaults, has_declared_architecture_contracts, ignored_relative_paths, is_test_path,
+    preset_defaults, profile_rules,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Analysis {
     Codebase,
@@ -39,11 +45,11 @@ pub struct Config {
     enabled: BTreeSet<Analysis>,
     scope: ScopeConfig,
     rules: RuleSelection,
-    source: toml::Value,
 }
 
 #[derive(Debug, Clone, Default)]
 struct RuleSelection {
+    profile: Option<String>,
     enabled: BTreeSet<String>,
     disabled: BTreeSet<String>,
     enforced: BTreeSet<String>,
@@ -69,7 +75,6 @@ enforce = []
 
 [codebase]
 preset = "balanced"
-churn = "auto"
 min-duplicate-file-lines = 20
 
 [dataflow.search]
@@ -117,7 +122,6 @@ min-modules = 3
             enabled,
             scope,
             rules,
-            source: value,
         })
     }
 
@@ -135,6 +139,28 @@ min-modules = 3
         }
         self.enabled = enabled;
         Ok(())
+    }
+
+    pub fn rule_profile(&self) -> Option<&str> {
+        self.rules.profile.as_deref()
+    }
+
+    pub fn disabled_rules(&self) -> &BTreeSet<String> {
+        &self.rules.disabled
+    }
+
+    pub fn enforced_rules(&self) -> &BTreeSet<String> {
+        &self.rules.enforced
+    }
+
+    /// Return every rule ID that will run after expanding `rules.profile`,
+    /// `rules.enable`, `rules.enforce`, wildcards, defaults, and `rules.disable`.
+    pub fn effective_enabled_rules(&self) -> BTreeSet<String> {
+        crate::detectors::manifest::rule_registry()
+            .iter()
+            .filter(|spec| self.rule_enabled(&spec.rule, spec.default_enabled))
+            .map(|spec| spec.rule.clone())
+            .collect()
     }
 
     pub fn apply_scope_overrides(
@@ -164,8 +190,13 @@ min-modules = 3
     }
 
     fn rule_enforced(&self, rule: &str) -> bool {
-        self.rules.enforced.contains(rule)
+        !self.rules.disabled.contains(rule) && self.rules.enforced.contains(rule)
     }
+}
+
+struct ParsedRuleList {
+    explicit: BTreeSet<String>,
+    expanded: BTreeSet<String>,
 }
 
 fn parse_rule_selection(value: &toml::Value) -> Result<RuleSelection> {
@@ -173,11 +204,27 @@ fn parse_rule_selection(value: &toml::Value) -> Result<RuleSelection> {
         .iter()
         .map(|entry| (entry.rule.as_str(), entry))
         .collect::<BTreeMap<_, _>>();
-    let enabled = parse_rule_set(value, "rules.enable", &registered)?;
-    let disabled = parse_rule_set(value, "rules.disable", &registered)?;
-    let enforced = parse_rule_set(value, "rules.enforce", &registered)?;
-    validate_disjoint_rule_sets(&enabled, &disabled, &enforced)?;
-    for rule in &enforced {
+    let profile = value_at(value, "rules.profile")
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let mut enabled = profile
+        .as_deref()
+        .and_then(profile_rules)
+        .unwrap_or_default()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+
+    let parsed_enable = parse_rule_list(value, "rules.enable", &registered, false)?;
+    let parsed_disable = parse_rule_list(value, "rules.disable", &registered, false)?;
+    let parsed_enforce = parse_rule_list(value, "rules.enforce", &registered, true)?;
+
+    validate_disjoint_rule_sets(
+        &parsed_enable.explicit,
+        &parsed_disable.explicit,
+        &parsed_enforce.explicit,
+    )?;
+
+    for rule in &parsed_enforce.explicit {
         let entry = registered
             .get(rule.as_str())
             .expect("enforced rule was validated against registry");
@@ -185,40 +232,93 @@ fn parse_rule_selection(value: &toml::Value) -> Result<RuleSelection> {
             bail!("rules.enforce only accepts stable rules; `{rule}` is preview");
         }
     }
+
+    enabled.extend(parsed_enable.expanded);
+    let disabled = parsed_disable.expanded;
+    let mut enforced = parsed_enforce.expanded;
+
+    // `disable` overrides rules introduced via `profile` or wildcards.
+    for rule in &disabled {
+        enabled.remove(rule);
+        enforced.remove(rule);
+    }
+    // `enforce` promotes rules introduced via `profile` or enable wildcards.
+    for rule in &enforced {
+        enabled.remove(rule);
+    }
+
     Ok(RuleSelection {
+        profile,
         enabled,
         disabled,
         enforced,
     })
 }
 
-fn parse_rule_set(
+fn parse_rule_list(
     value: &toml::Value,
     key: &str,
     registered: &BTreeMap<&str, &crate::model::RuleSpec>,
-) -> Result<BTreeSet<String>> {
+    stable_only_wildcards: bool,
+) -> Result<ParsedRuleList> {
     let Some(values) = value_at(value, key) else {
-        return Ok(BTreeSet::new());
+        return Ok(ParsedRuleList {
+            explicit: BTreeSet::new(),
+            expanded: BTreeSet::new(),
+        });
     };
     let values = values
         .as_array()
         .with_context(|| format!("{key} must be an array"))?;
-    let mut parsed = BTreeSet::new();
+    let mut seen_raw = BTreeSet::new();
+    let mut explicit = BTreeSet::new();
+    let mut expanded = BTreeSet::new();
     for (index, value) in values.iter().enumerate() {
         let rule = value
             .as_str()
             .with_context(|| format!("{key}[{index}] must be a string"))?;
+        if !seen_raw.insert(rule) {
+            bail!("duplicate rule `{rule}` in {key}");
+        }
+        if let Some(matched) = expand_rule_wildcard(rule, registered, stable_only_wildcards)? {
+            expanded.extend(matched);
+            continue;
+        }
         if !rule.starts_with("reforge.") || rule.matches('.').count() < 2 {
             bail!("{key}[{index}] must use a complete rule ID");
         }
         if !registered.contains_key(rule) {
             bail!("unknown rule `{rule}` in {key}");
         }
-        if !parsed.insert(rule.to_owned()) {
-            bail!("duplicate rule `{rule}` in {key}");
-        }
+        explicit.insert(rule.to_owned());
+        expanded.insert(rule.to_owned());
     }
-    Ok(parsed)
+    Ok(ParsedRuleList { explicit, expanded })
+}
+
+fn expand_rule_wildcard(
+    pattern: &str,
+    registered: &BTreeMap<&str, &crate::model::RuleSpec>,
+    stable_only: bool,
+) -> Result<Option<Vec<String>>> {
+    if !pattern.contains('*') {
+        return Ok(None);
+    }
+    let filter_analysis: Option<&str> = match pattern {
+        "reforge.*" => None,
+        "reforge.codebase.*" => Some(ANALYSIS_CODEBASE),
+        "reforge.dataflow.*" => Some(ANALYSIS_DATAFLOW),
+        _ => bail!(
+            "unsupported rule wildcard `{pattern}`; expected `reforge.*`, `reforge.codebase.*`, or `reforge.dataflow.*`"
+        ),
+    };
+    let matched = registered
+        .values()
+        .filter(|spec| filter_analysis.is_none_or(|analysis| spec.analysis == analysis))
+        .filter(|spec| !stable_only || spec.maturity == crate::model::RuleMaturity::Stable)
+        .map(|spec| spec.rule.clone())
+        .collect::<Vec<_>>();
+    Ok(Some(matched))
 }
 
 fn validate_disjoint_rule_sets(
@@ -239,6 +339,7 @@ fn validate_disjoint_rule_sets(
 }
 
 fn validate_public_values(value: &toml::Value) -> Result<()> {
+    validate_enum(value, "rules.profile", &["agent-guard", "starter", "full"])?;
     validate_enum(value, "codebase.preset", &["strict", "balanced", "relaxed"])?;
     validate_enum(value, "codebase.churn", &["auto", "on", "off"])?;
     for key in [
@@ -377,6 +478,7 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
         dataflow: options.config.enabled.contains(&Analysis::Dataflow),
         materialize_flow_ir: options.flow_ir_output.is_some(),
         collect_raw_metrics: options.metrics_output.is_some(),
+        parse_all_codebase: false,
         selected_rules: std::array::from_fn(|index| {
             let spec = crate::detectors::manifest::rule_registry()
                 .iter()
@@ -460,7 +562,7 @@ pub fn rules(analyses: &BTreeSet<Analysis>) -> Vec<serde_json::Value> {
 }
 
 struct RuleDefinition {
-    rule: String,
+    rule: &'static str,
     family: String,
     issue_family: IssueFamily,
 }
@@ -471,34 +573,10 @@ fn rule_definition(kind: Rule) -> RuleDefinition {
         .find(|entry| entry.kind == kind)
         .expect("every executable rule must have metadata");
     RuleDefinition {
-        rule: metadata.rule.clone(),
+        rule: kind.rule_id(),
         family: metadata.family.qualified(&metadata.analysis),
         issue_family: metadata.family,
     }
-}
-
-pub fn has_declared_architecture_contracts(value: &toml::Value) -> bool {
-    value
-        .get("architecture")
-        .cloned()
-        .and_then(|arch| {
-            arch.try_into::<crate::scan::config::ArchitectureConfig>()
-                .ok()
-        })
-        .is_some_and(|arch| !arch.is_empty())
-}
-
-pub fn ignored_relative_paths(patterns: &[String], paths: &[String]) -> Result<BTreeSet<String>> {
-    if patterns.is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let ignores = crate::scan::IgnorePaths::new(patterns)?;
-    let root = Path::new("");
-    Ok(paths
-        .iter()
-        .filter(|path| ignores.matches(Path::new(path.as_str()), root))
-        .cloned()
-        .collect())
 }
 
 #[cfg(test)]

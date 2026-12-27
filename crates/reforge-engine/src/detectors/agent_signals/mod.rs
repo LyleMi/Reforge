@@ -227,4 +227,81 @@ mod tests {
             "local variable named secret_exec in core/e.cpp must not trigger forbid_call: {msgs:#?}"
         );
     }
+
+    #[test]
+    fn ignored_input_handles_ts_destructuring_aliases_and_if_null_checks_without_function_loc() {
+        let root = Path::new(".");
+        let sources = vec![
+            SourceFile::new(
+                "routes/orders.ts",
+                r#"
+export interface CreateOrderRequest {
+  item_id: string;
+  quantity: number;
+  note: string;
+}
+router.post('/orders/destructured', async (req: Request, payload: CreateOrderRequest) => {
+  const { item_id, quantity } = payload;
+  return saveOrder(item_id, quantity);
+});
+router.post('/orders/rest', async (req: Request, payload: CreateOrderRequest) => {
+  const { item_id, ...rest } = payload;
+  return saveOrder(item_id, rest);
+});
+router.post('/orders/aliased', async (req: Request, payload: CreateOrderRequest) => {
+  const data = payload;
+  return saveOrder(data.item_id, data.quantity, data.note);
+});
+"#,
+            ),
+            SourceFile::new(
+                "routes/orders.py",
+                r#"
+class ProfileRequest(BaseModel):
+  email: str
+  nickname: str
+
+@router.post('/profile')
+def update_profile(payload: ProfileRequest):
+  if (payload == None):
+    return {}
+  return {'email': payload.email}
+"#,
+            ),
+        ];
+        let facts = extract_workspace_facts(root, &[], &sources);
+        let detections = scan_agent_signals(
+            root,
+            &sources,
+            &facts,
+            &ArchitectureConfig::default(),
+            |rule| rule == Rule::IgnoredBoundaryInput,
+        );
+
+        let msgs: Vec<&str> = detections.iter().map(|d| d.message.as_str()).collect();
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("/orders/destructured") && m.contains("ignores `note`")),
+            "TS destructuring should mark item_id/quantity used and only flag note: {msgs:#?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("/orders/rest")),
+            "TS rest destructuring (...rest) consumes whole payload: {msgs:#?}"
+        );
+        assert!(
+            !msgs.iter().any(|m| m.contains("/orders/aliased")),
+            "aliased variable should count field reads on alias: {msgs:#?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("update_profile") && m.contains("nickname")),
+            "if (payload == None) must not be misread as forwarding call arg: {msgs:#?}"
+        );
+        for det in &detections {
+            assert!(
+                det.metrics.is_empty(),
+                "IgnoredBoundaryInput must not emit undeclared metrics: {det:#?}"
+            );
+        }
+    }
 }
