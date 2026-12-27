@@ -1,12 +1,21 @@
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
-use super::FlowGraph;
+use super::super::model::FlowGraph;
+use super::{ImplContext, RustIndex};
 
 #[derive(Debug, Clone)]
 pub(super) struct FileModule {
     pub crate_key: String,
     pub symbol: String,
+}
+
+pub(super) struct ResolveContext<'a> {
+    pub crate_key: &'a str,
+    pub module: &'a str,
+    pub enclosing_impl: Option<&'a ImplContext>,
+    pub graph: &'a FlowGraph,
+    pub rust_index: &'a RustIndex,
 }
 
 pub(super) fn file_module(root: &Path, path: &Path) -> FileModule {
@@ -44,33 +53,120 @@ pub(super) fn file_module(root: &Path, path: &Path) -> FileModule {
 }
 
 pub(super) fn resolve_function(
+    ctx: &ResolveContext<'_>,
     raw: &str,
-    crate_key: &str,
-    module: &str,
-    graph: &FlowGraph,
+    expected_arity: usize,
 ) -> Option<(String, usize)> {
+    let candidates = collect_function_candidates(ctx, raw);
+    let mut resolved = candidates
+        .into_iter()
+        .filter_map(|candidate| resolve_candidate(&candidate, ctx.crate_key, ctx.graph))
+        .collect::<Vec<_>>();
+    resolved.sort_by_key(|(_, index)| *index);
+    resolved.dedup_by_key(|(_, index)| *index);
+    if resolved.len() == 1 {
+        return Some(resolved[0].clone());
+    }
+    if resolved.len() > 1 {
+        return None;
+    }
+    resolve_associated_fallback(ctx, raw, expected_arity)
+}
+
+fn collect_function_candidates(ctx: &ResolveContext<'_>, raw: &str) -> BTreeSet<String> {
     let mut candidates = BTreeSet::new();
-    if raw.contains("::") {
-        candidates.insert(canonical_path(raw, module));
-        if !raw.starts_with("crate::") && !raw.starts_with("self::") && !raw.starts_with("super::")
-        {
-            candidates.insert(format!("crate::{raw}"));
+    let module_key = resolution_key(ctx.crate_key, ctx.module);
+    let module_imports = ctx.graph.imports.get(&module_key);
+    let glob_modules = ctx.rust_index.glob_imports.get(&module_key);
+
+    if let Some(rest) = raw.strip_prefix("Self::") {
+        if let Some(impl_ctx) = ctx.enclosing_impl {
+            candidates.insert(format!("{}::{rest}", impl_ctx.prefix));
         }
+        return candidates;
+    }
+    if raw.contains("::") {
+        collect_qualified_candidates(ctx.module, raw, module_imports, glob_modules, &mut candidates);
+        return candidates;
+    }
+    candidates.insert(format!("{}::{raw}", ctx.module));
+    if let Some(target) = module_imports.and_then(|imports| imports.get(raw)) {
+        candidates.insert(target.clone());
+    }
+    for glob_module in glob_modules.into_iter().flatten() {
+        candidates.insert(format!("{glob_module}::{raw}"));
+    }
+    candidates
+}
+
+fn collect_qualified_candidates(
+    module: &str,
+    raw: &str,
+    module_imports: Option<&std::collections::BTreeMap<String, String>>,
+    glob_modules: Option<&Vec<String>>,
+    candidates: &mut BTreeSet<String>,
+) {
+    candidates.insert(canonical_path(raw, module));
+    if raw.starts_with("crate::") || raw.starts_with("self::") || raw.starts_with("super::") {
+        return;
+    }
+    candidates.insert(format!("crate::{raw}"));
+    if let Some((head, tail)) = raw.split_once("::")
+        && let Some(target) = module_imports.and_then(|imports| imports.get(head))
+    {
+        candidates.insert(format!("{target}::{tail}"));
+    }
+    for glob_module in glob_modules.into_iter().flatten() {
+        candidates.insert(format!("{glob_module}::{raw}"));
+    }
+}
+
+fn resolve_associated_fallback(
+    ctx: &ResolveContext<'_>,
+    raw: &str,
+    expected_arity: usize,
+) -> Option<(String, usize)> {
+    let (type_part, method_name) = raw.rsplit_once("::")?;
+    let short_type = if type_part == "Self" {
+        ctx.enclosing_impl.map(|impl_ctx| impl_ctx.short_type.as_str())?
     } else {
-        candidates.insert(format!("{module}::{raw}"));
-        if let Some(target) = graph
-            .imports
-            .get(module)
-            .and_then(|imports| imports.get(raw))
-        {
-            candidates.insert(target.clone());
+        type_part.rsplit("::").next()?
+    };
+    resolve_method(ctx, short_type, method_name, expected_arity)
+}
+
+pub(super) fn resolve_method(
+    ctx: &ResolveContext<'_>,
+    receiver_type: &str,
+    method_name: &str,
+    expected_arity: usize,
+) -> Option<(String, usize)> {
+    let key = (
+        ctx.crate_key.to_owned(),
+        receiver_type.to_owned(),
+        method_name.to_owned(),
+    );
+    for table in [
+        &ctx.rust_index.inherent_methods_by_type,
+        &ctx.rust_index.trait_methods_by_type,
+    ] {
+        let Some(indices) = table.get(&key) else {
+            continue;
+        };
+        let matching = indices
+            .iter()
+            .copied()
+            .filter(|&index| ctx.graph.functions[index].parameter_groups.len() == expected_arity)
+            .collect::<Vec<_>>();
+        if matching.len() == 1 {
+            let index = matching[0];
+            return Some((ctx.graph.functions[index].symbol.clone(), index));
+        }
+        if matching.len() > 1 {
+            return None;
         }
     }
-    let resolved = candidates
-        .into_iter()
-        .filter_map(|candidate| resolve_candidate(&candidate, crate_key, graph))
-        .collect::<Vec<_>>();
-    (resolved.len() == 1).then(|| resolved[0].clone())
+    None
 }
 
 fn resolve_candidate(
@@ -90,16 +186,36 @@ fn resolve_candidate(
         {
             return (indices.len() == 1).then_some((current, indices[0]));
         }
-        let (module, name) = current.rsplit_once("::")?;
-        current = graph
-            .imports
-            .get(&resolution_key(crate_key, module))?
-            .get(name)?
-            .clone();
+        current = expand_import_step(&current, crate_key, graph)?;
     }
 }
 
+fn expand_import_step(current: &str, crate_key: &str, graph: &FlowGraph) -> Option<String> {
+    let mut search_end = current.len();
+    while let Some(pos) = current[..search_end].rfind("::") {
+        let module = &current[..pos];
+        let remainder = &current[pos + 2..];
+        let (segment, suffix) = match remainder.split_once("::") {
+            Some((segment, suffix)) => (segment, Some(suffix)),
+            None => (remainder, None),
+        };
+        if let Some(target) = graph
+            .imports
+            .get(&resolution_key(crate_key, module))
+            .and_then(|imports| imports.get(segment))
+        {
+            return Some(match suffix {
+                Some(suffix) => format!("{target}::{suffix}"),
+                None => target.clone(),
+            });
+        }
+        search_end = pos;
+    }
+    None
+}
+
 pub(super) fn canonical_path(raw: &str, module: &str) -> String {
+    let raw = raw.strip_prefix("::").unwrap_or(raw);
     if raw == "crate" || raw.starts_with("crate::") {
         return raw.to_string();
     }

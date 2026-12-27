@@ -1,27 +1,90 @@
 use super::*;
 
-pub(super) struct FunctionIndexer<'a> {
+#[derive(Debug, Default)]
+pub(super) struct DynamicFunctionIndex {
+    by_lang_and_name: BTreeMap<(String, String), Vec<usize>>,
+    by_lang_module_and_name: BTreeMap<(String, String, String), Vec<usize>>,
+}
+
+impl DynamicFunctionIndex {
+    pub(super) fn register(
+        &mut self,
+        language: &str,
+        module: &str,
+        simple_name: &str,
+        function_index: usize,
+    ) {
+        self.by_lang_and_name
+            .entry((language.to_owned(), simple_name.to_owned()))
+            .or_default()
+            .push(function_index);
+        self.by_lang_module_and_name
+            .entry((
+                language.to_owned(),
+                module.to_owned(),
+                simple_name.to_owned(),
+            ))
+            .or_default()
+            .push(function_index);
+    }
+
+    pub(super) fn by_name(&self, language: &str, simple_name: &str) -> &[usize] {
+        self.by_lang_and_name
+            .get(&(language.to_owned(), simple_name.to_owned()))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(super) fn by_module_and_name(
+        &self,
+        language: &str,
+        module: &str,
+        simple_name: &str,
+    ) -> &[usize] {
+        self.by_lang_module_and_name
+            .get(&(
+                language.to_owned(),
+                module.to_owned(),
+                simple_name.to_owned(),
+            ))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+pub(super) struct IndexTarget<'a> {
+    pub graph: &'a mut FlowGraph,
+    pub indexed: &'a mut Vec<IndexedFunction>,
+    pub lookup: &'a mut DynamicFunctionIndex,
+}
+
+struct ParameterIdentity<'a> {
+    module: &'a str,
+    symbol: &'a str,
+    id_prefix: &'a str,
+}
+
+pub(super) struct FunctionIndexer<'a, 'b> {
     root: &'a Path,
     file_index: usize,
     file: &'a ParsedSourceFile,
-    graph: &'a mut FlowGraph,
-    indexed: &'a mut Vec<IndexedFunction>,
+    target: &'b mut IndexTarget<'a>,
+    symbol_counts: BTreeMap<String, usize>,
 }
 
-impl<'a> FunctionIndexer<'a> {
+impl<'a, 'b> FunctionIndexer<'a, 'b> {
     pub(super) fn new(
         root: &'a Path,
         file_index: usize,
         file: &'a ParsedSourceFile,
-        graph: &'a mut FlowGraph,
-        indexed: &'a mut Vec<IndexedFunction>,
+        target: &'b mut IndexTarget<'a>,
     ) -> Self {
         Self {
             root,
             file_index,
             file,
-            graph,
-            indexed,
+            target,
+            symbol_counts: BTreeMap::new(),
         }
     }
 
@@ -38,22 +101,34 @@ impl<'a> FunctionIndexer<'a> {
                 |owner| {
                     format!(
                         "{}::{}",
-                        self.graph.functions[owner]
+                        self.target.graph.functions[owner]
                             .symbol
                             .split_once("::")
                             .map(|(_, name)| name)
-                            .unwrap_or(&self.graph.functions[owner].symbol),
+                            .unwrap_or(&self.target.graph.functions[owner].symbol),
                         parts.name
                     )
                 },
             );
             let symbol = format!("{language}:{module}::{qualified_name}");
+            let occurrence = self.symbol_counts.entry(symbol.clone()).or_insert(0);
+            let id_prefix = if *occurrence == 0 {
+                symbol.clone()
+            } else {
+                format!("{symbol}#{}", *occurrence)
+            };
+            *occurrence += 1;
+            let identity = ParameterIdentity {
+                module: &module,
+                symbol: &symbol,
+                id_prefix: &id_prefix,
+            };
             let parameters =
-                index_parameters(self.file, parts.parameters, &module, &symbol, self.graph);
+                index_parameters(self.file, parts.parameters, &identity, self.target.graph);
             let return_node = add_location(
-                self.graph,
+                self.target.graph,
                 FlowLocation {
-                    id: format!("flow:{language}:{module}:{symbol}:return"),
+                    id: format!("flow:{language}:{module}:{id_prefix}:return"),
                     kind: FlowNodeKind::Return,
                     language: language.into(),
                     path: self.file.file.display_path.clone(),
@@ -63,13 +138,13 @@ impl<'a> FunctionIndexer<'a> {
                     name: "return".into(),
                 },
             );
-            let function_index = self.graph.functions.len();
-            self.graph.functions.push(FunctionRecord {
+            let function_index = self.target.graph.functions.len();
+            self.target.graph.functions.push(FunctionRecord {
                 symbol,
                 public: owner.is_none() && parts.public,
                 owner,
                 crate_key: language.into(),
-                module,
+                module: module.clone(),
                 start_byte: node.start_byte(),
                 end_byte: node.end_byte(),
                 parameter_nodes: parameters.clone(),
@@ -77,11 +152,19 @@ impl<'a> FunctionIndexer<'a> {
                 parameter_groups_exact: vec![true; parameters.len()],
                 return_node,
             });
-            self.indexed.push(IndexedFunction {
+            self.target
+                .lookup
+                .register(language, &module, &parts.name, function_index);
+            self.target.indexed.push(IndexedFunction {
                 file_index: self.file_index,
                 function_index,
+                id_prefix,
                 node_start: node.start_byte(),
+                node_end: node.end_byte(),
+                node_kind: node.kind().to_owned(),
                 body_start: parts.body.start_byte(),
+                body_end: parts.body.end_byte(),
+                body_kind: parts.body.kind().to_owned(),
             });
             self.index_children(parts.body, Some(function_index));
             return;
@@ -168,8 +251,7 @@ fn has_export_ancestor(mut node: Node<'_>) -> bool {
 fn index_parameters(
     file: &ParsedSourceFile,
     parameters: Node<'_>,
-    module: &str,
-    symbol: &str,
+    identity: &ParameterIdentity<'_>,
     graph: &mut FlowGraph,
 ) -> Vec<NodeId> {
     let mut names = Vec::new();
@@ -181,13 +263,18 @@ fn index_parameters(
             add_location(
                 graph,
                 FlowLocation {
-                    id: format!("flow:{}:{module}:{symbol}:param-{ordinal}", language(file)),
+                    id: format!(
+                        "flow:{}:{}:{}:param-{ordinal}",
+                        language(file),
+                        identity.module,
+                        identity.id_prefix
+                    ),
                     kind: FlowNodeKind::Parameter,
                     language: language(file).into(),
                     path: file.file.display_path.clone(),
                     line,
-                    function: symbol.into(),
-                    module: module.into(),
+                    function: identity.symbol.into(),
+                    module: identity.module.into(),
                     name,
                 },
             )
@@ -202,7 +289,7 @@ fn collect_parameter_names(
 ) {
     if matches!(
         node.kind(),
-        "identifier" | "shorthand_property_identifier_pattern"
+        NODE_IDENTIFIER | "shorthand_property_identifier_pattern"
     ) {
         if let Some(name) = node_text(node, file) {
             output.push((name, node.start_position().row + 1));

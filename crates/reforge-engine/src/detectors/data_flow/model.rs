@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::model::{
@@ -44,6 +44,16 @@ pub(super) struct FunctionRecord {
     pub return_node: NodeId,
 }
 
+pub(super) struct WitnessInput<'a> {
+    pub policy: String,
+    pub source: NodeId,
+    pub sink: NodeId,
+    pub edges: &'a [usize],
+    pub conforming_path: Option<Vec<RelatedLocation>>,
+    pub truncated: bool,
+    pub limitations: Vec<String>,
+}
+
 pub(super) struct FlowDetection {
     pub rule: Rule,
     pub source: NodeId,
@@ -62,6 +72,8 @@ pub(super) struct FlowGraph {
     pub imports: BTreeMap<String, BTreeMap<String, String>>,
     pub unresolved_reasons: BTreeMap<String, usize>,
     pub unresolved_by_language: BTreeMap<String, usize>,
+    pub unresolved_by_function: BTreeMap<String, usize>,
+    pub unresolved_by_module: BTreeMap<(String, String), usize>,
 }
 
 impl FlowGraph {
@@ -71,6 +83,67 @@ impl FlowGraph {
             .unresolved_by_language
             .entry(language.to_owned())
             .or_insert(0) += 1;
+    }
+
+    pub fn unresolved_in_function(
+        &mut self,
+        language: &str,
+        function: &str,
+        reason: impl Into<String>,
+    ) {
+        self.unresolved(language, reason);
+        *self
+            .unresolved_by_function
+            .entry(function.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    pub fn unresolved_in_module(
+        &mut self,
+        language: &str,
+        module: &str,
+        reason: impl Into<String>,
+    ) {
+        self.unresolved(language, reason);
+        *self
+            .unresolved_by_module
+            .entry((language.to_owned(), module.to_owned()))
+            .or_insert(0) += 1;
+    }
+
+    pub fn unresolved_edges_for_source(
+        &self,
+        source: NodeId,
+        outgoing: &BTreeMap<NodeId, Vec<usize>>,
+    ) -> usize {
+        let mut visited = BTreeSet::from([source]);
+        let mut queue = VecDeque::from([source]);
+        let mut functions = BTreeSet::new();
+        let mut modules = BTreeSet::new();
+        while let Some(node_id) = queue.pop_front() {
+            let node = &self.nodes[node_id];
+            functions.insert(node.function.as_str());
+            modules.insert((node.language.as_str(), node.module.as_str()));
+            for &edge_index in outgoing.get(&node_id).into_iter().flatten() {
+                let next = self.edges[edge_index].to;
+                if visited.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        let fn_count: usize = functions
+            .into_iter()
+            .filter_map(|function| self.unresolved_by_function.get(function).copied())
+            .sum();
+        let mod_count: usize = modules
+            .into_iter()
+            .filter_map(|(language, module)| {
+                self.unresolved_by_module
+                    .get(&(language.to_owned(), module.to_owned()))
+                    .copied()
+            })
+            .sum();
+        fn_count + mod_count
     }
 
     pub fn add_edge(&mut self, edge: FlowEdge) {
@@ -157,28 +230,40 @@ impl FlowGraph {
         outgoing
     }
 
-    pub fn exact_witness(
-        &self,
-        policy: String,
-        source: NodeId,
-        sink: NodeId,
-        edges: &[usize],
-        conforming_path: Option<Vec<RelatedLocation>>,
-    ) -> FlowWitness {
-        let function_hops = self.function_hops(edges);
+    pub fn path_resolution(&self, edges: &[usize]) -> FlowResolution {
+        let mut resolution = FlowResolution::Exact;
+        for &index in edges {
+            resolution = match (resolution, self.edges[index].resolution) {
+                (FlowResolution::Unsupported, _) | (_, FlowResolution::Unsupported) => {
+                    FlowResolution::Unsupported
+                }
+                (FlowResolution::Unresolved, _) | (_, FlowResolution::Unresolved) => {
+                    FlowResolution::Unresolved
+                }
+                (FlowResolution::Modeled, _) | (_, FlowResolution::Modeled) => {
+                    FlowResolution::Modeled
+                }
+                (FlowResolution::Exact, FlowResolution::Exact) => FlowResolution::Exact,
+            };
+        }
+        resolution
+    }
+
+    pub fn build_witness(&self, input: WitnessInput<'_>) -> FlowWitness {
+        let function_hops = self.function_hops(input.edges);
         FlowWitness {
-            policy,
-            source: self.nodes[source].clone(),
-            ordered_steps: self.witness_steps(edges),
-            sink: self.nodes[sink].clone(),
-            module_hops: self.module_hops(edges),
+            policy: input.policy,
+            source: self.nodes[input.source].clone(),
+            ordered_steps: self.witness_steps(input.edges),
+            sink: self.nodes[input.sink].clone(),
+            module_hops: self.module_hops(input.edges),
             function_hops,
             call_edges: function_hops,
-            path_steps: edges.len(),
-            truncated: false,
-            resolution: FlowResolution::Exact,
-            limitations: Vec::new(),
-            conforming_path,
+            path_steps: input.edges.len(),
+            truncated: input.truncated,
+            resolution: self.path_resolution(input.edges),
+            limitations: input.limitations,
+            conforming_path: input.conforming_path,
         }
     }
 

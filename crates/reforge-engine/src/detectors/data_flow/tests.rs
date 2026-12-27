@@ -5,7 +5,7 @@ use crate::detectors::similarity::{SourceFile, parse_source_file};
 use crate::model::{FlowEdgeKind, Rule};
 use crate::scan::config::{DataFlowBoundaryConfig, DataFlowConfig, DataFlowSinkConfig};
 
-use super::scan_data_flow;
+use super::{scan_data_flow, scan_data_flow_with_ir};
 
 const PROJECT_ROOT: &str = "/project";
 const ACCEPTING_SINK: &str = "pub fn send(value: String) { let _accepted = value; }";
