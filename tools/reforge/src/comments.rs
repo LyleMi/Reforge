@@ -266,7 +266,7 @@ fn write_output(path: Option<&Path>, text: &str, source: &Path) -> Result<()> {
             })?;
         file.write_all(text.as_bytes())?;
     } else {
-        std::io::stdout().lock().write_all(text.as_bytes())?;
+        super::write_stdout_bytes(text.as_bytes())?;
     }
     Ok(())
 }

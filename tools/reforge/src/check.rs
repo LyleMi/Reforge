@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::{Result, bail};
@@ -7,7 +7,7 @@ use reforge_engine::api::{self, AnalyzeOptions};
 use reforge_schema::Report;
 
 use super::{
-    AnalysisArg, ScopeArgs, apply_override, attach_baseline, load_config, validate_config,
+    AnalysisArg, ScopeArgs, apply_override, attach_loaded_baseline, load_config, validate_config,
     write_text_output,
 };
 
@@ -121,38 +121,81 @@ pub(super) fn run(command: CheckCommand) -> Result<()> {
         command.staged,
         &command.files,
     )?;
-    let config_value = prepare_check_config(&command)?;
+    let (config_path, config_value) = prepare_check_config(&command)?;
+    let loaded_baseline = command
+        .baseline
+        .as_deref()
+        .map(reforge_output::load_report)
+        .transpose()?;
 
-    if scope.is_empty() {
-        if let Some(path) = command.baseline.as_deref() {
-            reforge_output::load_report(path)?;
-        }
-        let output = hints::CheckOutput {
-            status: "pass",
-            scope: scope.source_label,
-            changed_files: Vec::new(),
-            finding_count: 0,
-            skipped_preexisting: 0,
-            unknown_baseline: Vec::new(),
-            findings: Vec::new(),
-        };
-        return emit_output(&command, &output);
+    let output = if scope.is_empty() && loaded_baseline.is_none() {
+        run_empty_scope_check(&command, config_path.as_deref(), &config_value, scope)
+    } else {
+        run_analyzed_check(
+            &command,
+            config_path.as_deref(),
+            &config_value,
+            scope,
+            loaded_baseline,
+        )?
+    };
+    finalize_check_output(&command, &output)
+}
+
+fn run_empty_scope_check(
+    command: &CheckCommand,
+    config_path: Option<&std::path::Path>,
+    config_value: &toml::Value,
+    scope: git_diff::DiffScope,
+) -> hints::CheckOutput {
+    let config_findings = guards::evaluate_config_guard_only(&guards::GuardContext {
+        root: &command.scope.path,
+        config_path,
+        config: config_value,
+        scope: &scope,
+        selected_rules: &command.rules,
+        cli_ignore_paths: &command.scope.ignore_paths,
+        allow_config_changes: command.allow_config_changes,
+    });
+    hints::CheckOutput {
+        status: if config_findings.is_empty() {
+            "pass"
+        } else {
+            "fail"
+        },
+        scope: scope.source_label,
+        changed_files: Vec::new(),
+        finding_count: config_findings.len(),
+        skipped_preexisting: 0,
+        unknown_baseline: Vec::new(),
+        coverage: BTreeMap::new(),
+        provenance: None,
+        suppression: None,
+        findings: config_findings,
     }
+}
 
-    let mut report = execute_check_analysis(&command, &config_value)?;
-    let baseline = attach_baseline(&mut report, command.baseline.as_deref())?;
+fn run_analyzed_check(
+    command: &CheckCommand,
+    config_path: Option<&std::path::Path>,
+    config_value: &toml::Value,
+    scope: git_diff::DiffScope,
+    loaded_baseline: Option<Report>,
+) -> Result<hints::CheckOutput> {
+    let mut report = execute_check_analysis(command, config_value)?;
+    let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
     let filtered = filter::filter_report(&report, &scope, baseline.as_ref());
     let mut findings = hints::build_findings(&filtered.matched, &scope);
     findings.extend(ratchets::evaluate_surface_ratchets(
-        &config_value,
+        config_value,
         &scope,
         &command.rules,
         &command.scope.ignore_paths,
     )?);
     findings.extend(guards::evaluate_diff_guards(&guards::GuardContext {
         root: &command.scope.path,
-        config_path: command.scope.config.as_deref(),
-        config: &config_value,
+        config_path,
+        config: config_value,
         scope: &scope,
         selected_rules: &command.rules,
         cli_ignore_paths: &command.scope.ignore_paths,
@@ -165,22 +208,29 @@ pub(super) fn run(command: CheckCommand) -> Result<()> {
             &command.rules,
         ));
     }
+    let (coverage, provenance, suppression) = hints::summarize_report_metadata(&report);
     let finding_count = findings.len();
-    let unknown_count = filtered.unknown_baseline.len();
-    let failed = finding_count > 0 || unknown_count > 0;
-
+    let failed = finding_count > 0 || !filtered.unknown_baseline.is_empty();
     let changed_files = scope.changed_paths();
-    let output = hints::CheckOutput {
+    Ok(hints::CheckOutput {
         status: if failed { "fail" } else { "pass" },
         scope: scope.source_label,
         changed_files,
         finding_count,
         skipped_preexisting: filtered.skipped_preexisting,
         unknown_baseline: filtered.unknown_baseline,
+        coverage,
+        provenance: Some(provenance),
+        suppression: Some(suppression),
         findings,
-    };
-    emit_output(&command, &output)?;
+    })
+}
 
+fn finalize_check_output(command: &CheckCommand, output: &hints::CheckOutput) -> Result<()> {
+    emit_output(command, output)?;
+    let finding_count = output.finding_count;
+    let unknown_count = output.unknown_baseline.len();
+    let failed = finding_count > 0 || unknown_count > 0;
     if failed && !command.advisory {
         if unknown_count > 0 {
             bail!(
@@ -192,13 +242,13 @@ pub(super) fn run(command: CheckCommand) -> Result<()> {
     Ok(())
 }
 
-fn prepare_check_config(command: &CheckCommand) -> Result<toml::Value> {
+fn prepare_check_config(command: &CheckCommand) -> Result<(Option<PathBuf>, toml::Value)> {
     let (config_path, mut config_value) =
         load_config(command.scope.config.as_deref(), &command.scope.path)?;
-    if command.baseline.is_none() && command.rules.is_empty() {
+    if command.rules.is_empty() {
         if config_path.is_none() {
             apply_default_check_rules(&mut config_value);
-        } else {
+        } else if command.baseline.is_none() {
             maybe_enable_architecture_contract(&mut config_value);
         }
     }
@@ -216,7 +266,7 @@ fn prepare_check_config(command: &CheckCommand) -> Result<toml::Value> {
         apply_override(&mut config_value, value)?;
     }
     validate_config(&config_value)?;
-    Ok(config_value)
+    Ok((config_path, config_value))
 }
 
 fn maybe_enable_architecture_contract(config: &mut toml::Value) {

@@ -1,34 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use reforge_schema::{Issue, Location, Measurement, Subject};
+use reforge_schema::{Evidence, Issue, Location, Measurement, Subject, SuppressionSummary};
 use serde::Serialize;
 
 use super::SHARED_REUSE_RULES;
 use super::git_diff::{DiffScope, normalize_rel_path};
 
+mod actions;
+mod render;
+use actions::{build_action_hint, rank_reuse_candidates};
+pub(super) use render::{
+    CheckCoverageSummary, CheckProvenanceSummary, render_human, summarize_report_metadata,
+};
+
 const EXTRA_REUSE_HINT_RULES: &[&str] = &[
     "reforge.codebase.repeated_error_pattern",
     "reforge.codebase.repeated_literal",
-];
-
-const SHARED_PATH_TOKENS: &[&str] = &[
-    "shared", "common", "core", "lib", "domain", "service", "services", "adapter", "adapters",
-    "boundary", "gateway", "internal", "kernel", "base",
-];
-
-const PERIPHERAL_PATH_TOKENS: &[&str] = &[
-    "legacy",
-    "compat",
-    "tmp",
-    "temp",
-    "deprecated",
-    "old",
-    "scripts",
-    "forms",
-    "routes",
-    "handlers",
-    "views",
-    "pages",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -56,6 +43,8 @@ impl CheckLocation {
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct CheckFinding {
     pub(super) issue_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) evidence_id: Option<String>,
     pub(super) rule: String,
     pub(super) family: String,
     pub(super) title: String,
@@ -85,6 +74,7 @@ impl CheckFinding {
     pub(super) fn local(spec: LocalFinding<'_>) -> Self {
         Self {
             issue_id: format!("{}:{}:{}:{}", spec.prefix, spec.kind, spec.path, spec.line),
+            evidence_id: None,
             rule: spec.rule.to_string(),
             family: spec.family.to_string(),
             title: format!("{}: {}", spec.title_prefix, spec.kind),
@@ -117,29 +107,42 @@ pub(super) struct CheckOutput {
     pub(super) skipped_preexisting: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) unknown_baseline: Vec<UnknownBaselineEntry>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) coverage: BTreeMap<String, CheckCoverageSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) provenance: Option<CheckProvenanceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) suppression: Option<SuppressionSummary>,
     pub(super) findings: Vec<CheckFinding>,
 }
 
 pub(super) fn build_findings(issues: &[&Issue], scope: &DiffScope) -> Vec<CheckFinding> {
-    issues
-        .iter()
-        .map(|issue| build_finding(issue, scope))
-        .collect()
+    let mut findings = Vec::new();
+    for issue in issues {
+        if issue.evidence.is_empty() {
+            findings.push(build_finding(issue, None, scope));
+        } else {
+            for evidence in &issue.evidence {
+                findings.push(build_finding(issue, Some(evidence), scope));
+            }
+        }
+    }
+    findings
 }
 
-fn build_finding(issue: &Issue, scope: &DiffScope) -> CheckFinding {
-    let primary = issue.evidence.first();
-    let rule = primary
+fn build_finding(issue: &Issue, evidence: Option<&Evidence>, scope: &DiffScope) -> CheckFinding {
+    let rule = evidence
         .map(|ev| ev.rule.clone())
         .unwrap_or_else(|| issue.family.clone());
-    let message = primary
+    let message = evidence
         .map(|ev| ev.message.clone())
         .unwrap_or_else(|| issue.title.clone());
-    let measurements = primary
+    let measurements = evidence
         .map(|ev| ev.measurements.clone())
         .unwrap_or_default();
+    let evidence_id = evidence.map(|ev| ev.id.clone());
 
-    let all_locations = collect_locations(issue);
+    let all_locations = collect_locations(issue, evidence);
     let mut changed_locations = Vec::new();
     let mut existing_locations = Vec::new();
     for loc in all_locations {
@@ -171,6 +174,7 @@ fn build_finding(issue: &Issue, scope: &DiffScope) -> CheckFinding {
 
     CheckFinding {
         issue_id: issue.id.clone(),
+        evidence_id,
         rule,
         family: issue.family.clone(),
         title: issue.title.clone(),
@@ -183,41 +187,15 @@ fn build_finding(issue: &Issue, scope: &DiffScope) -> CheckFinding {
     }
 }
 
-fn collect_locations(issue: &Issue) -> Vec<CheckLocation> {
+fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<CheckLocation> {
     let mut index = BTreeMap::<(String, Option<usize>), usize>::new();
     let mut out = Vec::new();
 
-    for evidence in &issue.evidence {
-        for location in &evidence.locations {
-            push_unique_location(&mut index, &mut out, from_schema_location(location));
-        }
-        if let Some(witness) = &evidence.witness {
-            for (path, line, symbol) in std::iter::once((
-                &witness.source.path,
-                witness.source.line,
-                &witness.source.symbol,
-            ))
-            .chain(
-                witness
-                    .ordered_steps
-                    .iter()
-                    .map(|step| (&step.path, step.line, &step.symbol)),
-            )
-            .chain(std::iter::once((
-                &witness.sink.path,
-                witness.sink.line,
-                &witness.sink.symbol,
-            ))) {
-                push_unique_location(
-                    &mut index,
-                    &mut out,
-                    CheckLocation {
-                        path: normalize_rel_path(path),
-                        line,
-                        symbol: Some(symbol.clone()),
-                    },
-                );
-            }
+    if let Some(ev) = evidence {
+        append_evidence_locations(ev, &mut index, &mut out);
+    } else {
+        for ev in &issue.evidence {
+            append_evidence_locations(ev, &mut index, &mut out);
         }
     }
 
@@ -240,6 +218,44 @@ fn collect_locations(issue: &Issue) -> Vec<CheckLocation> {
         }
     }
     out
+}
+
+fn append_evidence_locations(
+    evidence: &Evidence,
+    index: &mut BTreeMap<(String, Option<usize>), usize>,
+    out: &mut Vec<CheckLocation>,
+) {
+    for location in &evidence.locations {
+        push_unique_location(index, out, from_schema_location(location));
+    }
+    if let Some(witness) = &evidence.witness {
+        for (path, line, symbol) in std::iter::once((
+            &witness.source.path,
+            witness.source.line,
+            &witness.source.symbol,
+        ))
+        .chain(
+            witness
+                .ordered_steps
+                .iter()
+                .map(|step| (&step.path, step.line, &step.symbol)),
+        )
+        .chain(std::iter::once((
+            &witness.sink.path,
+            witness.sink.line,
+            &witness.sink.symbol,
+        ))) {
+            push_unique_location(
+                index,
+                out,
+                CheckLocation {
+                    path: normalize_rel_path(path),
+                    line,
+                    symbol: Some(symbol.clone()),
+                },
+            );
+        }
+    }
 }
 
 fn push_unique_location(
@@ -266,237 +282,12 @@ fn from_schema_location(location: &Location) -> CheckLocation {
     }
 }
 
-fn rank_reuse_candidates(mut locations: Vec<CheckLocation>) -> Vec<CheckLocation> {
-    locations.sort_by(|left, right| {
-        canonical_path_priority(&left.path)
-            .cmp(&canonical_path_priority(&right.path))
-            .then_with(|| left.path.cmp(&right.path))
-            .then_with(|| left.line.cmp(&right.line))
-    });
-    locations
-}
-
-fn canonical_path_priority(path: &str) -> u8 {
-    let lower = path.to_ascii_lowercase();
-    let segments = lower
-        .split(['/', '\\', '.', '-', '_'])
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    if segments
-        .iter()
-        .any(|part| PERIPHERAL_PATH_TOKENS.contains(part))
-    {
-        return 2;
-    }
-    if segments
-        .iter()
-        .any(|part| SHARED_PATH_TOKENS.contains(part))
-    {
-        return 0;
-    }
-    1
-}
-
-fn build_action_hint(
-    rule: &str,
-    issue: &Issue,
-    scope: &DiffScope,
-    changed_locations: &[CheckLocation],
-    reuse_candidates: &[CheckLocation],
-) -> String {
-    let changed_summary = changed_locations
-        .first()
-        .map(CheckLocation::display)
-        .unwrap_or_else(|| issue.subject.display_name());
-
-    if let Some(hint) = bypass_hint(rule, &changed_summary, reuse_candidates) {
-        return hint;
-    }
-    if rule == "reforge.codebase.split_resource_ownership"
-        && let Some(owner) = reuse_candidates.first()
-    {
-        return format!(
-            "Route resource access in {changed_summary} through primary owner {} instead of reading/writing directly.",
-            owner.display()
-        );
-    }
-    if rule == "reforge.codebase.vocabulary_drift"
-        && let Some(ssot) = reuse_candidates.first()
-    {
-        return format!(
-            "Import shared vocabulary from {} instead of re-declaring overlapping tokens in {changed_summary}.",
-            ssot.display()
-        );
-    }
-    if let Some(candidate) = reuse_candidates.first() {
-        return format!(
-            "Reuse existing {} instead of duplicating logic in {changed_summary}; do not dodge detection by renaming symbols.",
-            candidate.display()
-        );
-    }
-    if rule == "reforge.codebase.dependency_cycle" {
-        return cycle_hint(changed_locations);
-    }
-    if let Some(hint) = file_growth_hint(rule, scope, changed_locations) {
-        return hint;
-    }
-    if let Some(hint) = anti_pattern_hint(rule, &changed_summary) {
-        return hint;
-    }
-    issue.guidance.clone()
-}
-
-fn bypass_hint(
-    rule: &str,
-    changed_summary: &str,
-    reuse_candidates: &[CheckLocation],
-) -> Option<String> {
-    if !matches!(
-        rule,
-        "reforge.codebase.adapter_boundary_bypass" | "reforge.dataflow.adapter_flow_bypass"
-    ) {
-        return None;
-    }
-    Some(match reuse_candidates.first() {
-        Some(boundary) => format!(
-            "Route access in {changed_summary} through existing boundary {} instead of bypassing it.",
-            boundary.display()
-        ),
-        None => format!(
-            "Route direct access in {changed_summary} through the repository boundary/adapter."
-        ),
-    })
-}
-
-fn cycle_hint(changed_locations: &[CheckLocation]) -> String {
-    let changed_paths = changed_locations
-        .iter()
-        .map(|loc| loc.path.as_str())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
-        "Break dependency cycle involving {changed_paths}; move the shared dependency down one layer."
-    )
-}
-
-fn file_growth_hint(
-    rule: &str,
-    scope: &DiffScope,
-    changed_locations: &[CheckLocation],
-) -> Option<String> {
-    if !super::FILE_GROWTH_RULES.contains(&rule) {
-        return None;
-    }
-    let loc = changed_locations.first()?;
-    let changed = scope.get(&loc.path)?;
-    if changed.is_new {
-        return Some(format!(
-            "New file {} already exceeds threshold; split cohesive modules before committing instead of compressing formatting or moving code into test/generic buckets.",
-            loc.path
-        ));
-    }
-    if changed.net_lines > 0 {
-        return Some(format!(
-            "{} grew by +{} lines while over threshold; extract a cohesive module or shrink it instead of appending or line-golfing.",
-            loc.path, changed.net_lines
-        ));
-    }
-    None
-}
-
-fn anti_pattern_hint(rule: &str, changed_summary: &str) -> Option<String> {
-    let hint = match rule {
-        "reforge.codebase.long_function" => format!(
-            "Split {changed_summary} along cohesive responsibilities; do not line-golf multiple statements onto one line or extract single-caller pass-through wrappers."
-        ),
-        "reforge.codebase.complex_function" => format!(
-            "Simplify control flow in {changed_summary} using named domain predicates or lookup tables; do not delete validation checks or swallow errors."
-        ),
-        "reforge.codebase.anti_gaming" => format!(
-            "Address the underlying readability or error-handling issue at {changed_summary} directly instead of using bare waivers, empty catches, line-golfing, or fragmented helpers."
-        ),
-        "reforge.codebase.repeated_literal" => format!(
-            "Give repeated domain literals around {changed_summary} one named constant owner; do not obfuscate strings via concatenation or weaken test assertions."
-        ),
-        _ => return None,
-    };
-    Some(hint)
-}
-
-pub(super) fn render_human(output: &CheckOutput) -> String {
-    let mut lines = Vec::new();
-    if output.findings.is_empty() && output.unknown_baseline.is_empty() {
-        lines.push(format!(
-            "reforge check: PASS ({} changed file(s), 0 findings, {} preexisting skipped)",
-            output.changed_files.len(),
-            output.skipped_preexisting
-        ));
-        return lines.join("\n");
-    }
-
-    lines.push(format!(
-        "reforge check: FAIL ({} finding(s) across {} changed file(s); {} preexisting skipped{})",
-        output.finding_count,
-        output.changed_files.len(),
-        output.skipped_preexisting,
-        if output.unknown_baseline.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "; {} unknown baseline state(s)",
-                output.unknown_baseline.len()
-            )
-        }
-    ));
-    if !output.unknown_baseline.is_empty() {
-        lines.push(String::new());
-        lines.push("Baseline comparison unknown (fail-closed):".to_string());
-        for entry in &output.unknown_baseline {
-            lines.push(format!("  - {} ({})", entry.issue_id, entry.reason));
-        }
-    }
-    for (index, finding) in output.findings.iter().enumerate() {
-        lines.push(String::new());
-        lines.push(format!(
-            "{}. [{}] {}",
-            index + 1,
-            finding.rule,
-            finding.title
-        ));
-        if !finding.changed_locations.is_empty() {
-            lines.push(format!(
-                "   Changed: {}",
-                format_locations(&finding.changed_locations, 4)
-            ));
-        }
-        if !finding.reuse_candidates.is_empty() {
-            lines.push(format!(
-                "   Reuse:   {}",
-                format_locations(&finding.reuse_candidates, 3)
-            ));
-        }
-        lines.push(format!("   Action:  {}", finding.action_hint));
-    }
-    lines.join("\n")
-}
-
-fn format_locations(locations: &[CheckLocation], limit: usize) -> String {
-    locations
-        .iter()
-        .take(limit)
-        .map(CheckLocation::display)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::check::git_diff::ChangedFile;
     use reforge_schema::{EntityRef, Evidence, IssueInput, IssueKind};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
     fn ranks_shared_module_ahead_of_legacy_copy_in_reuse_hints() {
@@ -566,6 +357,7 @@ mod tests {
         let scope = DiffScope {
             source_label: "working-tree".into(),
             files,
+            ..Default::default()
         };
 
         let findings = build_findings(&[&issue], &scope);
@@ -579,5 +371,65 @@ mod tests {
                 .action_hint
                 .contains("Reuse existing shared/email_validator.py:1 (validate_email)")
         );
+    }
+
+    #[test]
+    fn emits_all_evidence_items_from_aggregated_issue() {
+        let mut long_ev = Evidence::new(
+            "reforge.codebase.long_function",
+            "long:src/app.py:process",
+            "function exceeds 80 lines",
+        );
+        long_ev.locations.push(Location {
+            path: "src/app.py".into(),
+            line: Some(10),
+            symbol: Some("process".into()),
+        });
+        let mut complex_ev = Evidence::new(
+            "reforge.codebase.complex_function",
+            "complex:src/app.py:process",
+            "function exceeds 15 branches",
+        );
+        complex_ev.locations.push(Location {
+            path: "src/app.py".into(),
+            line: Some(10),
+            symbol: Some("process".into()),
+        });
+        let issue = Issue::new(IssueInput {
+            kind: IssueKind::Advisory,
+            analysis: "codebase".into(),
+            family: "reforge.codebase.function_readability".into(),
+            subject: Subject::Symbol {
+                entity: EntityRef::new("symbol", "src/app.py", Some("process".into())),
+            },
+            title: "Function readability".into(),
+            guidance: "Split function".into(),
+            evidence: vec![long_ev, complex_ev],
+        });
+        let mut files = BTreeMap::new();
+        files.insert(
+            "src/app.py".into(),
+            ChangedFile {
+                path: "src/app.py".into(),
+                is_new: true,
+                net_lines: 100,
+                ranges: Vec::new(),
+                added_lines: Vec::new(),
+                removed_lines: Vec::new(),
+                has_hunk_data: true,
+            },
+        );
+        let scope = DiffScope {
+            source_label: "working-tree".into(),
+            files,
+            ..Default::default()
+        };
+
+        let findings = build_findings(&[&issue], &scope);
+        assert_eq!(findings.len(), 2);
+        let rules: BTreeSet<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
+        assert!(rules.contains("reforge.codebase.long_function"));
+        assert!(rules.contains("reforge.codebase.complex_function"));
+        assert!(findings.iter().all(|f| f.evidence_id.is_some()));
     }
 }

@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
+mod git;
+mod parser;
 mod paths;
-use paths::{normalize_explicit_path, split_quoted_tokens, unquote_git_path};
+pub(crate) use git::read_config_revisions;
+use git::{git_has_head, git_object_exists, resolve_git_root, run_git_scoped, run_git_with_paths};
+use parser::parse_unified_diff;
+use paths::normalize_explicit_path;
 
 pub(super) fn normalize_rel_path(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
@@ -54,9 +58,51 @@ impl ChangedFile {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum DiffSource {
+    #[default]
+    None,
+    WorkingTree {
+        git_root: PathBuf,
+        has_head: bool,
+    },
+    Staged {
+        git_root: PathBuf,
+        has_head: bool,
+    },
+    DiffRef {
+        git_root: PathBuf,
+        reference: String,
+    },
+    ExplicitFiles {
+        git_root: Option<PathBuf>,
+        has_head: bool,
+    },
+}
+
+impl DiffSource {
+    pub(crate) fn git_root(&self) -> Option<&Path> {
+        match self {
+            Self::WorkingTree { git_root, .. }
+            | Self::Staged { git_root, .. }
+            | Self::DiffRef { git_root, .. } => Some(git_root.as_path()),
+            Self::ExplicitFiles { git_root, .. } => git_root.as_deref(),
+            Self::None => None,
+        }
+    }
+
+    pub(crate) fn is_git_diff_mode(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkingTree { .. } | Self::Staged { .. } | Self::DiffRef { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct DiffScope {
     pub(super) source_label: String,
+    pub(super) diff_source: DiffSource,
     pub(super) files: BTreeMap<String, ChangedFile>,
 }
 
@@ -94,7 +140,7 @@ impl DiffScope {
 }
 
 impl ChangedFile {
-    fn empty(path: String, is_new: bool) -> Self {
+    pub(super) fn empty(path: String, is_new: bool) -> Self {
         Self {
             path,
             is_new,
@@ -123,7 +169,7 @@ struct GitDiffPlan<'a> {
 }
 
 fn select_git_diff_plan<'a>(
-    git_root: &Path,
+    has_head: bool,
     diff_ref: Option<&'a str>,
     staged: bool,
 ) -> GitDiffPlan<'a> {
@@ -144,11 +190,7 @@ fn select_git_diff_plan<'a>(
             include_untracked: false,
         };
     }
-    args.push(if git_has_head(git_root) {
-        "HEAD"
-    } else {
-        "--cached"
-    });
+    args.push(if has_head { "HEAD" } else { "--cached" });
     GitDiffPlan {
         label: "working-tree".to_string(),
         args,
@@ -169,7 +211,24 @@ pub(super) fn collect_diff_scope(
         .with_context(|| format!("failed to resolve target path {}", root.display()))?;
     let git_root = resolve_git_root(&canonical_root)?;
     let scan_relative = relative_to_base(&canonical_root, &git_root);
-    let plan = select_git_diff_plan(&git_root, diff_ref, staged);
+    let has_head = git_has_head(&git_root);
+    let plan = select_git_diff_plan(has_head, diff_ref, staged);
+    let diff_source = if staged {
+        DiffSource::Staged {
+            git_root: git_root.clone(),
+            has_head,
+        }
+    } else if let Some(reference) = diff_ref {
+        DiffSource::DiffRef {
+            git_root: git_root.clone(),
+            reference: reference.to_string(),
+        }
+    } else {
+        DiffSource::WorkingTree {
+            git_root: git_root.clone(),
+            has_head,
+        }
+    };
 
     let diff_text = run_git_scoped(&git_root, &plan.args, &scan_relative)?;
     let mut files = parse_unified_diff(&diff_text, &scan_relative);
@@ -179,6 +238,7 @@ pub(super) fn collect_diff_scope(
 
     Ok(DiffScope {
         source_label: plan.label,
+        diff_source,
         files,
     })
 }
@@ -219,77 +279,114 @@ fn append_untracked_files(
     Ok(())
 }
 
+fn new_untracked_changed_file(rel: String, abs_path: &Path) -> ChangedFile {
+    let added_lines = read_numbered_lines(abs_path);
+    let line_count = added_lines.len() as isize;
+    ChangedFile {
+        path: rel,
+        is_new: true,
+        net_lines: line_count,
+        ranges: vec![LineRange {
+            start: 1,
+            end: (line_count.max(1)) as usize,
+        }],
+        added_lines,
+        removed_lines: Vec::new(),
+        has_hunk_data: true,
+    }
+}
+
 fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<DiffScope> {
     let canonical_root = std::fs::canonicalize(root)
         .with_context(|| format!("failed to resolve target path {}", root.display()))?;
-    let mut files = BTreeMap::new();
+    let mut rels = Vec::new();
     for raw in explicit_files {
         let rel = normalize_explicit_path(&canonical_root, raw)?;
-        if rel.is_empty() {
-            continue;
+        if !rel.is_empty() && !rels.contains(&rel) {
+            rels.push(rel);
         }
-        let mut entry = ChangedFile::empty(rel.clone(), false);
-        entry.added_lines = read_numbered_lines(&canonical_root.join(&rel));
-        files.insert(rel, entry);
     }
+    let git_root = resolve_git_root(&canonical_root).ok();
+    let has_head = git_root.as_deref().is_some_and(git_has_head);
+    let files = if let Some(git_root) = git_root.as_deref().filter(|_| has_head) {
+        collect_explicit_files_with_git(git_root, &canonical_root, &rels)
+    } else {
+        rels.into_iter()
+            .map(|rel| (rel.clone(), ChangedFile::empty(rel, false)))
+            .collect()
+    };
     Ok(DiffScope {
         source_label: "explicit-files".to_string(),
+        diff_source: DiffSource::ExplicitFiles { git_root, has_head },
         files,
     })
 }
 
-fn resolve_git_root(target: &Path) -> Result<PathBuf> {
-    let dir = if target.is_file() {
-        target.parent().unwrap_or(target)
-    } else {
-        target
-    };
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .context("failed to run git rev-parse")?;
-    if !output.status.success() {
-        bail!(
-            "target {} is not inside a git repository; pass --files <PATH> to check explicit files without git",
-            target.display()
+fn collect_explicit_files_with_git(
+    git_root: &Path,
+    canonical_root: &Path,
+    rels: &[String],
+) -> BTreeMap<String, ChangedFile> {
+    let scan_relative = relative_to_base(canonical_root, git_root);
+    let git_rels: Vec<String> = rels
+        .iter()
+        .map(|rel| join_scan_relative(&scan_relative, rel))
+        .collect();
+    let path_refs: Vec<&str> = git_rels.iter().map(String::as_str).collect();
+    let mut diff_files = run_git_with_paths(
+        git_root,
+        &[
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--diff-filter=ACMR",
+            "HEAD",
+        ],
+        &path_refs,
+    )
+    .map(|diff_text| parse_unified_diff(&diff_text, &scan_relative))
+    .unwrap_or_default();
+
+    let mut files = BTreeMap::new();
+    for (rel, git_rel) in rels.iter().zip(&git_rels) {
+        let entry = resolve_explicit_git_entry(
+            git_root,
+            canonical_root,
+            rel,
+            git_rel,
+            &mut diff_files,
         );
+        files.insert(rel.clone(), entry);
     }
-    let raw = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    Ok(std::fs::canonicalize(&raw).unwrap_or(raw))
+    files
 }
 
-fn git_has_head(git_root: &Path) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(git_root)
-        .args(["rev-parse", "--verify", "-q", "HEAD"])
-        .output()
-        .is_ok_and(|output| output.status.success())
+fn resolve_explicit_git_entry(
+    git_root: &Path,
+    canonical_root: &Path,
+    rel: &str,
+    git_rel: &str,
+    diff_files: &mut BTreeMap<String, ChangedFile>,
+) -> ChangedFile {
+    if let Some(changed) = diff_files.remove(rel) {
+        return changed;
+    }
+    if git_object_exists(git_root, &format!("HEAD:{git_rel}")) {
+        return ChangedFile::empty(rel.to_string(), false);
+    }
+    let abs_path = canonical_root.join(rel);
+    if abs_path.is_file() {
+        return new_untracked_changed_file(rel.to_string(), &abs_path);
+    }
+    ChangedFile::empty(rel.to_string(), false)
 }
 
-fn run_git_scoped(git_root: &Path, args: &[&str], scan_relative: &str) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .arg("-c")
-        .arg("core.quotepath=false")
-        .arg("-c")
-        .arg("diff.noprefix=false")
-        .arg("-c")
-        .arg("diff.mnemonicPrefix=false")
-        .arg("-C")
-        .arg(git_root)
-        .args(args);
-    if !scan_relative.is_empty() {
-        command.arg("--").arg(scan_relative);
+fn join_scan_relative(scan_relative: &str, rel: &str) -> String {
+    if scan_relative.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{scan_relative}/{rel}")
     }
-    let output = command.output().context("failed to run git")?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn relative_to_base(path: &Path, base: &Path) -> String {
@@ -299,7 +396,7 @@ fn relative_to_base(path: &Path, base: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn strip_scan_prefix(git_relative: &str, scan_relative: &str) -> Option<String> {
+pub(super) fn strip_scan_prefix(git_relative: &str, scan_relative: &str) -> Option<String> {
     let normalized = normalize_rel_path(git_relative);
     if scan_relative.is_empty() {
         return Some(normalized);
@@ -318,237 +415,4 @@ fn strip_scan_prefix(git_relative: &str, scan_relative: &str) -> Option<String> 
         );
     }
     None
-}
-
-pub(super) fn parse_unified_diff(
-    diff_text: &str,
-    scan_relative: &str,
-) -> BTreeMap<String, ChangedFile> {
-    let mut files = BTreeMap::<String, ChangedFile>::new();
-    let mut state = DiffParseState {
-        current_key: None,
-        next_new_line: 0,
-        scan_relative: scan_relative.to_string(),
-    };
-
-    for line in diff_text.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            state.start_file(rest, &mut files);
-            continue;
-        }
-        state.consume_file_line(line, &mut files);
-    }
-    files
-}
-
-struct DiffParseState {
-    current_key: Option<String>,
-    next_new_line: usize,
-    scan_relative: String,
-}
-
-impl DiffParseState {
-    fn start_file(&mut self, rest: &str, files: &mut BTreeMap<String, ChangedFile>) {
-        self.current_key = parse_diff_git_b_path(rest)
-            .and_then(|path| strip_scan_prefix(&path, &self.scan_relative));
-        self.next_new_line = 0;
-        if let Some(key) = &self.current_key {
-            files
-                .entry(key.clone())
-                .or_insert_with(|| ChangedFile::empty(key.clone(), false));
-        }
-    }
-
-    fn set_current_path(
-        &mut self,
-        path: &str,
-        is_new: bool,
-        files: &mut BTreeMap<String, ChangedFile>,
-    ) {
-        let Some(new_rel) = strip_scan_prefix(&unquote_git_path(path), &self.scan_relative) else {
-            return;
-        };
-        if let Some(old_key) = self.current_key.take()
-            && let Some(mut entry) = files.remove(&old_key)
-        {
-            entry.path = new_rel.clone();
-            if is_new {
-                entry.is_new = true;
-            }
-            files.insert(new_rel.clone(), entry);
-        } else {
-            files
-                .entry(new_rel.clone())
-                .or_insert_with(|| ChangedFile::empty(new_rel.clone(), is_new));
-        }
-        self.current_key = Some(new_rel);
-    }
-
-    fn consume_file_line(&mut self, line: &str, files: &mut BTreeMap<String, ChangedFile>) {
-        if let Some(path) = line.strip_prefix("rename to ") {
-            self.set_current_path(path, false, files);
-            return;
-        }
-        if let Some(path) = line.strip_prefix("copy to ") {
-            self.set_current_path(path, true, files);
-            return;
-        }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            let path = unquote_git_path(rest);
-            if let Some(path) = path.strip_prefix("b/") {
-                self.set_current_path(path, false, files);
-            }
-        }
-        let Some(key) = self.current_key.as_deref() else {
-            return;
-        };
-        let Some(entry) = files.get_mut(key) else {
-            return;
-        };
-        if line.starts_with("new file mode ") {
-            entry.is_new = true;
-            return;
-        }
-        if let Some(hunk) = parse_hunk_header(line) {
-            self.apply_hunk(hunk, entry);
-            return;
-        }
-        self.consume_hunk_diff_line(line, entry);
-    }
-
-    fn consume_hunk_diff_line(&mut self, line: &str, entry: &mut ChangedFile) {
-        if self.next_new_line > 0
-            && let Some(added) = line.strip_prefix('+')
-            && !line.starts_with("+++ ")
-        {
-            entry
-                .added_lines
-                .push((self.next_new_line, added.to_string()));
-            self.next_new_line += 1;
-            return;
-        }
-        if let Some(removed) = line.strip_prefix('-')
-            && !line.starts_with("--- ")
-        {
-            entry.removed_lines.push(removed.to_string());
-        }
-    }
-
-    fn apply_hunk(&mut self, hunk: HunkCounts, entry: &mut ChangedFile) {
-        entry.has_hunk_data = true;
-        entry.net_lines += hunk.new_count as isize - hunk.old_count as isize;
-        let start = hunk.new_start.max(1);
-        self.next_new_line = start;
-        let end = if hunk.new_count == 0 {
-            start
-        } else {
-            start + hunk.new_count - 1
-        };
-        entry.ranges.push(LineRange { start, end });
-    }
-}
-
-fn parse_diff_git_b_path(rest: &str) -> Option<String> {
-    if rest.starts_with('"') {
-        let tokens = split_quoted_tokens(rest);
-        if tokens.len() >= 2 {
-            let token = unquote_git_path(&tokens[1]);
-            if let Some(path) = token.strip_prefix("b/") {
-                return Some(path.to_string());
-            }
-        }
-        return None;
-    }
-    let marker = " b/";
-    let index = rest.rfind(marker)?;
-    Some(unquote_git_path(&rest[index + marker.len()..]))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HunkCounts {
-    old_count: usize,
-    new_start: usize,
-    new_count: usize,
-}
-
-fn parse_hunk_header(line: &str) -> Option<HunkCounts> {
-    let rest = line.strip_prefix("@@ -")?;
-    let end = rest.find(" @@")?;
-    let body = &rest[..end];
-    let (old_part, new_part) = body.split_once(" +")?;
-    let (_, old_count) = parse_range_spec(old_part)?;
-    let (new_start, new_count) = parse_range_spec(new_part)?;
-    Some(HunkCounts {
-        old_count,
-        new_start,
-        new_count,
-    })
-}
-
-fn parse_range_spec(spec: &str) -> Option<(usize, usize)> {
-    match spec.split_once(',') {
-        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
-        None => Some((spec.parse().ok()?, 1)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_unified_zero_diff_hunks_and_net_lines() {
-        let diff = "\
-diff --git a/tools/app.py b/tools/app.py
-index 1111111..2222222 100644
---- a/tools/app.py
-+++ b/tools/app.py
-@@ -10,2 +10,5 @@
-@@ -30 +33,0 @@
-diff --git a/tools/new_mod.py b/tools/new_mod.py
-new file mode 100644
---- /dev/null
-+++ b/tools/new_mod.py
-@@ -0,0 +1,12 @@
-";
-        let files = parse_unified_diff(diff, "tools");
-        assert_eq!(files.len(), 2);
-
-        let app = files.get("app.py").unwrap();
-        assert!(!app.is_new);
-        assert_eq!(app.net_lines, 2); // +3 then -1
-        assert_eq!(
-            app.ranges,
-            vec![
-                LineRange { start: 10, end: 14 },
-                LineRange { start: 33, end: 33 },
-            ]
-        );
-        assert!(app.touches_span(12, 12, 0));
-        assert!(app.touches_span(8, 8, 3));
-        assert!(!app.touches_span(25, 25, 2));
-
-        let new_mod = files.get("new_mod.py").unwrap();
-        assert!(new_mod.is_new);
-        assert_eq!(new_mod.net_lines, 12);
-        assert!(new_mod.touches_span(99, 99, 0));
-    }
-
-    #[test]
-    fn tracks_pure_renames_as_changed_files() {
-        let diff = "\
-diff --git a/src/old.py b/src/new.py
-similarity index 100%
-rename from src/old.py
-rename to src/new.py
-";
-        let files = parse_unified_diff(diff, "");
-        assert_eq!(files.len(), 1);
-        let renamed = files
-            .get("src/new.py")
-            .expect("renamed path should be tracked");
-        assert!(!renamed.is_new);
-        assert!(!renamed.has_hunk_data);
-        assert!(renamed.touches_span(10, 20, 0));
-    }
 }

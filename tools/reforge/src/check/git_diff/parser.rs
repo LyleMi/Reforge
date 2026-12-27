@@ -1,0 +1,237 @@
+use std::collections::BTreeMap;
+
+use super::paths::{split_quoted_tokens, unquote_git_path};
+use super::{ChangedFile, LineRange, strip_scan_prefix};
+
+pub(super) fn parse_unified_diff(
+    diff_text: &str,
+    scan_relative: &str,
+) -> BTreeMap<String, ChangedFile> {
+    let mut files = BTreeMap::<String, ChangedFile>::new();
+    let mut state = DiffParseState {
+        current_key: None,
+        next_new_line: 0,
+        scan_relative: scan_relative.to_string(),
+    };
+
+    for line in diff_text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            state.start_file(rest, &mut files);
+            continue;
+        }
+        state.consume_file_line(line, &mut files);
+    }
+    files
+}
+
+struct DiffParseState {
+    current_key: Option<String>,
+    next_new_line: usize,
+    scan_relative: String,
+}
+
+impl DiffParseState {
+    fn start_file(&mut self, rest: &str, files: &mut BTreeMap<String, ChangedFile>) {
+        self.current_key = parse_diff_git_b_path(rest)
+            .and_then(|path| strip_scan_prefix(&path, &self.scan_relative));
+        self.next_new_line = 0;
+        if let Some(key) = &self.current_key {
+            files
+                .entry(key.clone())
+                .or_insert_with(|| ChangedFile::empty(key.clone(), false));
+        }
+    }
+
+    fn set_current_path(
+        &mut self,
+        path: &str,
+        is_new: bool,
+        files: &mut BTreeMap<String, ChangedFile>,
+    ) {
+        let Some(new_rel) = strip_scan_prefix(&unquote_git_path(path), &self.scan_relative) else {
+            return;
+        };
+        if let Some(old_key) = self.current_key.take()
+            && let Some(mut entry) = files.remove(&old_key)
+        {
+            entry.path = new_rel.clone();
+            if is_new {
+                entry.is_new = true;
+            }
+            files.insert(new_rel.clone(), entry);
+        } else {
+            files
+                .entry(new_rel.clone())
+                .or_insert_with(|| ChangedFile::empty(new_rel.clone(), is_new));
+        }
+        self.current_key = Some(new_rel);
+    }
+
+    fn consume_file_line(&mut self, line: &str, files: &mut BTreeMap<String, ChangedFile>) {
+        if let Some(path) = line.strip_prefix("rename to ") {
+            self.set_current_path(path, false, files);
+            return;
+        }
+        if let Some(path) = line.strip_prefix("copy to ") {
+            self.set_current_path(path, true, files);
+            return;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let path = unquote_git_path(rest);
+            if let Some(path) = path.strip_prefix("b/") {
+                self.set_current_path(path, false, files);
+            }
+        }
+        let Some(key) = self.current_key.as_deref() else {
+            return;
+        };
+        let Some(entry) = files.get_mut(key) else {
+            return;
+        };
+        if line.starts_with("new file mode ") {
+            entry.is_new = true;
+            return;
+        }
+        if let Some(hunk) = parse_hunk_header(line) {
+            self.apply_hunk(hunk, entry);
+            return;
+        }
+        self.consume_hunk_diff_line(line, entry);
+    }
+
+    fn consume_hunk_diff_line(&mut self, line: &str, entry: &mut ChangedFile) {
+        if self.next_new_line > 0
+            && let Some(added) = line.strip_prefix('+')
+            && !line.starts_with("+++ ")
+        {
+            entry
+                .added_lines
+                .push((self.next_new_line, added.to_string()));
+            self.next_new_line += 1;
+            return;
+        }
+        if let Some(removed) = line.strip_prefix('-')
+            && !line.starts_with("--- ")
+        {
+            entry.removed_lines.push(removed.to_string());
+        }
+    }
+
+    fn apply_hunk(&mut self, hunk: HunkCounts, entry: &mut ChangedFile) {
+        entry.has_hunk_data = true;
+        entry.net_lines += hunk.new_count as isize - hunk.old_count as isize;
+        let start = hunk.new_start.max(1);
+        self.next_new_line = start;
+        let end = if hunk.new_count == 0 {
+            start
+        } else {
+            start + hunk.new_count - 1
+        };
+        entry.ranges.push(LineRange { start, end });
+    }
+}
+
+fn parse_diff_git_b_path(rest: &str) -> Option<String> {
+    if rest.starts_with('"') {
+        let tokens = split_quoted_tokens(rest);
+        if tokens.len() >= 2 {
+            let token = unquote_git_path(&tokens[1]);
+            if let Some(path) = token.strip_prefix("b/") {
+                return Some(path.to_string());
+            }
+        }
+        return None;
+    }
+    let marker = " b/";
+    let index = rest.rfind(marker)?;
+    Some(unquote_git_path(&rest[index + marker.len()..]))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HunkCounts {
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+}
+
+fn parse_hunk_header(line: &str) -> Option<HunkCounts> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let body = &rest[..end];
+    let (old_part, new_part) = body.split_once(" +")?;
+    let (_, old_count) = parse_range_spec(old_part)?;
+    let (new_start, new_count) = parse_range_spec(new_part)?;
+    Some(HunkCounts {
+        old_count,
+        new_start,
+        new_count,
+    })
+}
+
+fn parse_range_spec(spec: &str) -> Option<(usize, usize)> {
+    match spec.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((spec.parse().ok()?, 1)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_unified_zero_diff_hunks_and_net_lines() {
+        let diff = "\
+diff --git a/tools/app.py b/tools/app.py
+index 1111111..2222222 100644
+--- a/tools/app.py
++++ b/tools/app.py
+@@ -10,2 +10,5 @@
+@@ -30 +33,0 @@
+diff --git a/tools/new_mod.py b/tools/new_mod.py
+new file mode 100644
+--- /dev/null
++++ b/tools/new_mod.py
+@@ -0,0 +1,12 @@
+";
+        let files = parse_unified_diff(diff, "tools");
+        assert_eq!(files.len(), 2);
+
+        let app = files.get("app.py").unwrap();
+        assert!(!app.is_new);
+        assert_eq!(app.net_lines, 2); // +3 then -1
+        assert_eq!(
+            app.ranges,
+            vec![
+                LineRange { start: 10, end: 14 },
+                LineRange { start: 33, end: 33 },
+            ]
+        );
+        assert!(app.touches_span(12, 12, 0));
+        assert!(app.touches_span(8, 8, 3));
+        assert!(!app.touches_span(25, 25, 2));
+
+        let new_mod = files.get("new_mod.py").unwrap();
+        assert!(new_mod.is_new);
+        assert_eq!(new_mod.net_lines, 12);
+        assert!(new_mod.touches_span(99, 99, 0));
+    }
+
+    #[test]
+    fn tracks_pure_renames_as_changed_files() {
+        let diff = "\
+diff --git a/src/old.py b/src/new.py
+similarity index 100%
+rename from src/old.py
+rename to src/new.py
+";
+        let files = parse_unified_diff(diff, "");
+        assert_eq!(files.len(), 1);
+        let renamed = files
+            .get("src/new.py")
+            .expect("renamed path should be tracked");
+        assert!(!renamed.is_new);
+        assert!(!renamed.has_hunk_data);
+        assert!(renamed.touches_span(10, 20, 0));
+    }
+}

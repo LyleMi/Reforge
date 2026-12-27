@@ -89,9 +89,27 @@ fn gates_count_only_policy_and_fail_closed_for_unknown() {
     assert_eq!(gate_failures(&policy, Some(GateArg::New)).unwrap(), 1);
 }
 
+fn monorepo_workspace_root() -> Option<PathBuf> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent()?.parent()?;
+    (root.join("tools/reforge") == manifest_dir
+        && root.join("Cargo.toml").is_file()
+        && root.join("AGENTS.md").is_file())
+    .then(|| root.to_path_buf())
+}
+
+fn read_workspace_file(root: &Path, rel: &str) -> String {
+    let path = root.join(rel);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))
+}
+
 #[test]
 fn repository_guide_uses_current_cli_vocabulary() {
-    let guide = include_str!("../../../AGENTS.md");
+    let Some(root) = monorepo_workspace_root() else {
+        return;
+    };
+    let guide = read_workspace_file(&root, "AGENTS.md");
     assert!(guide.contains("--analysis codebase"));
     assert!(guide.contains("`rules`"));
     assert!(!guide.contains("--analysis structure"));
@@ -100,21 +118,30 @@ fn repository_guide_uses_current_cli_vocabulary() {
 
 #[test]
 fn distributed_agent_contracts_use_current_schema_versions() {
+    let Some(root) = monorepo_workspace_root() else {
+        return;
+    };
     let version = env!("CARGO_PKG_VERSION");
     let bundle: serde_json::Value =
-        serde_json::from_str(include_str!("../../../.codex-plugin/bundle.json")).unwrap();
+        serde_json::from_str(&read_workspace_file(&root, ".codex-plugin/bundle.json")).unwrap();
     let plugin: serde_json::Value =
-        serde_json::from_str(include_str!("../../../.codex-plugin/plugin.json")).unwrap();
+        serde_json::from_str(&read_workspace_file(&root, ".codex-plugin/plugin.json")).unwrap();
     let claude_plugin: serde_json::Value =
-        serde_json::from_str(include_str!("../../../.claude-plugin/plugin.json")).unwrap();
-    let claude_marketplace: serde_json::Value =
-        serde_json::from_str(include_str!("../../../.claude-plugin/marketplace.json")).unwrap();
-    let agy_plugin: serde_json::Value =
-        serde_json::from_str(include_str!("../../../.antigravity-plugin/plugin.json")).unwrap();
+        serde_json::from_str(&read_workspace_file(&root, ".claude-plugin/plugin.json")).unwrap();
+    let claude_marketplace: serde_json::Value = serde_json::from_str(&read_workspace_file(
+        &root,
+        ".claude-plugin/marketplace.json",
+    ))
+    .unwrap();
+    let agy_plugin: serde_json::Value = serde_json::from_str(&read_workspace_file(
+        &root,
+        ".antigravity-plugin/plugin.json",
+    ))
+    .unwrap();
     let agy_hooks: serde_json::Value =
-        serde_json::from_str(include_str!("../../../hooks.json")).unwrap();
+        serde_json::from_str(&read_workspace_file(&root, "hooks.json")).unwrap();
     let claude_hooks: serde_json::Value =
-        serde_json::from_str(include_str!("../../../hooks/hooks.json")).unwrap();
+        serde_json::from_str(&read_workspace_file(&root, "hooks/hooks.json")).unwrap();
 
     assert_eq!(bundle["cli_version"], version);
     assert_eq!(bundle["binaries"]["reforge"]["version"], version);
@@ -132,25 +159,51 @@ fn distributed_agent_contracts_use_current_schema_versions() {
     let claude_stop = claude_hooks["hooks"]["Stop"].as_array().unwrap();
     assert!(!claude_stop.is_empty());
 
-    let template = include_str!("../../../skills/SKILL.template.md");
+    let expected_tag = format!("v{version}");
+    let action_yml: serde_yaml::Value =
+        serde_yaml::from_str(&read_workspace_file(&root, "action.yml")).unwrap();
+    assert_eq!(
+        action_yml["inputs"]["version"]["default"].as_str(),
+        Some(expected_tag.as_str()),
+        "action.yml default version must match v{version}"
+    );
+    let action_sh = read_workspace_file(&root, "scripts/action-run.sh");
+    assert!(
+        action_sh.contains(&format!("\"{expected_tag}\""))
+            || action_sh.contains(&format!("'{expected_tag}'"))
+            || action_sh.contains(&format!(":-{expected_tag}")),
+        "scripts/action-run.sh fallback version must match {expected_tag}"
+    );
+    let action_ps1 = read_workspace_file(&root, "scripts/action-run.ps1");
+    assert!(
+        action_ps1.contains(&format!("\"{expected_tag}\""))
+            || action_ps1.contains(&format!("'{expected_tag}'")),
+        "scripts/action-run.ps1 fallback version must match {expected_tag}"
+    );
+
+    let template = read_workspace_file(&root, "skills/SKILL.template.md");
     assert!(template.contains(&format!("CLI_VERSION={version} ")));
     assert!(template.contains(&format!("version `{version}`")));
-    let investigator = include_str!("../../reforge-workflow/agents/reforge-investigator.toml");
+    let investigator = read_workspace_file(
+        &root,
+        "tools/reforge-workflow/agents/reforge-investigator.toml",
+    );
     assert!(investigator.contains(&format!("Require CLI {version} and")));
 
-    for contract in [
-        include_str!("../../../skills/SKILL.template.md"),
-        include_str!("../../../skills/reforge-analyze/SKILL.md"),
-        include_str!("../../reforge-workflow/skills/reforge-plan/SKILL.md"),
-        include_str!("../../reforge-workflow/skills/reforge-apply/SKILL.md"),
-        include_str!("../../reforge-workflow/skills/reforge-verify/SKILL.md"),
+    for rel in [
+        "skills/SKILL.template.md",
+        "skills/reforge-analyze/SKILL.md",
+        "tools/reforge-workflow/skills/reforge-plan/SKILL.md",
+        "tools/reforge-workflow/skills/reforge-apply/SKILL.md",
+        "tools/reforge-workflow/skills/reforge-verify/SKILL.md",
     ] {
-        assert!(contract.contains("report schema `27`"));
-        assert!(contract.contains("artifact schema `6`"));
-        if contract != template {
+        let contract = read_workspace_file(&root, rel);
+        assert!(contract.contains("report schema `27`"), "{rel}");
+        assert!(contract.contains("artifact schema `6`"), "{rel}");
+        if rel != "skills/SKILL.template.md" {
             assert!(
                 contract.contains(&format!("CLI `{version}`,")),
-                "distributed skill must require CLI {version}"
+                "distributed skill {rel} must require CLI {version}"
             );
         }
     }
@@ -167,19 +220,50 @@ fn nested_override_updates_effective_value() {
 }
 
 #[test]
-fn config_show_materializes_low_cohesion_preset_sources() {
+fn config_show_materializes_all_preset_threshold_sources() {
     let mut value: toml::Value = toml::from_str(default_config()).unwrap();
     apply_override(&mut value, "codebase.preset='strict'").unwrap();
     let mut sources = effective_sources(&value, None, None);
     sources.insert("codebase.preset".into(), "cli --set".into());
-    materialize_low_module_cohesion_thresholds(&mut value, &mut sources).unwrap();
+    materialize_preset_thresholds(&mut value, &mut sources).unwrap();
+    for (key, expected) in [
+        ("codebase.max-dir-files", 30),
+        ("codebase.min-similar-functions", 2),
+        ("codebase.min-function-tokens", 60),
+        ("codebase.max-function-lines", 60),
+        ("codebase.max-function-complexity", 12),
+        ("codebase.max-nesting-depth", 3),
+        ("codebase.max-function-parameters", 4),
+        ("codebase.max-type-lines", 200),
+        ("codebase.max-type-members", 25),
+        ("codebase.max-imports", 25),
+        ("codebase.max-public-items", 20),
+        ("codebase.max-functions-per-file", 35),
+        ("codebase.max-functions-per-100-lines", 10),
+        ("codebase.max-small-function-ratio", 65),
+        ("codebase.min-module-functions", 16),
+        ("codebase.min-clustered-function-percent", 40),
+        ("codebase.min-repeated-literal-occurrences", 8),
+        ("codebase.min-data-clump-occurrences", 3),
+    ] {
+        assert_eq!(
+            value_at(&value, key).and_then(toml::Value::as_integer),
+            Some(expected),
+            "{key}"
+        );
+        assert_eq!(
+            sources.get(key).map(String::as_str),
+            Some("strict preset (cli --set)"),
+            "{key}"
+        );
+    }
     assert_eq!(
-        value_at(&value, "codebase.min-module-functions").and_then(toml::Value::as_integer),
-        Some(16)
+        value_at(&value, "codebase.function-similarity").and_then(toml::Value::as_float),
+        Some(0.88)
     );
     assert_eq!(
         sources
-            .get("codebase.min-module-functions")
+            .get("codebase.function-similarity")
             .map(String::as_str),
         Some("strict preset (cli --set)")
     );
@@ -187,8 +271,148 @@ fn config_show_materializes_low_cohesion_preset_sources() {
 
 #[test]
 fn baseline_identity_includes_selected_analyses() {
-    let status = reforge_schema::CoverageStatus::Observed;
-    assert!(status.is_observable());
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "reforge-baseline-identity-{}-{suffix}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join("src/application")).unwrap();
+    std::fs::create_dir_all(root.join("src/adapters")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub mod application;\npub mod transport;\n").unwrap();
+    std::fs::write(
+        root.join("src/transport.rs"),
+        "pub fn send(payload: String) { drop(payload); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/application/mod.rs"),
+        "pub fn handle(req: String) { crate::transport::send(req); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/dup.py"),
+        "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
+    )
+    .unwrap();
+
+    let run = |analyses: &[Analysis]| -> Report {
+        let raw: toml::Value = toml::from_str(
+            r#"version = 2
+[rules]
+enable = ["reforge.codebase.redefined_name", "reforge.dataflow.adapter_flow_bypass"]
+[codebase]
+churn = "off"
+[[dataflow.policies]]
+name = "http-client"
+language = "rust"
+protected-paths = ["src/application/**"]
+adapter-paths = ["src/adapters/**"]
+[[dataflow.policies.sinks]]
+path = "src/transport.rs"
+symbol = "crate::transport::send"
+"#,
+        )
+        .unwrap();
+        let mut defaults: toml::Value = toml::from_str(default_config()).unwrap();
+        merge_config(&mut defaults, raw);
+        let mut config = Config::parse_toml(&toml::to_string(&defaults).unwrap()).unwrap();
+        config
+            .set_enabled(analyses.iter().copied().collect())
+            .unwrap();
+        api::analyze(&AnalyzeOptions {
+            root: root.clone(),
+            config,
+            reproducible: true,
+            metrics_output: None,
+            flow_ir_output: None,
+            diagnostics_output: None,
+        })
+        .unwrap()
+    };
+
+    let codebase_only = run(&[Analysis::Codebase]);
+    let dataflow_only = run(&[Analysis::Dataflow]);
+    let combined = run(&[Analysis::Codebase, Analysis::Dataflow]);
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(
+        codebase_only
+            .provenance
+            .analyses
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["codebase"]
+    );
+    assert_eq!(
+        dataflow_only
+            .provenance
+            .analyses
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["dataflow"]
+    );
+    assert_eq!(
+        combined
+            .provenance
+            .analyses
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["codebase", "dataflow"]
+    );
+    assert_ne!(codebase_only.provenance, dataflow_only.provenance);
+    assert_ne!(codebase_only.provenance, combined.provenance);
+
+    let comparison = combined.compare_to(&codebase_only);
+    let codebase_issue = combined
+        .issues
+        .iter()
+        .find(|issue| issue.analysis == "codebase")
+        .expect("codebase issue should exist");
+    let dataflow_issue = combined
+        .issues
+        .iter()
+        .find(|issue| issue.analysis == "dataflow")
+        .expect("dataflow issue should exist");
+    assert_eq!(
+        comparison.issues[&codebase_issue.id].state,
+        reforge_schema::BaselineState::Unchanged
+    );
+    assert_eq!(
+        comparison.issues[&dataflow_issue.id].state,
+        reforge_schema::BaselineState::Unknown
+    );
+    assert_eq!(
+        comparison.issues[&dataflow_issue.id].reason.as_deref(),
+        Some("analysis_not_evaluated")
+    );
+}
+
+#[test]
+fn clap_errors_stay_typed_with_exit_code_two_and_no_anyhow_wrapping() {
+    let err = run_from(["reforge", "analyze", "--unknown-flag"]).unwrap_err();
+    assert!(matches!(err, CliError::Clap(_)));
+    assert_eq!(err.exit_code(), ExitCode::from(2));
+
+    let missing_baseline = run_from(["reforge", "analyze", ".", "--gate", "new"]).unwrap_err();
+    assert!(matches!(missing_baseline, CliError::Clap(_)));
+    assert_eq!(missing_baseline.exit_code(), ExitCode::from(2));
+
+    let missing_gate = run_from([
+        "reforge",
+        "analyze",
+        ".",
+        "--gate-rule",
+        "reforge.codebase.large_file",
+    ])
+    .unwrap_err();
+    assert!(matches!(missing_gate, CliError::Clap(_)));
+    assert_eq!(missing_gate.exit_code(), ExitCode::from(2));
 }
 
 #[test]

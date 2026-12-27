@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -113,9 +115,18 @@ struct AnalyzeCommand {
     output: Option<FormatArg>,
     #[arg(long)]
     output_file: Option<PathBuf>,
+    /// Write the JSON report to an additional file from the same scan.
+    #[arg(long)]
+    json_output: Option<PathBuf>,
+    /// Write the SARIF 2.1.0 report to an additional file from the same scan.
+    #[arg(long)]
+    sarif_output: Option<PathBuf>,
+    /// Write the standalone HTML report to an additional file from the same scan.
+    #[arg(long)]
+    html_output: Option<PathBuf>,
     #[arg(long)]
     baseline: Option<PathBuf>,
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, requires_if("new", "baseline"))]
     gate: Option<GateArg>,
     /// Explicit repository acceptance rule, including preview advisories. Repeat
     /// to select multiple rules; incomplete coverage also fails the gate.
@@ -226,7 +237,58 @@ struct EffectiveConfigView {
     sources: BTreeMap<String, String>,
 }
 
-pub fn run_from<I, T>(args: I) -> Result<()>
+#[derive(Debug)]
+pub enum CliError {
+    Clap(clap::Error),
+    Runtime(anyhow::Error),
+}
+
+impl CliError {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Clap(error) => ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2)),
+            Self::Runtime(_) => ExitCode::FAILURE,
+        }
+    }
+
+    pub fn report_and_exit_code(self) -> ExitCode {
+        match self {
+            Self::Clap(error) => {
+                let code = ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+                if let Err(io_err) = error.print()
+                    && io_err.kind() != ErrorKind::BrokenPipe
+                {
+                    let _ = writeln!(std::io::stderr(), "{io_err}");
+                }
+                code
+            }
+            Self::Runtime(error) => {
+                let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clap(error) => write!(f, "{error}"),
+            Self::Runtime(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Clap(error) => Some(error),
+            Self::Runtime(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+pub fn run_from<I, T>(args: I) -> std::result::Result<(), CliError>
 where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
@@ -239,11 +301,19 @@ where
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             ) =>
         {
-            error.print()?;
+            if let Err(io_err) = error.print()
+                && io_err.kind() != ErrorKind::BrokenPipe
+            {
+                return Err(CliError::Runtime(io_err.into()));
+            }
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(CliError::Clap(error)),
     };
+    dispatch(cli).map_err(CliError::Runtime)
+}
+
+fn dispatch(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Check(command) => check::run(command),
         Command::Map(command) => map::run(command),
@@ -255,15 +325,33 @@ where
     }
 }
 
+fn validate_analyze_args(command: &AnalyzeCommand) -> Result<()> {
+    if !command.gate_rules.is_empty() && command.gate.is_none() {
+        bail!("--gate-rule requires --gate");
+    }
+    if matches!(command.gate, Some(GateArg::New)) && command.baseline.is_none() {
+        bail!("--gate new requires --baseline");
+    }
+    Ok(())
+}
+
 fn analyze(command: AnalyzeCommand) -> Result<()> {
+    validate_analyze_args(&command)?;
     let (_config_path, mut config) =
         load_config(command.scope.config.as_deref(), &command.scope.path)?;
     for value in &command.overrides {
         apply_override(&mut config, value)?;
     }
     validate_config(&config)?;
-    let mut report = run_analysis(&command, &config)?;
-    let baseline = attach_baseline(&mut report, command.baseline.as_deref())?;
+    let engine_config = command
+        .scope
+        .engine_config_with_analyses(&config, &command.analysis)?;
+    if command.flow_ir_output.is_some() && !engine_config.enabled().contains(&Analysis::Dataflow) {
+        bail!("--flow-ir-output requires the dataflow analysis");
+    }
+    let loaded_baseline = command.baseline.as_deref().map(load_report).transpose()?;
+    let mut report = run_analysis(&command, engine_config)?;
+    let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
     let failures = gate_failures(&report, command.gate)?;
     let selected_failures = gate::selected_rule_failures(
         &report,
@@ -276,6 +364,7 @@ fn analyze(command: AnalyzeCommand) -> Result<()> {
         command.output_file.as_deref(),
     );
     write_destination(command.output_file.as_deref(), &report, format)?;
+    write_sidecar_outputs(&command, &report)?;
     if !selected_failures.is_empty() {
         bail!("repository gate failed:\n{}", selected_failures.join("\n"));
     }
@@ -285,10 +374,20 @@ fn analyze(command: AnalyzeCommand) -> Result<()> {
     Ok(())
 }
 
-fn run_analysis(command: &AnalyzeCommand, config: &toml::Value) -> Result<Report> {
-    let config = command
-        .scope
-        .engine_config_with_analyses(config, &command.analysis)?;
+fn write_sidecar_outputs(command: &AnalyzeCommand, report: &Report) -> Result<()> {
+    for (destination, format) in [
+        (command.json_output.as_deref(), OutputFormat::Json),
+        (command.sarif_output.as_deref(), OutputFormat::Sarif),
+        (command.html_output.as_deref(), OutputFormat::Html),
+    ] {
+        if let Some(path) = destination {
+            write_destination(Some(path), report, format)?;
+        }
+    }
+    Ok(())
+}
+
+fn run_analysis(command: &AnalyzeCommand, config: Config) -> Result<Report> {
     api::analyze(&AnalyzeOptions {
         root: command.scope.path.clone(),
         config,
@@ -299,9 +398,11 @@ fn run_analysis(command: &AnalyzeCommand, config: &toml::Value) -> Result<Report
     })
 }
 
-fn attach_baseline(report: &mut Report, baseline: Option<&Path>) -> Result<Option<Report>> {
-    if let Some(path) = baseline {
-        let baseline = load_report(path)?;
+fn attach_loaded_baseline(
+    report: &mut Report,
+    baseline: Option<Report>,
+) -> Result<Option<Report>> {
+    if let Some(baseline) = baseline {
         report.validate_baseline(&baseline)?;
         report.baseline_comparison = Some(report.compare_to(&baseline));
         return Ok(Some(baseline));
@@ -389,12 +490,19 @@ pub(crate) fn ensure_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> Result<()> {
+    match std::io::stdout().lock().write_all(bytes) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
 pub(crate) fn write_text_output(path: Option<&Path>, rendered: &str) -> Result<()> {
     if let Some(path) = path {
         ensure_parent_dir(path)?;
         std::fs::write(path, rendered)?;
     } else {
-        print!("{rendered}");
+        write_stdout_bytes(rendered.as_bytes())?;
     }
     Ok(())
 }
