@@ -20,16 +20,19 @@ echo "==> Installer distribution"
 sh scripts/test-install-agent-workflow.sh
 sh scripts/test-install.sh
 
+echo "==> GitHub Action"
+bash scripts/test-github-action.sh
+
 echo "==> Report app"
 (
     cd web/report-app
     npm ci
+    npm run typecheck
     npm test
     npm run build
     npm run test:e2e
 )
-cmp assets/report-app.js crates/reforge-output/assets/report-app.js
-cmp assets/report-app.css crates/reforge-output/assets/report-app.css
+git diff --exit-code -- crates/reforge-output/assets/report-app.js crates/reforge-output/assets/report-app.css
 
 echo "==> Release analyzer and full-rule self audit"
 cargo build --locked --release -p reforge-cli
@@ -45,12 +48,29 @@ grep -Fx assets/report-app.js target/reforge-output-package-files.txt
 grep -Fx build.rs target/reforge-engine-package-files.txt
 grep -Fx src/main.rs target/reforge-cli-package-files.txt
 
-echo "==> Documentation"
+echo "==> Documentation, sample, and Playground"
 if ! command -v mdbook >/dev/null 2>&1; then
-    echo "error: mdbook 0.5.4 is required; install it with: cargo install mdbook --version 0.5.4 --locked" >&2
+    echo "error: mdbook 0.5.x (>= 0.5.4) is required; install it with: cargo install mdbook --version 0.5.4 --locked" >&2
     exit 1
 fi
-test "$(mdbook --version)" = "mdbook v0.5.4"
-sh scripts/build-docs.sh target/docs-site
+mdbook_version=$(mdbook --version)
+case "$mdbook_version" in
+    "mdbook v0.5."*)
+        mdbook_patch=${mdbook_version#"mdbook v0.5."}
+        mdbook_patch=${mdbook_patch%%[!0-9]*}
+        if [ -z "$mdbook_patch" ] || [ "$mdbook_patch" -lt 4 ]; then
+            echo "error: mdbook >= 0.5.4 (0.5.x) is required, found: $mdbook_version" >&2
+            exit 1
+        fi
+        if [ "$mdbook_version" != "mdbook v0.5.4" ]; then
+            echo "warning: CI pins mdbook v0.5.4; continuing with $mdbook_version" >&2
+        fi
+        ;;
+    *)
+        echo "error: mdbook 0.5.x (>= 0.5.4) is required, found: $mdbook_version" >&2
+        exit 1
+        ;;
+esac
+REFORGE_BIN="$repo_root/target/release/reforge" node scripts/build-pages.mjs target/docs-site
 
 echo "Local CI gate passed."

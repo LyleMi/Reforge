@@ -27,7 +27,7 @@ reforge analyze . --analysis dataflow --output json --reproducible       # Dataf
 reforge analyze . --analysis codebase --analysis dataflow --reproducible # Combined (shared index)
 ```
 
-- **Formats:** `--output human|html|json|yaml|sarif`, `--output-file PATH`.
+- **Formats:** `--output human|html|json|yaml|sarif`, `--output-file PATH`, plus optional single-scan multi-format sidecars (`--json-output PATH`, `--sarif-output PATH`, `--html-output PATH`) to emit multiple formats from one workspace scan.
 - **Debug sidecars (opt-in):** `--metrics-output metrics.json`, `--flow-ir-output flow-ir.json`, `--diagnostics-output diagnostics.json`.
 - **Inspect & override:** `reforge init`, `reforge config {validate,show}`, `reforge rules --output json`, `--set key=value`.
 - **Comments:** `reforge comments pick . --candidates` and `reforge comments clean . --text '...' [--apply | --all --apply]` ([comments.md](comments.md)).
@@ -78,7 +78,7 @@ reforge analyze . --output json --output-file current.json \
 
 - `--gate all --gate-rule ...` rejects all current findings for selected rules; `--gate new --gate-rule ...` accepts `unchanged` findings and rejects `new`, `updated`, or `unknown` (including unprovable disappearances).
 - Fails closed on missing/disabled selected rules, partial/unsupported rule coverage, empty scans, or unreviewed scope/ignore/suppression/semantic/config changes (normal source file adds/removes preserve scope fingerprints).
-- **Starter config:** [`examples/repository-gate/reforge.toml`](../examples/repository-gate/reforge.toml) — run baseline generation with `--config examples/repository-gate/reforge.toml --output json --output-file <outside-tree>/baseline.json --diagnostics-output <outside-tree>/diagnostics.json --reproducible` (store baselines outside scanned trees; run repos sequentially), then gate subsequent runs with `--baseline ... --gate new --gate-rule ...`.
+- **Starter config:** [`examples/repository-gate/reforge.toml`](https://github.com/LyleMi/Reforge/blob/main/examples/repository-gate/reforge.toml) — run baseline generation with `--config examples/repository-gate/reforge.toml --output json --output-file <outside-tree>/baseline.json --diagnostics-output <outside-tree>/diagnostics.json --reproducible` (store baselines outside scanned trees; run repos sequentially), then gate subsequent runs with `--baseline ... --gate new --gate-rule ...`.
 
 ## Troubleshooting
 

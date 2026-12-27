@@ -146,27 +146,35 @@ function MeasurementRow({ item, locale }: { item: Measurement; locale: Locale })
 
 function FlowWitnessView({ evidence, locale }: { evidence: Evidence; locale: Locale }) {
   const witness = evidence.witness;
-  if (!witness) return null;
+  if (!witness?.source || !witness.sink) return null;
+  const steps = Array.isArray(witness.ordered_steps) ? witness.ordered_steps : [];
   return (
     <section className="flow-witness" aria-label={t(locale, "witness")}>
       <div className="section-label">{t(locale, "witness")}</div>
       <div className="witness-endpoints">
-        <b>{witness.source.symbol}</b>
+        <span className="witness-endpoint">
+          <b>{witness.source.symbol}</b>
+          <small>{locationLabel(witness.source.path, witness.source.line)}</small>
+        </span>
         <span aria-hidden="true">→</span>
-        <b>{witness.sink.symbol}</b>
+        <span className="witness-endpoint">
+          <b>{witness.sink.symbol}</b>
+          <small>{locationLabel(witness.sink.path, witness.sink.line)}</small>
+        </span>
       </div>
       <small>
         {witness.function_hops} {t(locale, "functionHops")} · {witness.module_hops}{" "}
         {t(locale, "moduleHops")} · {translatedLabel(locale, witness.resolution)}
       </small>
       <ol>
-        {witness.ordered_steps.map((step, index) => (
+        {steps.map((step, index) => (
           <li key={`${step.path}-${step.symbol}-${index}`}>
             <span>{index + 1}</span>
             <div>
               <b>{step.symbol}</b>
               <small>
                 {translatedLabel(locale, step.operation)} · {locationLabel(step.path, step.line)}
+                {step.resolution ? ` · ${translatedLabel(locale, step.resolution)}` : ""}
               </small>
             </div>
           </li>
@@ -222,14 +230,17 @@ function EvidenceView({
   locale,
   copiedKey,
   onCopy,
+  activeRuleFilter,
   onFilterRule,
 }: {
   evidence: Evidence;
   locale: Locale;
   copiedKey: string | null;
   onCopy: (key: string, text: string) => void;
+  activeRuleFilter?: string;
   onFilterRule?: (rule: string) => void;
 }) {
+  const isRuleFiltered = activeRuleFilter === evidence.rule;
   return (
     <article className="evidence" data-testid="evidence">
       <div className="evidence-heading">
@@ -239,7 +250,8 @@ function EvidenceView({
             {onFilterRule ? (
               <button
                 type="button"
-                className="rule-action-btn"
+                className={`rule-action-btn${isRuleFiltered ? " is-active" : ""}`}
+                aria-pressed={isRuleFiltered}
                 onClick={() => onFilterRule(evidence.rule)}
               >
                 {t(locale, "filterByRule")}
@@ -294,6 +306,7 @@ export function IssueDetail({
   baseline,
   locale,
   headingRef,
+  activeRuleFilter,
   onFilterRule,
 }: {
   issue: Issue;
@@ -302,6 +315,7 @@ export function IssueDetail({
   baseline: string;
   locale: Locale;
   headingRef: React.RefObject<HTMLHeadingElement | null>;
+  activeRuleFilter?: string;
   onFilterRule?: (rule: string) => void;
 }) {
   const { copiedKey, triggerCopy } = useCopyStatus();
@@ -344,6 +358,7 @@ export function IssueDetail({
             key={evidence.id}
             copiedKey={copiedKey}
             onCopy={triggerCopy}
+            activeRuleFilter={activeRuleFilter}
             onFilterRule={onFilterRule}
           />
         ))}

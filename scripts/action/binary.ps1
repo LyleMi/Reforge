@@ -1,5 +1,41 @@
 # Binary resolution, SHA-256 verification, and extraction for Windows GitHub Action.
 
+function Enable-Tls12 {
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch {}
+}
+
+function Get-WindowsArchitecture {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:PROCESSOR_ARCHITEW6432 -and $env:PROCESSOR_ARCHITEW6432.Trim()) {
+        [void]$candidates.Add($env:PROCESSOR_ARCHITEW6432.Trim().ToUpperInvariant())
+    }
+    try {
+        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+        if ($null -ne $osArch) {
+            [void]$candidates.Add(([string]$osArch).ToUpperInvariant())
+        }
+    } catch {}
+    if ($env:PROCESSOR_ARCHITECTURE -and $env:PROCESSOR_ARCHITECTURE.Trim()) {
+        [void]$candidates.Add($env:PROCESSOR_ARCHITECTURE.Trim().ToUpperInvariant())
+    }
+
+    foreach ($candidate in $candidates) {
+        switch ($candidate) {
+            "ARM64"   { return "arm64" }
+            "AARCH64" { return "arm64" }
+            "X64"     { return "x86_64" }
+            "AMD64"   { return "x86_64" }
+            "X86_64"  { return "x86_64" }
+            "X86"     { return "x86" }
+            "ARM"     { return "arm" }
+        }
+    }
+    if ([System.Environment]::Is64BitOperatingSystem) { return "x86_64" }
+    return "x86"
+}
+
 function Download-Asset {
     param(
         [string]$Uri,
@@ -10,9 +46,7 @@ function Download-Asset {
         Copy-Item -LiteralPath $parsed.LocalPath -Destination $OutFile -Force
         return
     }
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    } catch {}
+    Enable-Tls12
     Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
 }
 
@@ -30,6 +64,49 @@ function Resolve-LocalReforgeBinary {
     return $resolved
 }
 
+function Resolve-RedirectReleaseTag {
+    param(
+        [string]$Uri,
+        [string]$Token = ""
+    )
+    Enable-Tls12
+    $headers = @{ "User-Agent" = "reforge-github-action" }
+    if ($Token) {
+        $parsedTarget = $null
+        if ([Uri]::TryCreate($Uri, [UriKind]::Absolute, [ref]$parsedTarget) -and ($parsedTarget.Host -eq "github.com" -or $parsedTarget.IsLoopback)) {
+            $headers["Authorization"] = "Bearer $Token"
+        }
+    }
+
+    $resp = $null
+    try {
+        $resp = Invoke-WebRequest -UseBasicParsing -Method Head -Headers $headers -Uri $Uri
+    } catch {
+        $resp = Invoke-WebRequest -UseBasicParsing -Headers $headers -Uri $Uri
+    }
+
+    $finalUri = ""
+    if ($null -ne $resp -and $null -ne $resp.BaseResponse) {
+        if ($resp.BaseResponse.PSObject.Properties["ResponseUri"] -and $resp.BaseResponse.ResponseUri) {
+            $finalUri = [string]$resp.BaseResponse.ResponseUri.AbsoluteUri
+        } elseif ($resp.BaseResponse.PSObject.Properties["RequestMessage"] -and $resp.BaseResponse.RequestMessage -and $resp.BaseResponse.RequestMessage.RequestUri) {
+            $finalUri = [string]$resp.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
+        }
+    }
+    if (-not $finalUri -and $null -ne $resp -and $null -ne $resp.Headers -and $resp.Headers["Location"]) {
+        $finalUri = [string]$resp.Headers["Location"]
+    }
+    if (-not $finalUri) {
+        return ""
+    }
+    $parsedFinal = $null
+    if ([Uri]::TryCreate($finalUri, [UriKind]::Absolute, [ref]$parsedFinal)) {
+        $segments = $parsedFinal.AbsolutePath.TrimEnd('/') -split '/'
+        return [string]$segments[-1]
+    }
+    return [string](($finalUri.TrimEnd('/') -split '/')[-1])
+}
+
 function Resolve-ReleaseTag {
     param(
         [string]$RequestedVersion,
@@ -40,18 +117,9 @@ function Resolve-ReleaseTag {
         if ($env:REFORGE_LATEST_VERSION) {
             $tag = $env:REFORGE_LATEST_VERSION.Trim()
         } else {
-            try {
-                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            } catch {}
-            $headers = @{
-                "User-Agent" = "reforge-github-action"
-                "Accept"     = "application/vnd.github+json"
-            }
-            if ($env:GITHUB_TOKEN) {
-                $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
-            }
-            $releaseInfo = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$Repository/releases/latest"
-            $tag = [string]$releaseInfo.tag_name
+            $latestUri = if ($env:REFORGE_LATEST_URL) { $env:REFORGE_LATEST_URL.Trim() } else { "https://github.com/$Repository/releases/latest" }
+            $token = if ($env:GITHUB_TOKEN) { $env:GITHUB_TOKEN.Trim() } else { "" }
+            $tag = Resolve-RedirectReleaseTag -Uri $latestUri -Token $token
         }
     }
     if ($tag -notmatch '^v[0-9][0-9A-Za-z._-]*$') {
@@ -84,13 +152,29 @@ function Test-ArchiveSha256 {
     Write-Host "Verified SHA-256 checksum for $Asset"
 }
 
+function Assert-RegularExtractedBinary {
+    param(
+        [string]$Path,
+        [string]$Asset
+    )
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Fail-Action "Release archive $Asset does not contain reforge.exe"
+    }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Fail-Action "Release archive $Asset contains a reparse point/symlink instead of a regular reforge.exe binary"
+    }
+}
+
 function Resolve-ReforgeBinary {
     param([hashtable]$Spec)
     if ($Spec.BinaryInput) {
         return (Resolve-LocalReforgeBinary -Candidate $Spec.BinaryInput)
     }
-    if (-not [System.Environment]::Is64BitOperatingSystem) {
-        Fail-Action "Windows releases currently require x86_64"
+
+    $windowsArch = Get-WindowsArchitecture
+    if ($windowsArch -ne "x86_64") {
+        Fail-Action "Windows releases currently support x86_64 only (detected: $windowsArch)"
     }
 
     $tag = Resolve-ReleaseTag -RequestedVersion $Spec.Version -Repository $Spec.Repository
@@ -107,9 +191,7 @@ function Resolve-ReforgeBinary {
     $unpacked = Join-Path $Spec.WorkTmp "unpacked"
     Expand-Archive -LiteralPath $archivePath -DestinationPath $unpacked -Force
     $extractedBin = Join-Path $unpacked "reforge.exe"
-    if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {
-        Fail-Action "Release archive $asset does not contain reforge.exe"
-    }
+    Assert-RegularExtractedBinary -Path $extractedBin -Asset $asset
 
     $expectedVersion = $tag.Substring(1)
     $verRes = Invoke-NativeCapture -Executable $extractedBin -Arguments @("--version")
@@ -117,7 +199,7 @@ function Resolve-ReforgeBinary {
         Fail-Action "Downloaded binary reports '$($verRes.Output)', expected 'reforge $expectedVersion'"
     }
 
-    $installDir = Join-Path $Spec.BaseTmp ("reforge-action-bin-" + [guid]::NewGuid().ToString("N"))
+    $installDir = Join-Path $Spec.BaseTmp ("reforge-action-bin-" + [System.IO.Path]::GetRandomFileName())
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     $installedBin = Join-Path $installDir "reforge.exe"
     Copy-Item -LiteralPath $extractedBin -Destination $installedBin -Force

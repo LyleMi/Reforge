@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="See how Reforge finds the bad code habits agents leave across a repository.">
-    <title>Reforge Playground</title>
+    <title>Reforge Agent Code Habits</title>
     <link rel="stylesheet" href="styles.css">
   </head>
   <body>
@@ -18,7 +18,7 @@
         <h1 data-i18n="headline">Fix the bad habits agents leave in your codebase.</h1>
         <div class="hero-intro">
           <p data-i18n="intro">The patch works. The tests pass. But the agent copied an old workaround, crossed a boundary, or bent dependencies around the task. Reforge finds the pattern behind the patch—and shows the evidence needed to fix it.</p>
-          <a href="#examples" class="start-link" data-i18n="startReview">See three agent habits <span aria-hidden="true">↓</span></a>
+          <a href="#examples" class="start-link"><span data-i18n="startReview">See three agent habits</span><span aria-hidden="true">↓</span></a>
         </div>
       </div>
       <div class="hero-glow" aria-hidden="true"></div>
@@ -28,12 +28,12 @@
       <section id="examples" class="scenario-section" aria-labelledby="scenarios-heading">
         <div class="section-heading"><div><p class="eyebrow" data-i18n="chooseLabel">Three plausible patches. Three repository-level mistakes.</p><h2 id="scenarios-heading" data-i18n="scenarios">Choose the habit you want to inspect.</h2></div><p data-i18n="scenarioHelp">Each example starts with a small agent task, then connects the patch to the wider pattern it damages.</p></div>
         <div id="scenario-cards" class="scenario-cards"></div>
-        <p class="fixture-note light"><span aria-hidden="true">●</span><span data-i18n="fixtureNote">These are small, built-in fixtures—not your repository. Nothing is uploaded.</span></p>
+        <p class="fixture-note light"><span aria-hidden="true">●</span><span data-i18n="fixtureNote">Small, built-in repositories. Real analyzer output. Nothing is uploaded.</span></p>
       </section>
 
-      <article id="scenario-detail" class="review-desk" aria-live="polite" hidden>
+      <article id="scenario-detail" class="review-desk" aria-labelledby="review-title" aria-live="polite" hidden>
         <header class="review-intro">
-          <div><p class="eyebrow" data-i18n="nowReviewing">Now reviewing</p><h2 id="review-title"></h2><p id="review-setup"></p></div>
+          <div><p class="eyebrow" data-i18n="nowReviewing">Agent habit under review</p><h2 id="review-title"></h2><p id="review-setup"></p></div>
         </header>
         <header class="review-brief">
           <div><span data-i18n="maintainerTask">The task</span><strong id="maintainer-task"></strong></div>
@@ -41,39 +41,39 @@
           <div><span data-i18n="repositoryConflict">Why it does not fit</span><strong id="repository-conflict"></strong></div>
         </header>
 
-        <aside class="result-pane">
+        <aside class="result-pane" aria-labelledby="scenario-title">
           <div class="pane-heading"><div><p class="eyebrow" data-i18n="reviewResult">Repository evidence</p><h2 id="scenario-title"></h2></div><span id="result-status" class="status-chip" data-i18n="generatedEvidence">Real analyzer output</span></div>
-          <div id="result-loading" class="result-state" data-i18n="loadingReport">Loading generated evidence…</div>
+          <div id="result-loading" class="result-state" data-i18n="loadingReport">Loading analyzer output…</div>
           <div id="result-error" class="result-state error-state" hidden></div>
           <div id="result-content" hidden>
             <p id="plain-explanation" class="plain-explanation"></p>
-            <section class="evidence-view" aria-labelledby="evidence-view-title"><div class="section-label" id="evidence-view-title" data-i18n="evidenceShape">Evidence shape</div><div id="special-evidence"></div></section>
-            <section class="report-facts">
-              <div class="section-label" data-i18n="reportFacts">Report facts</div>
+            <section class="evidence-view" aria-labelledby="evidence-view-title"><div class="section-label" id="evidence-view-title" data-i18n="evidenceShape">Why Reforge flagged it</div><div id="special-evidence"></div></section>
+            <section class="report-facts" aria-labelledby="report-facts-title">
+              <div class="section-label" id="report-facts-title" data-i18n="reportFacts">Analyzer facts</div>
               <div class="fact-row"><code id="scenario-rule"></code><span id="issue-maturity"></span><span id="coverage-status"></span></div>
               <dl id="measurements" class="measurements"></dl>
               <div id="evidence-locations" class="evidence-locations"></div>
             </section>
             <details class="technical-details"><summary data-i18n="technicalDetails">Technical details</summary><h3 id="issue-title"></h3><p id="issue-guidance"></p><p id="evidence-message"></p></details>
           </div>
-          <a id="report-link" class="report-link" href="#"><span data-i18n="openReport">Open full report</span><span aria-hidden="true">↗</span></a>
+          <a id="report-link" class="report-link" href="#"><span data-i18n="openReport">Open the complete generated report</span><span aria-hidden="true">↗</span></a>
         </aside>
 
-        <section class="code-pane">
+        <section class="code-pane" aria-labelledby="change-title">
           <div class="pane-heading"><div><p class="eyebrow" data-i18n="agentPatch">Agent patch</p><h2 id="change-title"></h2></div><span id="scenario-language" class="language-chip"></span></div>
           <div id="content-tabs" class="tabs" role="tablist" aria-label="Review content">
-            <button role="tab" aria-selected="true" data-tab="patch" data-i18n="patch">Patch</button>
-            <button role="tab" aria-selected="false" data-tab="context" data-i18n="repositoryContext">Repository context</button>
-            <button role="tab" aria-selected="false" data-tab="source" data-i18n="fullSource">Full source</button>
-            <button role="tab" aria-selected="false" data-tab="config" data-i18n="configuration">Config</button>
-            <button role="tab" aria-selected="false" data-tab="command" data-i18n="reproduce">Command</button>
+            <button id="tab-patch" type="button" role="tab" aria-selected="true" aria-controls="patch-panel" data-tab="patch" data-i18n="patch">Patch</button>
+            <button id="tab-context" type="button" role="tab" aria-selected="false" aria-controls="context-panel" data-tab="context" data-i18n="repositoryContext">Repository context</button>
+            <button id="tab-source" type="button" role="tab" aria-selected="false" aria-controls="source-panel" data-tab="source" data-i18n="fullSource">Full source</button>
+            <button id="tab-config" type="button" role="tab" aria-selected="false" aria-controls="config-panel" data-tab="config" data-i18n="configuration">Config</button>
+            <button id="tab-command" type="button" role="tab" aria-selected="false" aria-controls="command-panel" data-tab="command" data-i18n="reproduce">Command</button>
           </div>
           <div id="file-tabs" class="file-tabs" role="tablist" aria-label="Files"></div>
-          <section id="patch-panel" class="tab-panel" role="tabpanel"><div id="patch-files" class="source-files"></div></section>
-          <section id="context-panel" class="tab-panel" role="tabpanel" hidden><p id="context-note" class="context-note"></p><div id="context-files" class="source-files"></div></section>
-          <section id="source-panel" class="tab-panel" role="tabpanel" hidden><div id="source-files" class="source-files"></div></section>
-          <section id="config-panel" class="tab-panel" role="tabpanel" hidden><div class="panel-toolbar"><span>reforge.toml</span><button type="button" class="copy-code-btn" data-copy-target="scenario-config" data-i18n="copy">Copy</button></div><pre><code id="scenario-config"></code></pre></section>
-          <section id="command-panel" class="tab-panel" role="tabpanel" hidden><div class="panel-toolbar"><span>shell</span><button type="button" class="copy-code-btn" data-copy-target="scenario-command" data-i18n="copy">Copy</button></div><pre><code id="scenario-command"></code></pre><p class="command-note" data-i18n="commandNote">Run from the Reforge repository after building the CLI.</p></section>
+          <section id="patch-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-patch"><div id="patch-files" class="source-files"></div></section>
+          <section id="context-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-context" hidden><p id="context-note" class="context-note"></p><div id="context-files" class="source-files"></div></section>
+          <section id="source-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-source" hidden><div id="source-files" class="source-files"></div></section>
+          <section id="config-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-config" hidden><div class="panel-toolbar"><span>reforge.toml</span><button type="button" class="copy-code-btn" data-copy-target="scenario-config" data-i18n="copy">Copy</button></div><pre><code id="scenario-config"></code></pre></section>
+          <section id="command-panel" class="tab-panel" role="tabpanel" aria-labelledby="tab-command" hidden><div class="panel-toolbar"><span>shell</span><button type="button" class="copy-code-btn" data-copy-target="scenario-command" data-i18n="copy">Copy</button></div><pre><code id="scenario-command"></code></pre><p class="command-note" data-i18n="commandNote">Run from the Reforge repository after building the CLI.</p></section>
         </section>
       </article>
     </main>

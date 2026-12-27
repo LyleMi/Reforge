@@ -9,7 +9,6 @@ include-generated = false
 no-gitignore = false
 exclude-tests = false
 ignore-paths = [
-  "assets/report-app.js",
   "crates/reforge-output/assets/report-app.js",
   "web/report-app/src/vite-env.d.ts",
   "playground/fixtures",
@@ -101,7 +100,7 @@ reason = "Playground fixture IDs are intentionally mirrored between the static p
 [[suppressions]]
 rule = "reforge.codebase.vocabulary_drift"
 path = "crates/reforge-engine/src/detectors/manifest/specs.rs"
-reason = "The standalone reforge-calibrate crate intentionally declares its own calibration corpus language list without depending on engine internals."
+reason = "Engine detector capability lists in manifest/specs.rs represent live supported languages, while reforge-calibrate's REQUIRED_LANGUAGES pins the frozen 5-language calibration corpus contract independently of live engine capabilities (and reforge-engine keeps manifest constants crate-private)."
 
 [[suppressions]]
 rule = "reforge.dataflow.flow_fan_out"

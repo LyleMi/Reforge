@@ -498,11 +498,6 @@ pre,
   line-height: 1.45;
 }
 
-.section-action {
-  margin: -1.6rem 0 3rem;
-  font-weight: 700;
-}
-
 @media (max-width: 760px) {
   :root {
     --page-padding: 16px;

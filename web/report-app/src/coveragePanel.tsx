@@ -172,16 +172,33 @@ export function CoverageAlert({
   locale: Locale;
   onInspectCoverage?: () => void;
 }) {
-  const partial = analyses.filter(
-    name => !["observed", "not_applicable"].includes(report.coverage[name].status),
+  const unsupported = analyses.filter(
+    name => report.coverage[name].status === "unsupported",
   );
-  if (!partial.length) return null;
+  const partial = analyses.filter(
+    name => !["observed", "not_applicable", "unsupported"].includes(report.coverage[name].status),
+  );
+  if (!unsupported.length && !partial.length) return null;
+
+  const segments: string[] = [];
+  if (unsupported.length) {
+    segments.push(
+      `${t(locale, "coverageUnsupported")}: ${unsupported.map(name => translatedLabel(locale, name)).join(", ")}`,
+    );
+  }
+  if (partial.length) {
+    segments.push(
+      `${t(locale, "coveragePartial")}: ${partial.map(name => translatedLabel(locale, name)).join(", ")}`,
+    );
+  }
+
   return (
-    <div className="coverage-alert" role="status">
+    <div
+      className={`coverage-alert${unsupported.length ? " is-unsupported" : ""}`}
+      role="status"
+    >
       <span className="alert-dot" aria-hidden="true" />
-      <p>
-        {t(locale, "coveragePartial")}: {partial.map(name => translatedLabel(locale, name)).join(", ")}
-      </p>
+      <p>{segments.join(" · ")}</p>
       {onInspectCoverage ? (
         <button type="button" className="alert-action" onClick={onInspectCoverage}>
           {t(locale, "jumpToCoverage")} →

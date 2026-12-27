@@ -93,11 +93,15 @@ test("supports keyboard search shortcut, rule filtering, and coverage jump", asy
   await page.keyboard.press("/");
   const search = page.getByLabel("Filter issues");
   await expect(search).toBeFocused();
-  await page.locator(".rule-action-btn").first().click();
+  const ruleButton = page.locator(".rule-action-btn").first();
+  await expect(ruleButton).toHaveAttribute("aria-pressed", "false");
+  await ruleButton.click();
+  await expect(ruleButton).toHaveAttribute("aria-pressed", "true");
   await expect(search).not.toHaveValue("");
   await expect(page.locator(".reset-inline")).toBeVisible();
   await page.locator(".reset-inline").click();
   await expect(search).toHaveValue("");
+  await expect(ruleButton).toHaveAttribute("aria-pressed", "false");
   const alertAction = page.locator(".coverage-alert .alert-action");
   if (await alertAction.count()) {
     await alertAction.click();

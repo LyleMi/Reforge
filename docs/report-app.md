@@ -13,11 +13,11 @@ The offline React UI renders schema 27 reports (`reforge analyze . --output html
 - **Deep links & locale:** selecting an Issue updates `#issue=<id>` for shareable links; switch between `EN` and `中文` (persisted via `?lang=en|zh-CN` and local storage).
 - **Coverage receipts:** the top banner links straight to the **Coverage** panel, showing per-language capability receipts, active rules, disabled rules, and explicit limitations.
 
-## Local development & asset sync
+## Local development & embedded assets
 
 ```sh
 cd web/report-app
-npm ci && npm test && npm run test:e2e && npm run build
+npm ci && npm test && npm run build && npm run test:e2e
 ```
 
-Commit `web/report-app` changes together with regenerated `assets/report-app.{js,css}` and synchronized `crates/reforge-output/assets/report-app.{js,css}` (embedded into `reforge-output` for offline HTML rendering).
+`npm run build` emits directly to `crates/reforge-output/assets/report-app.{js,css}` (embedded into `reforge-output` for offline HTML rendering). Commit `web/report-app` changes together with regenerated `crates/reforge-output/assets/report-app.{js,css}`.

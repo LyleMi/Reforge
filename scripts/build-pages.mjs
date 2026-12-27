@@ -9,7 +9,8 @@ import { scenarios as playgroundScenarioDefinitions } from "../playground/scenar
 const root = resolve(import.meta.dirname, "..");
 const site = resolve(root, process.argv[2] ?? "_site");
 const configuredBinary = process.env.REFORGE_BIN;
-const binary = configuredBinary ? resolve(root, configuredBinary) : resolve(root, "target/release/reforge");
+const binaryName = process.platform === "win32" ? "reforge.exe" : "reforge";
+const binary = configuredBinary ? resolve(root, configuredBinary) : resolve(root, "target/release", binaryName);
 
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, stdio: "inherit" });

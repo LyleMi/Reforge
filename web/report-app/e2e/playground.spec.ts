@@ -1,11 +1,10 @@
 import { expect, test } from "@playwright/test";
+import { scenarios } from "../../../playground/scenarios.js";
 
 const playgroundUrl = "http://127.0.0.1:4174/playground/";
-const rules = {
-  "typescript-service-bypass": "reforge.dataflow.adapter_flow_bypass",
-  "python-duplicated-validation": "reforge.codebase.shadowed_abstraction",
-  "typescript-helper-cycle": "reforge.codebase.dependency_cycle",
-};
+const rules = Object.fromEntries(
+  Object.entries(scenarios).map(([id, definition]) => [id, definition.rule]),
+);
 
 test("leads with agent code habits and lets users inspect one", async ({ page }) => {
   await page.goto(`${playgroundUrl}?lang=en`);

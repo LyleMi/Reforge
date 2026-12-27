@@ -36,6 +36,14 @@ jobs:
         working-directory: web/report-app
         run: npm ci
 
+      - name: Run report app typecheck
+        working-directory: web/report-app
+        run: npm run typecheck
+
+      - name: Run report app tests
+        working-directory: web/report-app
+        run: npm test
+
       - name: Build report app
         working-directory: web/report-app
         run: npm run build
@@ -44,7 +52,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add assets/report-app.js assets/report-app.css crates/reforge-output/assets/report-app.js crates/reforge-output/assets/report-app.css
+          git add crates/reforge-output/assets/report-app.js crates/reforge-output/assets/report-app.css
           if git diff --cached --quiet; then
             echo "Embedded assets are already current."
           else

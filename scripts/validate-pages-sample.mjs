@@ -7,7 +7,6 @@ const MIN_ISSUES = 8;
 const MAX_ISSUES = 40;
 const MIN_EVIDENCE_RULES = 3;
 const GENERATED_REPORT_ASSETS = [
-  "assets/report-app.js",
   "crates/reforge-output/assets/report-app.js",
 ];
 

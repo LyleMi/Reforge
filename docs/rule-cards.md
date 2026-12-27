@@ -51,3 +51,14 @@ All 43 core rules are currently `preview`, `default_enabled = false`, `validatio
 | `reforge.dataflow.flow_fan_out` | One exact source reaches many cross-module sinks. | exact Flow IR | fan-out/narrow | orchestrators |
 
 **Scope notes:** `redefined_name` checks direct undecorated `def`/`async def`/`class` per lexical scope (incl. tests; skips decorators and conditional/loop/try branches). `low_module_cohesion` (Python) links undecorated module functions on unshadowed bare-name calls with shared concept. `duplicate_file` hashes complete decoded source (≥ `min-duplicate-file-lines`, default 20; whitespace/comments significant).
+
+## Diff-check guard & ratchet rules (`reforge check`)
+
+In addition to the 43 `reforge analyze` registry rules above, `reforge check` evaluates four diff-scoped local rules (selectable individually via `--rule <id>`; see [Diff Check & Agent Workflows](agent-workflows.md)):
+
+| Rule | Inspection claim | Trigger / configuration | Legitimate exceptions |
+| --- | --- | --- | --- |
+| `reforge.architecture.surface_ratchet` | Added production code introduces a new CLI flag (`new_cli_flag`), environment variable read (`new_env_var`), or `legacy`/`compat`/`fallback` branch (`new_compat_branch`). | Opt-in `[architecture.ratchets]` flags (`forbid-new-cli-flags`, `forbid-new-env-vars`, `forbid-new-compat-branches`); skips comments, non-code extensions, test paths, and `scope.ignore-paths`. | Reviewed surface additions (`--advisory` or updating `[architecture.ratchets]` with `--allow-config-changes`) |
+| `reforge.anti_gaming.config_tampering` | Diff weakens `reforge.toml` (adds suppressions, disables/removes rules, narrows scope, relaxes thresholds, removes architecture contracts, or disables `forbid-new-*` ratchets). | Enabled by default in `reforge check`. | Human-reviewed policy changes (`--allow-config-changes`) |
+| `reforge.anti_gaming.test_weakening` | Diff adds test skips/ignores, introduces vacuous/tautological assertions, or deletes test assertions without substantive replacement. | Enabled by default in `reforge check`. | Intentional test removals/refactors reviewed with `--advisory` |
+| `reforge.anti_gaming.coverage_regression` | Suppressed evidence increases or `unresolved_*` coverage limitations grow when baseline Issues disappear. | Enabled by default in `reforge check --baseline`. | Reviewed baseline regeneration |

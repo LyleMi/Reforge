@@ -36,11 +36,20 @@ cmp "$audit_dir/metrics.json" "$audit_dir/metrics-repeat.json"
 cmp "$audit_dir/flow-ir.json" "$audit_dir/flow-ir-repeat.json"
 
 test "$(jq '.schema_version' "$audit_dir/codebase.json")" = "27"
+test "$(jq '.schema_version' "$audit_dir/dataflow.json")" = "27"
+test "$(jq '.schema_version' "$audit_dir/combined.json")" = "27"
 
-issue_count=$(jq '.summary.issue_count' "$audit_dir/codebase.json")
-if [ "$issue_count" != "0" ]; then
-    echo "error: Codebase self-audit reported $issue_count issue(s):" >&2
+codebase_issue_count=$(jq '.summary.issue_count' "$audit_dir/codebase.json")
+if [ "$codebase_issue_count" != "0" ]; then
+    echo "error: Codebase self-audit reported $codebase_issue_count issue(s):" >&2
     jq -r '.issues[] | "  - [\(.evidence[0].rule)] \(.title)"' "$audit_dir/codebase.json" >&2
+    exit 1
+fi
+
+dataflow_issue_count=$(jq '.summary.issue_count' "$audit_dir/dataflow.json")
+if [ "$dataflow_issue_count" != "0" ]; then
+    echo "error: Dataflow self-audit reported $dataflow_issue_count issue(s):" >&2
+    jq -r '.issues[] | "  - [\(.evidence[0].rule)] \(.title)"' "$audit_dir/dataflow.json" >&2
     exit 1
 fi
 
@@ -49,16 +58,18 @@ jq -S '[.issues[] | {id, content_fingerprint}] | sort_by(.id)' "$audit_dir/dataf
 jq -S -s 'add | sort_by(.id)' "$audit_dir/codebase-issues.json" "$audit_dir/dataflow-issues.json" > "$audit_dir/isolated-union.json"
 jq -S '[.issues[] | {id, content_fingerprint}] | sort_by(.id)' "$audit_dir/combined.json" > "$audit_dir/combined-issues.json"
 cmp "$audit_dir/isolated-union.json" "$audit_dir/combined-issues.json"
+jq -e '(.coverage.codebase.scanned_files // 0) > 0' "$audit_dir/codebase.json" >/dev/null
 jq -s -e '.[0].coverage.codebase == .[1].coverage.codebase' "$audit_dir/codebase.json" "$audit_dir/combined.json" >/dev/null
 jq -s -e '.[0].coverage.dataflow == .[1].coverage.dataflow' "$audit_dir/dataflow.json" "$audit_dir/combined.json" >/dev/null
 jq -e '
-  .coverage.dataflow.status as $status
+  (.coverage.dataflow.scanned_files // 0) > 0
+  and (.coverage.dataflow.status as $status
   | ($status == "observed" or $status == "partial")
   and (if $status == "partial" then (.coverage.dataflow.limitations | length) > 0 else true end)
   and all(
     .coverage.dataflow.languages[];
     if .status == "unsupported" then (.limitations | length) > 0 else true end
-  )
+  ))
 ' "$audit_dir/dataflow.json" >/dev/null
 
-echo "Self-audit gate passed: deterministic schema 27 reports, zero Codebase issues, isolated/combined parity."
+echo "Self-audit gate passed: deterministic schema 27 reports, zero Codebase and Dataflow issues, isolated/combined parity."

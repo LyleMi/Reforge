@@ -38,6 +38,23 @@ parse_bool() {
 is_enabled() { [ "$1" = "1" ]; }
 is_check_mode() { [ "$action_mode" = "check" ]; }
 
+resolve_default_version() {
+    local cargo_toml="${ACTION_SCRIPT_DIR}/../Cargo.toml"
+    local parsed=""
+    if [ -f "$cargo_toml" ]; then
+        parsed="$(awk '
+            $0 == "[workspace.package]" { in_pkg = 1; next }
+            /^\[/ && in_pkg { in_pkg = 0 }
+            in_pkg && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
+        ' "$cargo_toml" 2>/dev/null || true)"
+    fi
+    if [ -n "$parsed" ]; then
+        printf 'v%s' "$parsed"
+    else
+        printf 'v0.4.0'
+    fi
+}
+
 resolve_abs_path() {
     local target="$1"
     if [ -d "$target" ]; then
@@ -89,8 +106,9 @@ case "$action_mode" in
     *) die "Unsupported mode '$action_mode' (expected 'check' or 'analyze')" ;;
 esac
 
-version="$(trim "${INPUT_VERSION:-v0.4.0}")"
-[ -n "$version" ] || version="v0.4.0"
+default_version="$(resolve_default_version)"
+version="$(trim "${INPUT_VERSION:-$default_version}")"
+[ -n "$version" ] || version="$default_version"
 
 target_path="${INPUT_PATH:-.}"
 [ -n "$target_path" ] || target_path="."
@@ -281,30 +299,45 @@ run_analyze_mode() {
     [ -z "$config_path" ] || cmd_args+=("--config" "$config_path")
     append_analysis_flags
     [ -z "$baseline_path" ] || cmd_args+=("--baseline" "$baseline_path")
-    for extra in ${EXTRA_ARGS_ARR[@]+"${EXTRA_ARGS_ARR[@]}"}; do cmd_args+=("$extra"); done
 
-    local json_cmd=("${cmd_args[@]}" "--output" "json" "--output-file" "$json_file")
-    [ -z "$gate_mode" ] || json_cmd+=("--gate" "$gate_mode")
-    for rule_id in ${GATE_RULES_ARR[@]+"${GATE_RULES_ARR[@]}"}; do json_cmd+=("--gate-rule" "$rule_id"); done
+    if extra_args_has_flag "--output" || extra_args_has_flag "--output-file"; then
+        extra_args_has_flag "--json-output" || cmd_args+=("--json-output" "$json_file")
+    else
+        cmd_args+=("--output" "json" "--output-file" "$json_file")
+    fi
 
-    info "Running: reforge analyze ${target_path} (analysis=${analysis_raw})"
-    set +e
-    "${json_cmd[@]}"
-    raw_exit_code=$?
-    set -e
-
-    [ -s "$json_file" ] || return 0
     if [ -n "$sarif_file" ]; then
         mkdir -p "$(dirname "$sarif_file")"
-        info "Writing SARIF report to ${sarif_file}"
-        "${cmd_args[@]}" --output sarif --output-file "$sarif_file" || die "Failed to generate SARIF report at ${sarif_file}"
-        emitted_sarif="$sarif_file"
+        extra_args_has_flag "--sarif-output" || cmd_args+=("--sarif-output" "$sarif_file")
     fi
     if [ -n "$html_file" ]; then
         mkdir -p "$(dirname "$html_file")"
-        info "Writing HTML report to ${html_file}"
-        "${cmd_args[@]}" --output html --output-file "$html_file" || die "Failed to generate HTML report at ${html_file}"
-        emitted_html="$html_file"
+        extra_args_has_flag "--html-output" || cmd_args+=("--html-output" "$html_file")
+    fi
+
+    [ -z "$gate_mode" ] || cmd_args+=("--gate" "$gate_mode")
+    for rule_id in ${GATE_RULES_ARR[@]+"${GATE_RULES_ARR[@]}"}; do cmd_args+=("--gate-rule" "$rule_id"); done
+    for extra in ${EXTRA_ARGS_ARR[@]+"${EXTRA_ARGS_ARR[@]}"}; do cmd_args+=("$extra"); done
+
+    info "Running: reforge analyze ${target_path} (analysis=${analysis_raw})"
+    set +e
+    "${cmd_args[@]}"
+    raw_exit_code=$?
+    set -e
+
+    if [ -n "$sarif_file" ]; then
+        if [ -s "$sarif_file" ]; then
+            emitted_sarif="$sarif_file"
+        elif [ -s "$json_file" ]; then
+            die "Failed to generate SARIF report at ${sarif_file}"
+        fi
+    fi
+    if [ -n "$html_file" ]; then
+        if [ -s "$html_file" ]; then
+            emitted_html="$html_file"
+        elif [ -s "$json_file" ]; then
+            die "Failed to generate HTML report at ${html_file}"
+        fi
     fi
 }
 
@@ -320,6 +353,18 @@ valid_report=0
 findings_count="0"
 summary_md_file="${work_tmp}/step-summary.md"
 meta_file="${work_tmp}/report-meta.txt"
+
+advisory_label="false"
+is_enabled "$advisory" && advisory_label="true"
+
+status_label="PASS"
+if [ "$raw_exit_code" -ne 0 ]; then
+    if is_enabled "$advisory"; then
+        status_label="FAIL (advisory)"
+    else
+        status_label="FAIL"
+    fi
+fi
 
 render_summary_with_jq() {
     local jq_expr heading label parsed_count
@@ -337,14 +382,67 @@ render_summary_with_jq() {
         findings_count="$parsed_count"
         {
             printf '%s\n\n' "$heading"
+            printf -- '- **Status:** `%s`\n' "$status_label"
             printf -- '- **Exit code:** `%s`\n' "$raw_exit_code"
             printf -- '- **%s:** `%s`\n\n' "$label" "$findings_count"
         } > "$summary_md_file"
     fi
 }
 
-advisory_label="false"
-is_enabled "$advisory" && advisory_label="true"
+render_summary_without_json_parser() {
+    local heading label parsed_count
+    if is_check_mode; then
+        heading='## Reforge (`check`)'
+        label='Findings'
+        parsed_count="$(awk '
+            { buf = buf $0 "\n" }
+            END {
+                sub(/^\357\273\277/, "", buf)
+                gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", buf)
+                if (substr(buf, 1, 1) != "{" || substr(buf, length(buf), 1) != "}") exit 2
+                if (index(buf, "\"finding_count\"") == 0 || index(buf, "\"findings\"") == 0) exit 2
+                if (match(buf, /"finding_count"[ \t\r\n]*:[ \t\r\n]*[0-9]+/)) {
+                    val = substr(buf, RSTART, RLENGTH)
+                    sub(/.*:[ \t\r\n]*/, "", val)
+                    print val
+                    exit 0
+                }
+                exit 2
+            }
+        ' "$json_file" 2>/dev/null)" || return 1
+    else
+        heading='## Reforge (`analyze`)'
+        label='Findings (Issues)'
+        parsed_count="$(awk '
+            { buf = buf $0 "\n" }
+            END {
+                sub(/^\357\273\277/, "", buf)
+                gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", buf)
+                if (substr(buf, 1, 1) != "{" || substr(buf, length(buf), 1) != "}") exit 2
+                if (index(buf, "\"schema_version\"") == 0 || index(buf, "\"issues\"") == 0) exit 2
+                if (match(buf, /"issue_count"[ \t\r\n]*:[ \t\r\n]*[0-9]+/)) {
+                    val = substr(buf, RSTART, RLENGTH)
+                    sub(/.*:[ \t\r\n]*/, "", val)
+                    print val
+                    exit 0
+                }
+                print "0"
+                exit 0
+            }
+        ' "$json_file" 2>/dev/null)" || return 1
+    fi
+
+    valid_report=1
+    findings_count="$parsed_count"
+    warn "Neither python3/python nor jq is installed; emitting basic step summary without full JSON parsing."
+    {
+        printf '%s\n\n' "$heading"
+        printf -- '- **Status:** `%s`\n' "$status_label"
+        printf -- '- **Exit code:** `%s`\n' "$raw_exit_code"
+        printf -- '- **%s:** `%s`\n' "$label" "$findings_count"
+        printf -- '- **Note:** Install `python3` or `jq` on the runner for full coverage receipts and findings tables.\n\n'
+    } > "$summary_md_file"
+}
 
 if [ -s "$json_file" ]; then
     if py_cmd="$(detect_python)"; then
@@ -363,6 +461,8 @@ if [ -s "$json_file" ]; then
         fi
     elif command -v jq >/dev/null 2>&1; then
         render_summary_with_jq
+    else
+        render_summary_without_json_parser || true
     fi
 fi
 

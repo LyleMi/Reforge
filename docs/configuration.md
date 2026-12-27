@@ -54,6 +54,7 @@ Overlay order: **defaults → preset → `reforge.toml` → `--set key=value` �
 
 - `rules.{enable,disable,enforce}` require complete rule IDs; duplicate, conflicting, or unknown IDs error.
 - `enforce` implies `enable` and accepts `stable` rules only (`policy` Issues). Preview rules emit `advisory` Issues unless gated via `--gate-rule` ([gate guide](user-guide.md#explicit-repository-acceptance-rules)); experimental rules stay internal.
+- `[architecture.ratchets]` (`forbid-new-cli-flags`, `forbid-new-env-vars`, `forbid-new-compat-branches`) configures opt-in diff-scoped surface ratchets (`reforge.architecture.surface_ratchet`) evaluated by `reforge check` ([Diff Check & Agent Workflows](agent-workflows.md)).
 - `codebase.min-duplicate-file-lines` defaults to `20` (> 0). `low_module_cohesion` preset defaults (override via `codebase.min-module-functions` > 0 and `codebase.min-clustered-function-percent` in `0..=100`):
 
 | Preset | `min-module-functions` | `min-clustered-function-percent` |

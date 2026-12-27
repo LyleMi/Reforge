@@ -1,5 +1,5 @@
 export function splitLines(source) {
-  if (source === null) return [];
+  if (source == null) return [];
   return source.replace(/\n$/, "").split("\n");
 }
 

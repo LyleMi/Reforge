@@ -13,8 +13,7 @@ has_dirty_git_worktree() {
     target=$1
     command -v reforge >/dev/null 2>&1 || return 1
     command -v git >/dev/null 2>&1 || return 1
-    git -C "$target" status --porcelain >/dev/null 2>&1 || return 1
-    dirty=$(git -C "$target" status --porcelain 2>/dev/null || true)
+    dirty=$(git -C "$target" status --porcelain 2>/dev/null) || return 1
     [ -n "$dirty" ]
 }
 
@@ -24,8 +23,20 @@ run_stop_check_reason() {
     check_output=$(reforge check "$target" 2>&1) || check_status=$?
     [ "$check_status" -ne 0 ] || return 1
 
+    # Distinguish CLI usage/exec errors (exit 2, >=126) and config/IO/subcommand errors
+    # from genuine `reforge check` finding failures (exit 1 with "reforge check: FAIL").
+    if [ "$check_status" -eq 2 ] || [ "$check_status" -ge 126 ]; then
+        printf 'reforge stop hook: ignoring CLI usage/exec error (exit %s)\n' "$check_status" >&2
+        return 1
+    fi
+    if [ "$check_status" -ne 1 ]; then
+        printf 'reforge stop hook: skipping unexpected CLI exit status (%s)\n' "$check_status" >&2
+        return 1
+    fi
     case "$check_output" in
-        *"unrecognized subcommand 'check'"*|*"unknown subcommand"*)
+        *"reforge check: FAIL"*) ;;
+        *)
+            printf 'reforge stop hook: skipping non-finding CLI error (exit %s)\n' "$check_status" >&2
             return 1
             ;;
     esac

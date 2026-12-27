@@ -21,7 +21,7 @@ import {
 import type { Report } from "./reportTypes";
 
 const KIND_OPTIONS = ["policy", "advisory"] as const;
-const MATURITY_OPTIONS = ["stable", "preview", "experimental"] as const;
+const MATURITY_OPTIONS = ["stable", "preview", "experimental", "unknown"] as const;
 const BASELINE_OPTIONS = ["new", "updated", "unknown", "unchanged", "absent"] as const;
 
 function readHashIssue(): string {
@@ -487,6 +487,7 @@ function ReportView({
               baseline={selected.baseline}
               locale={locale}
               headingRef={detailHeading}
+              activeRuleFilter={filters.query}
               onFilterRule={filterByRule}
             />
           ) : (
@@ -502,6 +503,47 @@ function ReportView({
       </footer>
     </main>
   );
+}
+
+type ReportErrorBoundaryProps = {
+  locale: Locale;
+  onLocaleChange: (locale: Locale) => void;
+  children: React.ReactNode;
+};
+
+type ReportErrorBoundaryState = {
+  error: Error | null;
+};
+
+export class ReportErrorBoundary extends React.Component<
+  ReportErrorBoundaryProps,
+  ReportErrorBoundaryState
+> {
+  state: ReportErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ReportErrorBoundaryState {
+    return { error };
+  }
+
+  render() {
+    const { error } = this.state;
+    const { locale, onLocaleChange, children } = this.props;
+    if (!error) return children;
+    return (
+      <main className="error" role="alert">
+        <div className="error-header">
+          <Brand />
+          <LanguagePicker locale={locale} onChange={onLocaleChange} />
+        </div>
+        <h1>{t(locale, "reportUnavailable")}</h1>
+        <p>{t(locale, "renderErrorLead")}</p>
+        <details>
+          <summary>{t(locale, "technical")}</summary>
+          <p>{error.message || String(error)}</p>
+        </details>
+      </main>
+    );
+  }
 }
 
 export function App() {
@@ -534,5 +576,9 @@ export function App() {
       </main>
     );
   }
-  return <ReportView report={parsed.report!} locale={locale} onLocaleChange={changeLocale} />;
+  return (
+    <ReportErrorBoundary locale={locale} onLocaleChange={changeLocale}>
+      <ReportView report={parsed.report!} locale={locale} onLocaleChange={changeLocale} />
+    </ReportErrorBoundary>
+  );
 }

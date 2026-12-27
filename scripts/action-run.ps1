@@ -24,6 +24,22 @@ function Write-WarningNote {
     Write-Host "::warning::$Message"
 }
 
+function Resolve-DefaultVersion {
+    $cargoToml = Join-Path (Split-Path -Parent $PSScriptRoot) "Cargo.toml"
+    if (Test-Path -LiteralPath $cargoToml -PathType Leaf) {
+        $inPackage = $false
+        foreach ($line in @(Get-Content -LiteralPath $cargoToml)) {
+            $trimmed = $line.Trim()
+            if ($trimmed -eq "[workspace.package]") { $inPackage = $true; continue }
+            if ($inPackage -and $trimmed.StartsWith("[")) { break }
+            if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+                return "v$($Matches[1])"
+            }
+        }
+    }
+    return "v0.4.0"
+}
+
 function Parse-BoolInput {
     param(
         [string]$Name,
@@ -181,26 +197,18 @@ function Add-AnalysisArgs {
     }
 }
 
-function Write-ReportArtifact {
-    param(
-        [string]$ReforgeBin,
-        [System.Collections.Generic.List[string]]$BaseArgs,
-        [string]$Format,
-        [string]$OutPath
-    )
-    $parent = Split-Path -Parent $OutPath
+function Ensure-ParentDirectory {
+    param([string]$FilePath)
+    if (-not $FilePath) { return }
+    $parent = Split-Path -Parent $FilePath
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Force -Path $parent | Out-Null
     }
-    $runArgs = New-Object System.Collections.Generic.List[string]
-    foreach ($item in $BaseArgs) { [void]$runArgs.Add($item) }
-    [void]$runArgs.Add("--output")
-    [void]$runArgs.Add($Format)
-    [void]$runArgs.Add("--output-file")
-    [void]$runArgs.Add($OutPath)
-    Write-Host "Writing $($Format.ToUpperInvariant()) report to $OutPath"
-    $code = Invoke-NativeStreaming -Executable $ReforgeBin -Arguments $runArgs.ToArray()
-    if ($code -ne 0) { Fail-Action "Failed to generate $Format report at $OutPath (exit code $code)" }
+}
+
+function Test-NonEmptyFile {
+    param([string]$FilePath)
+    return ([bool]$FilePath -and (Test-Path -LiteralPath $FilePath -PathType Leaf) -and (Get-Item -LiteralPath $FilePath).Length -gt 0)
 }
 
 . (Join-Path $PSScriptRoot "action\args.ps1")
@@ -215,8 +223,9 @@ if ($mode -ne $ModeCheck -and $mode -ne $ModeAnalyze) {
     Fail-Action "Unsupported mode '$mode' (expected 'check' or 'analyze')"
 }
 
-$version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() } else { "v0.4.0" }
-if (-not $version) { $version = "v0.4.0" }
+$defaultVersion = Resolve-DefaultVersion
+$version = if ($env:INPUT_VERSION) { $env:INPUT_VERSION.Trim() } else { $defaultVersion }
+if (-not $version) { $version = $defaultVersion }
 $targetPath = if ($env:INPUT_PATH) { $env:INPUT_PATH } else { "." }
 if (-not $targetPath) { $targetPath = "." }
 $configPath = if ($env:INPUT_CONFIG) { $env:INPUT_CONFIG.Trim() } else { "" }
@@ -266,11 +275,11 @@ if ($mode -eq $ModeCheck) {
 
 $baseTmp = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
 if (-not (Test-Path $baseTmp)) { New-Item -ItemType Directory -Force -Path $baseTmp | Out-Null }
-$workTmp = Join-Path $baseTmp ("reforge-action-work-" + [guid]::NewGuid().ToString("N"))
+$workTmp = Join-Path $baseTmp ("reforge-action-work-" + [System.IO.Path]::GetRandomFileName())
 New-Item -ItemType Directory -Force -Path $workTmp | Out-Null
 
 if (-not $jsonFile) {
-    $outTmpDir = Join-Path $baseTmp ("reforge-action-out-" + [guid]::NewGuid().ToString("N"))
+    $outTmpDir = Join-Path $baseTmp ("reforge-action-out-" + [System.IO.Path]::GetRandomFileName())
     New-Item -ItemType Directory -Force -Path $outTmpDir | Out-Null
     $jsonFile = Join-Path $outTmpDir "reforge-${mode}.json"
 }
@@ -284,8 +293,7 @@ try {
         WorkTmp        = $workTmp
         BaseTmp        = $baseTmp
     }
-    $jsonParent = Split-Path -Parent $jsonFile
-    if ($jsonParent -and -not (Test-Path -LiteralPath $jsonParent)) { New-Item -ItemType Directory -Force -Path $jsonParent | Out-Null }
+    Ensure-ParentDirectory $jsonFile
 
     $rawExitCode = 0
     $emittedSarif = ""
@@ -309,27 +317,62 @@ try {
         Write-Host "Running: reforge check $targetPath"
         $rawExitCode = Invoke-NativeStreaming -Executable $reforgeBin -Arguments $cmdArgs.ToArray()
     } else {
-        $baseArgs = New-Object System.Collections.Generic.List[string]
-        [void]$baseArgs.Add($ModeAnalyze)
-        [void]$baseArgs.Add($targetPath)
-        if (-not (Test-ExtraArgsHasFlag $extraArgs $FlagReproducible)) { [void]$baseArgs.Add($FlagReproducible) }
-        if ($configPath) { [void]$baseArgs.Add("--config"); [void]$baseArgs.Add($configPath) }
-        Add-AnalysisArgs -ArgsList $baseArgs -AnalysisSelection $analysisRaw
-        if ($baselinePath) { [void]$baseArgs.Add("--baseline"); [void]$baseArgs.Add($baselinePath) }
-        foreach ($extra in @($extraArgs)) { [void]$baseArgs.Add($extra) }
+        $cmdArgs = New-Object System.Collections.Generic.List[string]
+        [void]$cmdArgs.Add($ModeAnalyze)
+        [void]$cmdArgs.Add($targetPath)
+        if (-not (Test-ExtraArgsHasFlag $extraArgs $FlagReproducible)) { [void]$cmdArgs.Add($FlagReproducible) }
+        if ($configPath) { [void]$cmdArgs.Add("--config"); [void]$cmdArgs.Add($configPath) }
+        Add-AnalysisArgs -ArgsList $cmdArgs -AnalysisSelection $analysisRaw
+        if ($baselinePath) { [void]$cmdArgs.Add("--baseline"); [void]$cmdArgs.Add($baselinePath) }
 
-        $jsonArgs = New-Object System.Collections.Generic.List[string]
-        foreach ($item in $baseArgs) { [void]$jsonArgs.Add($item) }
-        [void]$jsonArgs.Add("--output"); [void]$jsonArgs.Add("json"); [void]$jsonArgs.Add("--output-file"); [void]$jsonArgs.Add($jsonFile)
-        if ($gateMode) { [void]$jsonArgs.Add("--gate"); [void]$jsonArgs.Add($gateMode) }
-        foreach ($ruleId in @($gateRules)) { [void]$jsonArgs.Add("--gate-rule"); [void]$jsonArgs.Add($ruleId) }
+        if ((Test-ExtraArgsHasFlag $extraArgs "--output") -or (Test-ExtraArgsHasFlag $extraArgs "--output-file")) {
+            if (-not (Test-ExtraArgsHasFlag $extraArgs "--json-output")) {
+                [void]$cmdArgs.Add("--json-output")
+                [void]$cmdArgs.Add($jsonFile)
+            }
+        } else {
+            [void]$cmdArgs.Add("--output")
+            [void]$cmdArgs.Add("json")
+            [void]$cmdArgs.Add("--output-file")
+            [void]$cmdArgs.Add($jsonFile)
+        }
+
+        if ($sarifFile) {
+            Ensure-ParentDirectory $sarifFile
+            if (-not (Test-ExtraArgsHasFlag $extraArgs "--sarif-output")) {
+                [void]$cmdArgs.Add("--sarif-output")
+                [void]$cmdArgs.Add($sarifFile)
+            }
+        }
+        if ($htmlFile) {
+            Ensure-ParentDirectory $htmlFile
+            if (-not (Test-ExtraArgsHasFlag $extraArgs "--html-output")) {
+                [void]$cmdArgs.Add("--html-output")
+                [void]$cmdArgs.Add($htmlFile)
+            }
+        }
+
+        if ($gateMode) { [void]$cmdArgs.Add("--gate"); [void]$cmdArgs.Add($gateMode) }
+        foreach ($ruleId in @($gateRules)) { [void]$cmdArgs.Add("--gate-rule"); [void]$cmdArgs.Add($ruleId) }
+        foreach ($extra in @($extraArgs)) { [void]$cmdArgs.Add($extra) }
 
         Write-Host "Running: reforge analyze $targetPath (analysis=$analysisRaw)"
-        $rawExitCode = Invoke-NativeStreaming -Executable $reforgeBin -Arguments $jsonArgs.ToArray()
+        $rawExitCode = Invoke-NativeStreaming -Executable $reforgeBin -Arguments $cmdArgs.ToArray()
 
-        if ((Test-Path -LiteralPath $jsonFile -PathType Leaf) -and (Get-Item -LiteralPath $jsonFile).Length -gt 0) {
-            if ($sarifFile) { Write-ReportArtifact -ReforgeBin $reforgeBin -BaseArgs $baseArgs -Format "sarif" -OutPath $sarifFile; $emittedSarif = $sarifFile }
-            if ($htmlFile) { Write-ReportArtifact -ReforgeBin $reforgeBin -BaseArgs $baseArgs -Format "html" -OutPath $htmlFile; $emittedHtml = $htmlFile }
+        $jsonReady = Test-NonEmptyFile $jsonFile
+        if ($sarifFile) {
+            if (Test-NonEmptyFile $sarifFile) {
+                $emittedSarif = $sarifFile
+            } elseif ($jsonReady) {
+                Fail-Action "Failed to generate SARIF report at $sarifFile"
+            }
+        }
+        if ($htmlFile) {
+            if (Test-NonEmptyFile $htmlFile) {
+                $emittedHtml = $htmlFile
+            } elseif ($jsonReady) {
+                Fail-Action "Failed to generate HTML report at $htmlFile"
+            }
         }
     }
 
@@ -338,7 +381,7 @@ try {
     $summaryLines = New-Object System.Collections.Generic.List[string]
     $statusLabel = if ($rawExitCode -eq 0) { "PASS" } elseif ($advisory) { "FAIL (advisory)" } else { "FAIL" }
 
-    if ((Test-Path -LiteralPath $jsonFile -PathType Leaf) -and (Get-Item -LiteralPath $jsonFile).Length -gt 0) {
+    if (Test-NonEmptyFile $jsonFile) {
         try {
             $data = Get-Content -LiteralPath $jsonFile -Raw | ConvertFrom-Json
             $summaryCtx = @{
@@ -363,8 +406,7 @@ try {
     }
 
     if ($stepSummaryEnabled -and $env:GITHUB_STEP_SUMMARY) {
-        $sumParent = Split-Path -Parent $env:GITHUB_STEP_SUMMARY
-        if ($sumParent -and -not (Test-Path -LiteralPath $sumParent)) { New-Item -ItemType Directory -Force -Path $sumParent | Out-Null }
+        Ensure-ParentDirectory $env:GITHUB_STEP_SUMMARY
         $bt = [string][char]96
         $md = if ($summaryLines.Count -gt 0) {
             ($summaryLines -join "`n") + "`n"
