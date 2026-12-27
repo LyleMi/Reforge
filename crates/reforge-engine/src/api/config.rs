@@ -224,3 +224,61 @@ pub(super) fn validate_suppressions(value: &toml::Value) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_toml_does_not_override_codebase_presets() {
+        assert!(!Config::DEFAULT_TOML.contains("max-file-lines"));
+        assert!(!Config::DEFAULT_TOML.contains("churn-window-days"));
+
+        for (preset, expected_max_file_lines) in
+            [("strict", 600), ("balanced", 800), ("relaxed", 1200)]
+        {
+            let mut merged: toml::Value = toml::from_str(Config::DEFAULT_TOML).unwrap();
+            merged["codebase"]["preset"] = toml::Value::String(preset.into());
+            let config = Config::parse_toml(&toml::to_string(&merged).unwrap()).unwrap();
+            let resolved = crate::scan::config::effective_scan_config_with(
+                &crate::execution::EffectiveConfig::default(),
+                Some(&config.engine),
+            )
+            .unwrap();
+            assert_eq!(
+                resolved.args.max_file_lines, expected_max_file_lines,
+                "{preset}"
+            );
+            assert_eq!(
+                resolved.args.churn_window_days,
+                Some(crate::execution::DEFAULT_CHURN_WINDOW_DAYS)
+            );
+        }
+    }
+
+    #[test]
+    fn scope_overrides_append_ignore_paths_without_dropping_config_entries() {
+        let mut config = Config::parse_toml(
+            "version = 2\n[scope]\nignore-paths = [\"vendor/**\", \"generated/**\"]\n",
+        )
+        .unwrap();
+        config.apply_scope_overrides(
+            false,
+            false,
+            false,
+            false,
+            &["generated/**".into(), "tmp/**".into()],
+        );
+        assert_eq!(
+            config.scope.ignore_paths,
+            vec!["vendor/**", "generated/**", "tmp/**"]
+        );
+        let args = config.effective_config(PathBuf::from("."), false);
+        let resolved =
+            crate::scan::config::effective_scan_config_with(&args, Some(&config.engine)).unwrap();
+        assert_eq!(
+            resolved.args.filters.ignore_paths,
+            vec!["vendor/**", "generated/**", "tmp/**"]
+        );
+    }
+}

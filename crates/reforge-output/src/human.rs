@@ -1,4 +1,9 @@
-fn write_human(mut writer: impl Write, report: &Report) -> Result<()> {
+use std::io::Write;
+
+use anyhow::Result;
+use reforge_schema::Report;
+
+pub(super) fn write_human(mut writer: impl Write, report: &Report) -> Result<()> {
     writeln!(
         writer,
         "{} {} report (schema 27)",
@@ -65,8 +70,79 @@ fn write_human_issue(writer: &mut impl Write, issue: &reforge_schema::Issue) -> 
     writeln!(writer, "  guidance: {}", issue.guidance)?;
     for evidence in &issue.evidence {
         writeln!(writer, "  - {}: {}", evidence.rule, evidence.message)?;
+        if !evidence.locations.is_empty() {
+            let locations = evidence
+                .locations
+                .iter()
+                .map(format_location)
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(writer, "    locations: {locations}")?;
+        }
+        if !evidence.measurements.is_empty() {
+            let measurements = evidence
+                .measurements
+                .iter()
+                .map(format_measurement)
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(writer, "    measurements: {measurements}")?;
+        }
+        if let Some(witness) = &evidence.witness {
+            writeln!(
+                writer,
+                "    witness: {} ({}) -> {} ({}) [{} steps, {} function hops, {} module hops, {:?}]",
+                format_endpoint(&witness.source),
+                witness.source.language,
+                format_endpoint(&witness.sink),
+                witness.sink.language,
+                witness.ordered_steps.len(),
+                witness.function_hops,
+                witness.module_hops,
+                witness.resolution,
+            )?;
+        }
     }
     Ok(())
+}
+
+fn format_location(location: &reforge_schema::Location) -> String {
+    let base = match location.line {
+        Some(line) => format!("{}:{line}", location.path),
+        None => location.path.clone(),
+    };
+    match &location.symbol {
+        Some(symbol) if !symbol.is_empty() => format!("{base} ({symbol})"),
+        _ => base,
+    }
+}
+
+fn format_measurement(measurement: &reforge_schema::Measurement) -> String {
+    let value = format_number(measurement.value);
+    match measurement.threshold {
+        Some(threshold) => format!(
+            "{}={value} {} (threshold: {})",
+            measurement.name,
+            measurement.unit,
+            format_number(threshold)
+        ),
+        None => format!("{}={value} {}", measurement.name, measurement.unit),
+    }
+}
+
+fn format_number(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
+}
+
+fn format_endpoint(endpoint: &reforge_schema::FlowEndpoint) -> String {
+    match endpoint.line {
+        Some(line) => format!("{}:{line}::{}", endpoint.path, endpoint.symbol),
+        None => format!("{}::{}", endpoint.path, endpoint.symbol),
+    }
 }
 
 fn write_human_coverage(
@@ -103,7 +179,7 @@ fn write_human_rules(
     writer: &mut impl Write,
     coverage: &reforge_schema::AnalysisCoverage,
 ) -> Result<()> {
-    let mut disabled = 0usize;
+    let mut disabled = 0;
     for (rule, execution) in &coverage.rules {
         if execution.enabled_source == reforge_schema::RuleActivation::Disabled {
             disabled += 1;

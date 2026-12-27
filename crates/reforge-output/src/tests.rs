@@ -181,3 +181,194 @@ fn human_output_summarizes_disabled_rules_without_losing_machine_coverage() {
     let json = serde_json::to_value(&report).unwrap();
     assert!(json["coverage"]["codebase"]["rules"]["reforge.codebase.long_function"].is_object());
 }
+
+#[test]
+fn ensure_schema_27_handles_older_and_newer_versions_without_stale_version_text() {
+    let older = ensure_schema_27(&serde_json::json!({ "schema_version": 26 }))
+        .unwrap_err()
+        .to_string();
+    assert!(older.contains("older Reforge report schema 26"));
+    assert!(older.contains("expected schema 27"));
+    assert!(!older.contains("Reforge 0.2"));
+
+    let newer = ensure_schema_27(&serde_json::json!({ "schema_version": 28 }))
+        .unwrap_err()
+        .to_string();
+    assert!(newer.contains("newer Reforge report schema 28"));
+    assert!(newer.contains("expected schema 27"));
+    assert!(!newer.contains("Reforge 0.2"));
+}
+
+#[test]
+fn human_output_renders_locations_measurements_and_witness_summary() {
+    let mut evidence = Evidence::new(
+        "reforge.dataflow.excessive_relay",
+        "flow:relay:src:sink",
+        "value relayed across 4 functions",
+    );
+    evidence.locations.push(reforge_schema::Location {
+        path: "src/a.rs".into(),
+        line: Some(12),
+        symbol: Some("entry".into()),
+    });
+    evidence.measurements.push(reforge_schema::Measurement {
+        name: "flow.function_hops".into(),
+        value: 4.0,
+        threshold: Some(3.0),
+        unit: "hops".into(),
+    });
+    evidence.witness = Some(reforge_schema::FlowWitness {
+        source: reforge_schema::FlowEndpoint {
+            path: "src/a.rs".into(),
+            symbol: "entry".into(),
+            language: "rust".into(),
+            line: Some(12),
+        },
+        sink: reforge_schema::FlowEndpoint {
+            path: "src/d.rs".into(),
+            symbol: "sink".into(),
+            language: "rust".into(),
+            line: Some(40),
+        },
+        ordered_steps: vec![reforge_schema::FlowStep {
+            path: "src/b.rs".into(),
+            symbol: "relay".into(),
+            line: Some(20),
+            operation: "argument_to_parameter".into(),
+            resolution: reforge_schema::FlowResolution::Exact,
+        }],
+        function_hops: 4,
+        module_hops: 3,
+        resolution: reforge_schema::FlowResolution::Exact,
+    });
+    let coverage = BTreeMap::from([(
+        "dataflow".into(),
+        AnalysisCoverage {
+            status: CoverageStatus::Observed,
+            scanned_files: 2,
+            languages: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            limitations: Vec::new(),
+        },
+    )]);
+    let issues = vec![Issue::new(IssueInput {
+        kind: reforge_schema::IssueKind::Advisory,
+        analysis: "dataflow".into(),
+        family: "reforge.dataflow.dataflow_ownership".into(),
+        subject: Subject::Symbol {
+            entity: EntityRef::new("sym:entry", "src/a.rs", Some("entry".into())),
+        },
+        title: "Excessive relay".into(),
+        guidance: "Assign an owner".into(),
+        evidence: vec![evidence],
+    })];
+    let report = Report::new(ReportInput {
+        producer: Producer {
+            name: "reforge.analyze".into(),
+            version: "test".into(),
+            revision: None,
+        },
+        target: Target {
+            root: "/tmp/work".into(),
+            workspace_identity: "rw5-test".into(),
+            source_revision: None,
+        },
+        provenance: default_provenance(&coverage, &issues),
+        suppression: SuppressionSummary::default(),
+        coverage,
+        issues,
+    });
+
+    let mut output = Vec::new();
+    write_report(&mut output, &report, OutputFormat::Human).unwrap();
+    let output = String::from_utf8(output).unwrap();
+
+    assert!(output.contains("locations: src/a.rs:12 (entry)"));
+    assert!(output.contains("measurements: flow.function_hops=4 hops (threshold: 3)"));
+    assert!(output.contains("witness: src/a.rs:12::entry (rust) -> src/d.rs:40::sink (rust)"));
+    assert!(output.contains("1 steps, 4 function hops, 3 module hops"));
+}
+
+#[test]
+fn sarif_emits_related_locations_guards_start_line_and_preserves_messages_and_secondary_rules() {
+    let mut first = Evidence::new(
+        "reforge.codebase.long_function",
+        "sym:fn:a",
+        "function has 120 lines",
+    );
+    first.locations.push(reforge_schema::Location {
+        path: "src/lib.rs".into(),
+        line: Some(0),
+        symbol: Some("big_fn".into()),
+    });
+    first.locations.push(reforge_schema::Location {
+        path: "src/helper.rs".into(),
+        line: Some(42),
+        symbol: Some("helper_fn".into()),
+    });
+    let mut second = Evidence::new(
+        "reforge.codebase.complex_function",
+        "sym:fn:a",
+        "function has complexity 20",
+    );
+    second.locations.push(reforge_schema::Location {
+        path: "src/lib.rs".into(),
+        line: Some(15),
+        symbol: Some("big_fn".into()),
+    });
+
+    let coverage = BTreeMap::from([(
+        "codebase".into(),
+        AnalysisCoverage {
+            status: CoverageStatus::Observed,
+            scanned_files: 2,
+            languages: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            limitations: Vec::new(),
+        },
+    )]);
+    let issues = vec![Issue::new(IssueInput {
+        kind: reforge_schema::IssueKind::Policy,
+        analysis: "codebase".into(),
+        family: "reforge.codebase.function_readability".into(),
+        subject: Subject::Symbol {
+            entity: EntityRef::new("sym:fn:a", "src/lib.rs", Some("big_fn".into())),
+        },
+        title: "Function readability: big_fn in src/lib.rs".into(),
+        guidance: "Reduce the function to named responsibilities.".into(),
+        evidence: vec![first, second],
+    })];
+    let report = Report::new(ReportInput {
+        producer: Producer {
+            name: "reforge.analyze".into(),
+            version: "test".into(),
+            revision: None,
+        },
+        target: Target {
+            root: "/tmp/work".into(),
+            workspace_identity: "rw5-test".into(),
+            source_revision: None,
+        },
+        provenance: default_provenance(&coverage, &issues),
+        suppression: SuppressionSummary::default(),
+        coverage,
+        issues,
+    });
+
+    let out = sarif(&report);
+    let result = &out["runs"][0]["results"][0];
+    assert!(result["locations"][0]["physicalLocation"]["region"]["startLine"].as_u64().unwrap() >= 1);
+    let related = result["relatedLocations"].as_array().unwrap();
+    assert_eq!(related.len(), 2);
+    assert_eq!(related[0]["id"], 1);
+    assert_eq!(related[1]["id"], 2);
+    let message = result["message"]["text"].as_str().unwrap();
+    assert!(message.contains("function has 120 lines"), "{message}");
+    assert!(message.contains("function has complexity 20"), "{message}");
+    assert!(
+        message.contains("Reduce the function to named responsibilities."),
+        "{message}"
+    );
+    let secondary = result["properties"]["secondaryRules"].as_array().unwrap();
+    assert_eq!(secondary.len(), 1);
+}

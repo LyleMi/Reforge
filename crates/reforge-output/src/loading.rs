@@ -31,12 +31,14 @@ fn unsupported_schema_error(bytes: &[u8], is_yaml: bool, original: anyhow::Error
             .get("schema_version")
             .and_then(serde_json::Value::as_u64)
     });
-    if let Some(version) = version.filter(|&v| v < u64::from(REPORT_SCHEMA_VERSION)) {
-        anyhow::anyhow!(
-            "older Reforge report schema {version} is unsupported; regenerate it with Reforge 0.2; see docs/upgrading-to-0.2.md"
-        )
-    } else {
-        original
+    match version {
+        Some(v) if v < u64::from(REPORT_SCHEMA_VERSION) => anyhow::anyhow!(
+            "older Reforge report schema {v} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; regenerate the report with this version of Reforge"
+        ),
+        Some(v) if v > u64::from(REPORT_SCHEMA_VERSION) => anyhow::anyhow!(
+            "newer Reforge report schema {v} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; upgrade Reforge to read this report"
+        ),
+        _ => original,
     }
 }
 
@@ -45,9 +47,12 @@ pub fn ensure_schema_27(value: &serde_json::Value) -> Result<()> {
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
     {
-        Some(27) => Ok(()),
-        Some(version) => bail!(
-            "report schema {version} is unsupported; expected schema 27; see docs/upgrading-to-0.2.md"
+        Some(v) if v == u64::from(REPORT_SCHEMA_VERSION) => Ok(()),
+        Some(v) if v < u64::from(REPORT_SCHEMA_VERSION) => bail!(
+            "older Reforge report schema {v} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; regenerate the report with this version of Reforge"
+        ),
+        Some(v) => bail!(
+            "newer Reforge report schema {v} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; upgrade Reforge to read this report"
         ),
         None => bail!("report has no schema_version"),
     }

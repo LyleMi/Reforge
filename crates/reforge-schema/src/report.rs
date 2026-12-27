@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AnalysisCoverage, AnalysisProvenance, BaselineComparison, BaselineState, Issue,
     REPORT_SCHEMA_VERSION, ReportProvenance, RuleProvenance, comparison_entry,
-    coverage_is_downgraded, stable_id, validate_coverage, validate_issues, validate_namespace,
-    validate_provenance, validate_rule_provenance,
+    coverage_is_downgraded, stable_id, validate_baseline_comparison, validate_coverage,
+    validate_issues, validate_namespace, validate_provenance, validate_rule_provenance,
+    validate_suppression,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,14 +109,21 @@ impl Report {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version != REPORT_SCHEMA_VERSION {
+        if self.schema_version < REPORT_SCHEMA_VERSION {
             bail!(
-                "unsupported Reforge report schema {}; expected schema 27; see docs/upgrading-to-0.2.md and regenerate the report with Reforge 0.2",
+                "older Reforge report schema {} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; regenerate the report with this version of Reforge",
+                self.schema_version
+            );
+        }
+        if self.schema_version > REPORT_SCHEMA_VERSION {
+            bail!(
+                "newer Reforge report schema {} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; upgrade Reforge to read this report",
                 self.schema_version
             );
         }
         validate_namespace("producer name", &self.producer.name)?;
         validate_provenance(&self.provenance, &self.coverage)?;
+        validate_suppression(&self.suppression)?;
         if self.coverage.is_empty() {
             bail!("report coverage must name at least one analysis");
         }
@@ -128,6 +136,7 @@ impl Report {
         {
             validate_rule_provenance(&self.provenance, rule)?;
         }
+        validate_baseline_comparison(&self.baseline_comparison, &self.issues)?;
         if self.summary != ReportSummary::from_contents(&self.coverage, &self.issues) {
             bail!("report summary does not match coverage and issue contents");
         }

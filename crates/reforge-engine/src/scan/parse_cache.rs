@@ -1,11 +1,24 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+pub(super) type CacheKey = (String, [u8; 32]);
+
+pub(super) fn cache_key(file: &SourceFile) -> CacheKey {
+    (
+        file.path
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        Sha256::digest(file.source.as_bytes()).into(),
+    )
+}
+
 /// Reuse immutable source buffers and syntax trees for exact source copies.
 /// Paths remain per-file so reports and dependency resolution retain ownership.
 #[derive(Default)]
 pub(super) struct ParseCache {
-    entries: BTreeMap<(String, [u8; 32]), CachedSource>,
+    entries: BTreeMap<CacheKey, CachedSource>,
 }
 
 struct CachedSource {
@@ -14,21 +27,14 @@ struct CachedSource {
 }
 
 impl ParseCache {
-    pub(super) fn parse(
-        &mut self,
+    pub(super) fn lookup(
+        &self,
+        key: &CacheKey,
         mut file: SourceFile,
-    ) -> Result<(SourceFile, Option<ParsedSourceFile>)> {
-        let key = (
-            file.path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            Sha256::digest(file.source.as_bytes()).into(),
-        );
+    ) -> Result<(SourceFile, Option<ParsedSourceFile>), SourceFile> {
         if let Some(entry) = self
             .entries
-            .get(&key)
+            .get(key)
             .filter(|entry| entry.source == file.source)
         {
             file.source = Arc::clone(&entry.source);
@@ -39,15 +45,34 @@ impl ParseCache {
             });
             return Ok((file, parsed));
         }
-        let parsed = parse_source_file(file.clone())?;
-        self.entries.insert(
-            key,
-            CachedSource {
-                source: Arc::clone(&file.source),
-                parsed: parsed.clone(),
-            },
-        );
-        Ok((file, parsed))
+        Err(file)
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        key: CacheKey,
+        source: Arc<str>,
+        parsed: Option<ParsedSourceFile>,
+    ) {
+        self.entries
+            .entry(key)
+            .or_insert(CachedSource { source, parsed });
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse(
+        &mut self,
+        file: SourceFile,
+    ) -> Result<(SourceFile, Option<ParsedSourceFile>)> {
+        let key = cache_key(&file);
+        match self.lookup(&key, file) {
+            Ok(hit) => Ok(hit),
+            Err(file) => {
+                let parsed = crate::detectors::similarity::parse_source_file(file.clone())?;
+                self.insert(key, Arc::clone(&file.source), parsed.clone());
+                Ok((file, parsed))
+            }
+        }
     }
 }
 

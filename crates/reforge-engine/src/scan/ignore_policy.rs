@@ -1,3 +1,7 @@
+use std::fs;
+
+use anyhow::Context;
+
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -32,11 +36,15 @@ impl IgnorePolicy {
     }
 
     fn observe_git_excludes(&mut self, directory: &Path) -> Result<()> {
-        if let Some(path) = git_path(directory, &["rev-parse", "--git-path", "info/exclude"]) {
+        let directory = crate::pathing::strip_verbatim_prefix(directory);
+        let in_git_repo = directory.ancestors().any(|dir| dir.join(".git").exists());
+        if in_git_repo
+            && let Some(path) = git_path(&directory, &["rev-parse", "--git-path", "info/exclude"])
+        {
             self.observe_file(path)?;
         }
         if let Some(path) = git_path(
-            directory,
+            &directory,
             &["config", "--path", "--get", "core.excludesFile"],
         ) {
             self.observe_file(path)?;

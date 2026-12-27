@@ -1,12 +1,5 @@
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProgressMode {
-    Auto,
-    Always,
-    Never,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThresholdPreset {
@@ -58,11 +51,11 @@ impl EffectiveConfig {
             churn_window_days: None,
             churn_max_commit_lines: None,
             reproducible: false,
-            progress: ProgressMode::Auto,
         }
     }
 }
 
+#[cfg(test)]
 impl Default for EffectiveConfig {
     fn default() -> Self {
         Self::defaults_for_path(PathBuf::from("."))

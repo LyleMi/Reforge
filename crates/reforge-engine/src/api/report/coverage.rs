@@ -82,7 +82,7 @@ fn analysis_coverage_entry(
             structure_limitations(run),
         ),
         Analysis::Dataflow => {
-            let limitations = dataflow_limitations(run);
+            let limitations = dataflow_limitations(run, &languages);
             (
                 if limitations.is_empty() {
                     CoverageStatus::Observed
@@ -153,6 +153,16 @@ fn apply_language_status(
             message: format!("{language} is not supported by Dataflow analysis"),
         });
         return;
+    }
+    if analysis == Analysis::Codebase && !codebase_ast_supports(language) {
+        coverage.status = CoverageStatus::Partial;
+        coverage.limitations.push(CoverageLimitation {
+            code: "unsupported_language".into(),
+            count: coverage.files.max(1),
+            message: format!(
+                "{language} is not parsed for AST-level Codebase analysis; only file and dependency rules apply"
+            ),
+        });
     }
     let parse_failures = run
         .parse_failures
@@ -323,6 +333,10 @@ fn parse_failure(count: usize) -> CoverageLimitation {
     }
 }
 
+fn codebase_ast_supports(language: &str) -> bool {
+    !matches!(language, "c" | "cpp")
+}
+
 fn dataflow_supports(language: &str) -> bool {
     matches!(
         language,
@@ -331,10 +345,7 @@ fn dataflow_supports(language: &str) -> bool {
 }
 
 pub(super) fn language_for_path(path: &str) -> Option<&'static str> {
-    match crate::lang::language_name_for_path(Path::new(path)) {
-        Some("c") => Some("cpp"),
-        other => other,
-    }
+    crate::lang::language_name_for_path(Path::new(path))
 }
 
 fn structure_limitations(run: &RunResult) -> Vec<CoverageLimitation> {
@@ -348,8 +359,30 @@ fn structure_limitations(run: &RunResult) -> Vec<CoverageLimitation> {
     limitations
 }
 
-fn dataflow_limitations(run: &RunResult) -> Vec<CoverageLimitation> {
+fn dataflow_limitations(
+    run: &RunResult,
+    languages: &BTreeMap<String, LanguageCoverage>,
+) -> Vec<CoverageLimitation> {
     let mut limitations = structure_limitations(run);
+    let mut unsupported_files = 0;
+    let mut unsupported_langs = Vec::new();
+    for (language, receipt) in languages {
+        if !dataflow_supports(language) {
+            unsupported_files += receipt.files.max(1);
+            unsupported_langs.push(language.as_str());
+        }
+    }
+    if unsupported_files > 0 {
+        limitations.push(CoverageLimitation {
+            code: "unsupported_language".into(),
+            count: unsupported_files,
+            message: format!(
+                "Dataflow analysis does not support {} source file(s) in: {}",
+                unsupported_files,
+                unsupported_langs.join(", ")
+            ),
+        });
+    }
     if run.flow_analysis.unresolved_edges > 0 {
         limitations.push(CoverageLimitation {
             code: "unresolved_flow_edge".into(),

@@ -2,7 +2,6 @@
 
 mod detectors;
 mod evidence_analysis;
-#[allow(dead_code)]
 mod execution;
 mod lang;
 mod model;

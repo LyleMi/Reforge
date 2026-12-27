@@ -1,15 +1,28 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
 pub(crate) fn normalize_path_text(path: &str) -> String {
     let normalized = path.replace('\\', "/");
-    normalized
-        .strip_prefix("//?/UNC/")
-        .map(|path| format!("//{path}"))
-        .or_else(|| normalized.strip_prefix("//?/").map(ToString::to_string))
-        .unwrap_or(normalized)
+    if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//?/unc/") {
+        format!("//{}", &normalized[8..])
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        normalized
+    }
+}
+
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text.len() >= 8 && text[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+        PathBuf::from(format!(r"\\{}", &text[8..]))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 pub(crate) fn display_path(path: &Path) -> String {
@@ -18,9 +31,10 @@ pub(crate) fn display_path(path: &Path) -> String {
 
 /// Identifies the logical repository independently of its checkout directory.
 pub(crate) fn workspace_identity(root: &Path) -> String {
-    let identity = git(root, &["config", "--get", "remote.origin.url"])
+    let root = strip_verbatim_prefix(root);
+    let identity = git(&root, &["config", "--get", "remote.origin.url"])
         .or_else(|| {
-            git(root, &["rev-parse", "--show-toplevel"]).and_then(|top| {
+            git(&root, &["rev-parse", "--show-toplevel"]).and_then(|top| {
                 Path::new(&top)
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -65,6 +79,18 @@ mod tests {
         assert_eq!(
             normalize_path_text(r"\\?\UNC\server\share\src"),
             "//server/share/src"
+        );
+        assert_eq!(
+            normalize_path_text(r"\\?\unc\server\share\src"),
+            "//server/share/src"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\project\src")),
+            PathBuf::from(r"C:\project\src")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\src")),
+            PathBuf::from(r"\\server\share\src")
         );
     }
 }
