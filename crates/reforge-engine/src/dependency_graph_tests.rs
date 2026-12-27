@@ -293,3 +293,231 @@ fn dependency_depth_collapses_cycles_before_measuring_paths() {
     assert_eq!(depths.get("b"), Some(&1));
     assert_eq!(depths.get("leaf"), Some(&0));
 }
+
+#[test]
+fn resolves_c_and_cpp_local_includes_and_ignores_system_headers() {
+    let sources = vec![
+        source(
+            "project/src/main.c",
+            "#include <stdio.h> // \"not_a_local_header.h\"\n#include \"util.h\"\n#  include \"../include/engine.hpp\"\n",
+        ),
+        source("project/src/util.h", "#include \"engine_helper.h\"\n"),
+        source("project/src/engine_helper.h", "#include \"util.h\"\n"),
+        source("project/include/engine.hpp", "#include <vector>\n"),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+
+    assert_eq!(scan.unresolved_edges, 0, "{:#?}", scan.unresolved_by_file);
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/src/main.c" && e.to == "project/src/util.h"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/src/main.c" && e.to == "project/include/engine.hpp"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.detections
+            .iter()
+            .any(|d| d.kind == Rule::DependencyCycle),
+        "C header cycle util.h <-> engine_helper.h must be detected"
+    );
+}
+
+#[test]
+fn resolves_rust_use_crate_super_grouped_imports_for_cycles_and_hub_fan_in() {
+    let sources = vec![
+        source(
+            "project/src/lib.rs",
+            "mod a;\nmod b;\nmod shared;\nmod u1;\nmod u2;\nmod u3;\nmod u4;\nmod u5;\n",
+        ),
+        source(
+            "project/src/a.rs",
+            "use crate::{\n    b::from_b,\n    shared::Common,\n};\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+        ),
+        source("project/src/b.rs", "use super::a::from_a;\nuse crate::shared::Common;\n"),
+        source("project/src/shared.rs", "pub struct Common;\n"),
+        source("project/src/u1.rs", "use crate::shared::Common;\n"),
+        source("project/src/u2.rs", "use super::shared::Common;\n"),
+        source("project/src/u3.rs", "use crate::shared::Common;\n"),
+        source("project/src/u4.rs", "use crate::shared::Common;\n"),
+        source("project/src/u5.rs", "use crate::shared::Common;\n"),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+
+    assert_eq!(scan.unresolved_edges, 0, "{:#?}", scan.unresolved_by_file);
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/src/a.rs" && e.to == "project/src/b.rs"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/src/b.rs" && e.to == "project/src/a.rs"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.detections
+            .iter()
+            .any(|d| d.kind == Rule::DependencyCycle),
+        "a.rs <-> b.rs cycle must be detected"
+    );
+    let hub = scan
+        .detections
+        .iter()
+        .find(|d| d.kind == Rule::DependencyHub && d.path == "project/src/shared.rs")
+        .expect("shared.rs should be detected as a high fan-in DependencyHub");
+    assert!(
+        metric_value(hub, "dependency.fan_in").unwrap_or(0) >= 7,
+        "{hub:#?}"
+    );
+}
+
+#[test]
+fn resolves_js_ts_multiline_imports_nodenext_extensions_and_ignores_export_const_strings() {
+    let sources = vec![
+        source(
+            "project/src/index.ts",
+            "import {\n  alpha,\n  beta,\n} from './utils.js';\nexport {\n  gamma,\n} from './helper.jsx';\nexport const FAKE_PATH = './nonexistent';\nexport type Name = './also-not-an-import';\n",
+        ),
+        source("project/src/utils.ts", "export const alpha = 1;\nexport const beta = 2;\n"),
+        source("project/src/helper.tsx", "export const gamma = 3;\n"),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+
+    assert_eq!(scan.unresolved_edges, 0, "{:#?}", scan.unresolved_by_file);
+    assert_eq!(scan.snapshot.edges.len(), 2, "{:#?}", scan.snapshot.edges);
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/src/index.ts" && e.to == "project/src/utils.ts")
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/src/index.ts" && e.to == "project/src/helper.tsx")
+    );
+}
+
+#[test]
+fn resolves_python_packages_init_py_multiline_and_local_module_imports() {
+    let sources = vec![
+        source("project/pkg/__init__.py", "VALUE = 1\n"),
+        source(
+            "project/pkg/a.py",
+            "import os\nfrom . import (\n    b,\n    sub,\n)\nfrom pkg.local_mod import helper\n",
+        ),
+        source("project/pkg/b.py", "from . import a\n"),
+        source("project/pkg/sub/__init__.py", "SUB = 2\n"),
+        source("project/pkg/local_mod.py", "def helper():\n    return 1\n"),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+
+    assert_eq!(scan.unresolved_edges, 0, "{:#?}", scan.unresolved_by_file);
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/pkg/a.py" && e.to == "project/pkg/b.py"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/pkg/a.py" && e.to == "project/pkg/sub/__init__.py"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/pkg/a.py" && e.to == "project/pkg/local_mod.py"),
+        "{:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.detections
+            .iter()
+            .any(|d| d.kind == Rule::DependencyCycle),
+        "Python a.py <-> b.py cycle must be detected"
+    );
+}
+
+#[test]
+fn resolves_ruby_require_relative_imports() {
+    let sources = vec![
+        source(
+            "project/lib/app.rb",
+            "require 'json'\nrequire_relative 'helper'\nrequire_relative('sub/worker')\n",
+        ),
+        source("project/lib/helper.rb", "require_relative 'app'\n"),
+        source("project/lib/sub/worker.rb", "module Worker; end\n"),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+
+    assert_eq!(scan.unresolved_edges, 0, "{:#?}", scan.unresolved_by_file);
+    assert_eq!(scan.snapshot.edges.len(), 3, "{:#?}", scan.snapshot.edges);
+    assert!(
+        scan.detections
+            .iter()
+            .any(|d| d.kind == Rule::DependencyCycle),
+        "Ruby app.rb <-> helper.rb cycle must be detected"
+    );
+}
+
+#[test]
+fn csharp_handles_verbatim_raw_strings_and_exact_qualified_lookups() {
+    let sources = vec![
+        source(
+            "project/Core/A.cs",
+            "namespace Project.Core;\npublic class A {}\n",
+        ),
+        source(
+            "project/Core/App.cs",
+            "namespace Project.Core;\npublic class App {}\n",
+        ),
+        source(
+            "project/Client.cs",
+            concat!(
+                "namespace Project.Client;\n",
+                "public class Client {\n",
+                "    string path = @\"C:\\dir\\\"\"Project.Core.A\"\"\\\";\n",
+                "    string raw = \"\"\"\n",
+                "        Project.Core.A should be ignored inside raw strings\n",
+                "    \"\"\";\n",
+                "    Project.Core.App app;\n",
+                "}\n",
+            ),
+        ),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+
+    assert_eq!(scan.snapshot.edges.len(), 1, "{:#?}", scan.snapshot.edges);
+    assert_eq!(scan.snapshot.edges[0].from, "project/Client.cs");
+    assert_eq!(scan.snapshot.edges[0].to, "project/Core/App.cs");
+}

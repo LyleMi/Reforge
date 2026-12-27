@@ -10,7 +10,13 @@ use crate::model::{
 use super::similarity::SourceFile;
 
 mod resolution;
+mod resolution_csharp;
+mod resolution_js_py;
+mod resolution_rust;
+#[path = "dependency_graph_algorithms.rs"]
+mod algorithms;
 
+use algorithms::*;
 use resolution::build_dependency_graph;
 
 const MIN_HUB_FILES: usize = 8;
@@ -363,8 +369,6 @@ fn dependency_hub_message(
         "dependency hub has fan-in {fan_in}, fan-out {fan_out}, transitive fan-in {transitive_fan_in}, transitive fan-out {transitive_fan_out}, and dependency depth {dependency_depth}"
     )
 }
-
-include!("dependency_graph_algorithms.rs");
 
 #[cfg(test)]
 #[path = "../dependency_graph_tests.rs"]

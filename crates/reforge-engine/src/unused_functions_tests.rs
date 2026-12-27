@@ -178,3 +178,67 @@ class Worker {
     assert!(detections[0].message.contains("`Stale`"));
     Ok(())
 }
+
+#[test]
+fn isolates_references_by_language_family() -> Result<()> {
+    let files = vec![
+        SourceFile::new("src/lib.rs", "fn shared_name() {}\n"),
+        SourceFile::new("scripts/app.py", "def run():\n    return shared_name()\n"),
+    ];
+
+    let detections = scan_unused_functions(&files, &options())?;
+    assert_eq!(detections.len(), 1, "{detections:#?}");
+    assert!(detections[0].message.contains("`shared_name`"));
+    assert_eq!(detections[0].path, "src/lib.rs");
+    Ok(())
+}
+
+#[test]
+fn skips_rust_no_mangle_rstest_and_proptest_functions() -> Result<()> {
+    let source = r#"
+#[no_mangle]
+extern "C" fn ffi_entry() {}
+
+#[unsafe(no_mangle)]
+extern "C" fn ffi_entry_2024() {}
+
+#[rstest]
+fn parameterized_case() {}
+
+#[proptest]
+fn property_case() {}
+
+fn actually_unused() {}
+"#;
+
+    let detections = scan_unused_functions(&[SourceFile::new("src/lib.rs", source)], &options())?;
+    assert_eq!(detections.len(), 1, "{detections:#?}");
+    assert!(detections[0].message.contains("`actually_unused`"));
+    Ok(())
+}
+
+#[test]
+fn reports_unused_csharp_explicit_private_methods() -> Result<()> {
+    let source = r#"
+class Service {
+    public void Execute() {
+        UsedHelper();
+    }
+
+    private void UsedHelper() {}
+
+    private void DeadHelper() {}
+
+    private void Awake() {}
+
+    [SerializeField]
+    private void AttributedHook() {}
+}
+"#;
+
+    let detections =
+        scan_unused_functions(&[SourceFile::new("src/Service.cs", source)], &options())?;
+    assert_eq!(detections.len(), 1, "{detections:#?}");
+    assert!(detections[0].message.contains("`DeadHelper`"));
+    Ok(())
+}

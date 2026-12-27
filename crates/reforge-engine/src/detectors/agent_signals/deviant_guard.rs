@@ -39,11 +39,26 @@ fn detect_get_with_write_outliers(entries: &[BoundaryEntry], out: &mut Vec<Detec
     if clean_count * 4 < gets.len() * 3 {
         return;
     }
+    let mut ordinals = BTreeMap::<(&str, &str, &str), usize>::new();
     for entry in gets.into_iter().filter(|entry| entry.has_any_write()) {
         let write_kind = if entry.has_db_write {
             "database write"
         } else {
             "file write"
+        };
+        let ord = ordinals
+            .entry((
+                entry.path.as_str(),
+                entry.handler_name.as_str(),
+                entry.route_path.as_str(),
+            ))
+            .or_insert(0);
+        *ord += 1;
+        let ordinal = *ord;
+        let discriminator = if ordinal == 1 {
+            format!("GET:{}", entry.route_path)
+        } else {
+            format!("GET:{}#{ordinal}", entry.route_path)
         };
         let mut related = vec![RelatedLocation {
             path: entry.path.clone(),
@@ -51,15 +66,20 @@ fn detect_get_with_write_outliers(entries: &[BoundaryEntry], out: &mut Vec<Detec
             name: Some(entry.handler_name.clone()),
             entity_key: Some(format!(
                 "deviant_get_write:{}:{}:{}",
-                entry.path, entry.line, entry.handler_name
+                entry.path, entry.route_path, entry.handler_name
             )),
         }];
-        for write_line in &entry.write_lines {
+        for (write_idx, write_line) in entry.write_lines.iter().enumerate() {
             related.push(RelatedLocation {
                 path: entry.path.clone(),
                 line: *write_line,
                 name: Some(write_kind.to_string()),
-                entity_key: Some(format!("deviant_write_site:{}:{write_line}", entry.path)),
+                entity_key: Some(format!(
+                    "deviant_write_site:{}:{}:#{}",
+                    entry.path,
+                    entry.handler_name,
+                    write_idx + 1
+                )),
             });
         }
         out.push(deviant_detection(DeviantEmission {
@@ -73,7 +93,7 @@ fn detect_get_with_write_outliers(entries: &[BoundaryEntry], out: &mut Vec<Detec
             related,
             subject_kind: "route",
             subject_name: &entry.handler_name,
-            discriminator: format!("GET:{}:L{}", entry.route_path, entry.line),
+            discriminator,
         }));
     }
 }
@@ -81,11 +101,31 @@ fn detect_get_with_write_outliers(entries: &[BoundaryEntry], out: &mut Vec<Detec
 fn detect_missing_majority_guards(entries: &[BoundaryEntry], out: &mut Vec<DetectedEvidence>) {
     let (write_routes, dominant_guards) = dominant_write_guards(entries);
     let total = write_routes.len();
-    for (guard, present_count) in dominant_guards {
+    let mut ordinals = BTreeMap::<(&str, &str, &str, &str), usize>::new();
+    for (guard, present_count) in &dominant_guards {
         for entry in write_routes
             .iter()
-            .filter(|entry| !entry.guards.contains(&guard))
+            .filter(|entry| !entry.guards.contains(guard))
         {
+            let ord = ordinals
+                .entry((
+                    entry.path.as_str(),
+                    entry.handler_name.as_str(),
+                    entry.route_path.as_str(),
+                    guard.as_str(),
+                ))
+                .or_insert(0);
+            *ord += 1;
+            let ordinal = *ord;
+            let discriminator = if ordinal == 1 {
+                format!("{}:{}:{guard}", entry.method.as_str(), entry.route_path)
+            } else {
+                format!(
+                    "{}:{}:{guard}#{ordinal}",
+                    entry.method.as_str(),
+                    entry.route_path
+                )
+            };
             out.push(deviant_detection(DeviantEmission {
                 path: &entry.path,
                 line: entry.line,
@@ -102,12 +142,12 @@ fn detect_missing_majority_guards(entries: &[BoundaryEntry], out: &mut Vec<Detec
                     name: Some(entry.handler_name.clone()),
                     entity_key: Some(format!(
                         "deviant_guard:{}:{}:{}:{guard}",
-                        entry.path, entry.line, entry.handler_name
+                        entry.path, entry.route_path, entry.handler_name
                     )),
                 }],
                 subject_kind: "route",
                 subject_name: &entry.handler_name,
-                discriminator: format!("{guard}:L{}", entry.line),
+                discriminator,
             }));
         }
     }
@@ -143,10 +183,19 @@ fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<
             if with_col < 3 || with_col == total || with_col * 4 < total * 3 {
                 continue;
             }
+            let mut ordinals = BTreeMap::<&str, usize>::new();
             for outlier in unique
                 .iter()
                 .filter(|access| !access.filter_columns.contains(*scope_col))
             {
+                let ord = ordinals.entry(outlier.path.as_str()).or_insert(0);
+                *ord += 1;
+                let ordinal = *ord;
+                let discriminator = if ordinal == 1 {
+                    (*scope_col).to_string()
+                } else {
+                    format!("{scope_col}#{ordinal}")
+                };
                 out.push(deviant_detection(DeviantEmission {
                     path: &outlier.path,
                     line: outlier.line,
@@ -159,13 +208,13 @@ fn detect_missing_sql_scope_filters(resources: &[ResourceAccess], out: &mut Vec<
                         line: outlier.line,
                         name: Some(format!("sql_table:{table}")),
                         entity_key: Some(format!(
-                            "deviant_sql_scope:{table}:{}:{}:{scope_col}",
-                            outlier.path, outlier.line
+                            "deviant_sql_scope:{table}:{}:{scope_col}#{ordinal}",
+                            outlier.path
                         )),
                     }],
                     subject_kind: "sql_query",
                     subject_name: table,
-                    discriminator: format!("{scope_col}:L{}", outlier.line),
+                    discriminator,
                 }));
             }
         }

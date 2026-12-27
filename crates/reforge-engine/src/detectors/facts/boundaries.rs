@@ -123,6 +123,7 @@ pub(crate) struct CliFlagDecl {
     pub(crate) line: usize,
     pub(crate) raw_flag: String,
     pub(crate) canonical_ident: String,
+    pub(crate) declaration_hits: usize,
 }
 
 #[derive(Debug, Clone)]

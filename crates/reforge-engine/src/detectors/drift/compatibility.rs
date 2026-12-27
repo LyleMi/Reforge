@@ -135,9 +135,69 @@ fn has_fallback_compatibility_context(path_intent: usize, words: &[String]) -> b
         })
 }
 
+/// Match compatibility exit-boundary markers only inside comments, docstrings,
+/// or deprecation annotations, and on word boundaries so code identifiers such
+/// as `expires_at`, `token.expires`, or `struct Policy { owner: String }` never
+/// suppress `StaleCompatibilityPath`.
 fn has_compatibility_exit_boundary(source: &str) -> bool {
-    let lowered = source.to_ascii_lowercase();
-    contains_any(&lowered, COMPATIBILITY_EXIT_PATTERNS)
+    for line in source.lines() {
+        let Some(note) = extract_compatibility_note_text(line) else {
+            continue;
+        };
+        let lowered = note.to_ascii_lowercase();
+        if COMPATIBILITY_EXIT_PATTERNS
+            .iter()
+            .any(|pattern| contains_bounded_pattern(&lowered, pattern))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_compatibility_note_text(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("//")
+        || trimmed.starts_with('#') && !trimmed.starts_with("#[")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("\"\"\"")
+        || trimmed.starts_with("'''")
+    {
+        return Some(trimmed);
+    }
+    if trimmed.to_ascii_lowercase().contains("deprecated") {
+        return Some(trimmed);
+    }
+    if let Some((_, comment)) = line.split_once("//") {
+        return Some(comment);
+    }
+    if let Some((_, comment)) = line.split_once("/*") {
+        return Some(comment);
+    }
+    if let Some(pos) = line.find('#')
+        && !line[pos..].starts_with("#[")
+        && !line[pos..].starts_with("#![")
+    {
+        return Some(&line[pos..]);
+    }
+    None
+}
+
+fn contains_bounded_pattern(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let check_end = needle_bytes
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    haystack.match_indices(needle).any(|(idx, _)| {
+        let before_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let after_idx = idx + needle.len();
+        let after_ok = !check_end
+            || after_idx >= bytes.len()
+            || !(bytes[after_idx].is_ascii_alphanumeric() || bytes[after_idx] == b'_');
+        before_ok && after_ok
+    })
 }
 
 fn is_compatibility_version_word(word: &str) -> bool {

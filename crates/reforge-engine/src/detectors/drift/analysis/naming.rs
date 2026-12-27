@@ -1,4 +1,12 @@
-pub(super) fn field_overlap(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::detectors::concepts::{is_useful_concept_word, normalize_word, split_identifier_words};
+use crate::model::RelatedLocation;
+
+use super::super::{Occurrence, TypeShape};
+
+pub(in crate::detectors::drift) fn field_overlap(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
     let common = left.intersection(right).count();
     if common < 3 {
         return 0.0;
@@ -6,7 +14,7 @@ pub(super) fn field_overlap(left: &BTreeSet<String>, right: &BTreeSet<String>) -
     common as f64 / left.len().max(right.len()) as f64
 }
 
-pub(super) fn shared_fields(group: &[&TypeShape]) -> Vec<String> {
+pub(in crate::detectors::drift) fn shared_fields(group: &[&TypeShape]) -> Vec<String> {
     let Some((first, rest)) = group.split_first() else {
         return Vec::new();
     };
@@ -17,7 +25,7 @@ pub(super) fn shared_fields(group: &[&TypeShape]) -> Vec<String> {
     fields.into_iter().collect()
 }
 
-pub(super) fn concept_key(words: &[String], stop_words: &[&str], max_words: usize) -> String {
+pub(in crate::detectors::drift) fn concept_key(words: &[String], stop_words: &[&str], max_words: usize) -> String {
     let mut concepts = Vec::new();
     for word in words {
         let normalized = normalize_word(word);
@@ -35,21 +43,21 @@ pub(super) fn concept_key(words: &[String], stop_words: &[&str], max_words: usiz
     concepts.join(" ")
 }
 
-pub(super) fn path_words(path: &Path) -> Vec<String> {
+pub(in crate::detectors::drift) fn path_words(path: &Path) -> Vec<String> {
     path.components()
         .filter_map(|component| component.as_os_str().to_str())
         .flat_map(path_component_words_from_str)
         .collect()
 }
 
-pub(super) fn path_component_words(path: &Path) -> Vec<String> {
+pub(in crate::detectors::drift) fn path_component_words(path: &Path) -> Vec<String> {
     path.file_name()
         .and_then(|name| name.to_str())
         .map(path_component_words_from_str)
         .unwrap_or_default()
 }
 
-pub(super) fn path_component_words_from_str(component: &str) -> Vec<String> {
+pub(in crate::detectors::drift) fn path_component_words_from_str(component: &str) -> Vec<String> {
     let without_extension = component
         .rsplit_once('.')
         .map(|(stem, _)| stem)
@@ -57,11 +65,11 @@ pub(super) fn path_component_words_from_str(component: &str) -> Vec<String> {
     split_identifier_words(without_extension)
 }
 
-pub(super) fn normalize_path(path: &Path) -> String {
+pub(in crate::detectors::drift) fn normalize_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-pub(super) fn strip_line_comment(line: &str) -> &str {
+pub(in crate::detectors::drift) fn strip_line_comment(line: &str) -> &str {
     let slash = line.find("//");
     let hash = line.find('#');
     match (slash, hash) {
@@ -71,17 +79,17 @@ pub(super) fn strip_line_comment(line: &str) -> &str {
     }
 }
 
-pub(super) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+pub(in crate::detectors::drift) fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
 }
 
-pub(super) fn leading_spaces(line: &str) -> usize {
+pub(in crate::detectors::drift) fn leading_spaces(line: &str) -> usize {
     line.chars()
         .take_while(|character| character.is_ascii_whitespace())
         .count()
 }
 
-pub(super) fn brace_delta(line: &str) -> isize {
+pub(in crate::detectors::drift) fn brace_delta(line: &str) -> isize {
     let mut delta = 0;
     for character in strip_line_comment(line).chars() {
         match character {
@@ -93,7 +101,7 @@ pub(super) fn brace_delta(line: &str) -> isize {
     delta
 }
 
-pub(super) fn related_location(occurrence: &Occurrence) -> RelatedLocation {
+pub(in crate::detectors::drift) fn related_location(occurrence: &Occurrence) -> RelatedLocation {
     RelatedLocation {
         entity_key: None,
         ..occurrence.clone()

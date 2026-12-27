@@ -1,3 +1,4 @@
+use super::additional_tests::javascript_three_similar_functions;
 use super::*;
 
 fn options() -> SimilarFunctionOptions {
@@ -558,5 +559,3 @@ end
 
     Ok(())
 }
-
-include!("detectors/similarity/additional_tests.rs");

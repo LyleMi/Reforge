@@ -1,4 +1,12 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::detectors::concepts::identifier_concepts;
+use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
+use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::lang::LanguageFamily;
+use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+
+use super::{FileSignals, FunctionMetric, StructureOptions, python_calls};
 
 const GENERIC_CLUSTER_LABELS: &[&str] = &["code", "line"];
 
@@ -10,7 +18,7 @@ struct CohesionEvidenceData<'analysis, 'metric> {
     clustered_percent: usize,
 }
 
-fn scan_low_module_cohesion(
+pub(super) fn scan_low_module_cohesion(
     parsed: &ParsedSourceFile,
     functions: &[FunctionMetric],
     options: &StructureOptions,

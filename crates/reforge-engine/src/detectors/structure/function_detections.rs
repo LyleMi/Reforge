@@ -1,4 +1,15 @@
-fn scan_function_metrics(
+use tree_sitter::Node;
+
+use crate::detectors::similarity::SourceFile;
+use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::model::{DetectedMeasurement, MetricId, Rule};
+
+use super::{
+    FUNCTION_DENSITY_LINE_UNIT, FileSignals, FunctionMetric, StructureOptions, StructureTraversal,
+    TypeMetric, collect_data_clumps, count_imports, count_public_items, node_line_span,
+};
+
+pub(super) fn scan_function_metrics(
     file: &SourceFile,
     functions: &[FunctionMetric],
     options: &StructureOptions,
@@ -133,7 +144,7 @@ impl FunctionDetectionSignal {
     }
 }
 
-fn scan_type_metrics(
+pub(super) fn scan_type_metrics(
     file: &SourceFile,
     types: &[TypeMetric],
     options: &StructureOptions,
@@ -173,14 +184,14 @@ fn scan_type_metrics(
     }
 }
 
-fn scan_file_metrics(
+pub(super) fn scan_file_metrics(
     file: &SourceFile,
     root: Node<'_>,
     traversal: StructureTraversal<'_>,
     options: &StructureOptions,
     signals: &mut FileSignals,
 ) {
-    let imports = count_imports(root, traversal.family);
+    let imports = count_imports(root, traversal.family, traversal.source);
     if imports > options.max_imports {
         signals
             .detections
@@ -217,7 +228,7 @@ fn scan_file_metrics(
     }
 }
 
-fn scan_function_proliferation(
+pub(super) fn scan_function_proliferation(
     file: &SourceFile,
     root: Node<'_>,
     functions: &[FunctionMetric],

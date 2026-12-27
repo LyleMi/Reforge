@@ -180,3 +180,48 @@ fn assert_no_boundary_bypass(files: &[SourceFile]) {
         "{detections:#?}"
     );
 }
+
+#[test]
+fn detects_fs_write_file_bypasses_and_does_not_match_typo_writfile() {
+    let files = vec![
+        SourceFile::new(
+            "src/storage/files.ts",
+            "export function save(p: string, d: string) { return fs.writeFile(p, d); }",
+        ),
+        SourceFile::new(
+            "src/a.ts",
+            "export function a() { return fs.writeFile('a.json', '{}'); }",
+        ),
+        SourceFile::new(
+            "src/b.ts",
+            "export function b() { return fs.writeFile('b.json', '{}'); }",
+        ),
+        SourceFile::new(
+            "src/c.ts",
+            "export function c() { return fs.writeFile('c.json', '{}'); }",
+        ),
+        SourceFile::new(
+            "src/d.ts",
+            "export function d() { return fs.writeFile('d.json', '{}'); }",
+        ),
+    ];
+    let detections = scan_concept_drift(&files, &options());
+    assert!(
+        detections
+            .iter()
+            .any(|d| d.kind == Rule::AdapterBoundaryBypass),
+        "fs.writeFile bypasses should be detected: {detections:#?}"
+    );
+
+    let typo_only = vec![
+        SourceFile::new(
+            "src/storage/files.ts",
+            "export function save(p: string, d: string) { return fs.writeFile(p, d); }",
+        ),
+        SourceFile::new("src/a.ts", "export function a() { return fs.writfile('a'); }"),
+        SourceFile::new("src/b.ts", "export function b() { return fs.writfile('b'); }"),
+        SourceFile::new("src/c.ts", "export function c() { return fs.writfile('c'); }"),
+        SourceFile::new("src/d.ts", "export function d() { return fs.writfile('d'); }"),
+    ];
+    assert_no_boundary_bypass(&typo_only);
+}

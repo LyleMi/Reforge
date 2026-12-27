@@ -1,3 +1,13 @@
-include!("analysis/types_and_imports.rs");
-include!("analysis/literals_and_patterns.rs");
-include!("analysis/test_risk.rs");
+use super::*;
+
+mod aggregation;
+mod literals_and_patterns;
+mod public_items;
+mod test_risk;
+mod types_and_imports;
+
+pub(super) use aggregation::*;
+pub(super) use literals_and_patterns::*;
+pub(super) use public_items::count_public_items;
+pub(super) use test_risk::*;
+pub(super) use types_and_imports::*;

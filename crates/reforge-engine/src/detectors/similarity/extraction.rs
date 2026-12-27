@@ -1,4 +1,20 @@
-fn extract_candidates_from_parsed(
+use std::collections::BTreeMap;
+
+use tree_sitter::Node;
+
+use crate::lang::{
+    ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
+    GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
+    METHOD_DEFINITION, NAME_FIELD, PROPERTY_IDENTIFIER_KIND, child_by_kind, has_ancestor_kind,
+    has_rust_cfg_test_attribute, is_identifier_like_kind,
+};
+
+use super::{
+    CandidateExtraction, FunctionCandidate, FunctionCategory, ParsedSourceFile, TokenId,
+    TokenInterner,
+};
+
+pub(super) fn extract_candidates_from_parsed(
     file: &ParsedSourceFile,
     min_tokens: usize,
     include_test_similarity: bool,
@@ -54,6 +70,12 @@ fn extract_function_parts<'tree>(
 ) -> Option<(String, FunctionCategory, Node<'tree>)> {
     let source = extraction.source;
     match extraction.family {
+        LanguageFamily::JavaScriptTypeScript
+            if matches!(node.kind(), ARROW_FUNCTION | "function_expression") =>
+        {
+            let (name, category) = js_expression_callable_identity(node, source)?;
+            Some((name, category, node.child_by_field_name(BODY_FIELD)?))
+        }
         LanguageFamily::Kotlin if node.kind() == FUNCTION_DECLARATION => {
             let name = node_name_text(node, source)?;
             let body = child_by_kind(node, "function_body")?;
@@ -85,6 +107,52 @@ fn extract_function_parts<'tree>(
                 node.child_by_field_name(BODY_FIELD)?,
             ))
         }
+    }
+}
+
+/// Extract named or bound JS/TS `arrow_function` and `function_expression`
+/// definitions (e.g. `const fn = (...) => ...`, `const fn = function(...) {}`,
+/// class field arrow methods, or object property functions), while ignoring
+/// anonymous inline callbacks such as `items.map((x) => ...)`.
+fn js_expression_callable_identity(
+    node: Node<'_>,
+    source: &str,
+) -> Option<(String, FunctionCategory)> {
+    if let Some(explicit) = node_name_text(node, source) {
+        return Some((explicit, FunctionCategory::Function));
+    }
+    let parent = node.parent()?;
+    match parent.kind() {
+        "variable_declarator" => {
+            if parent.child_by_field_name("value")?.id() != node.id() {
+                return None;
+            }
+            let name = parent.child_by_field_name(NAME_FIELD)?;
+            (name.kind() == IDENTIFIER_KIND)
+                .then(|| name.utf8_text(source.as_bytes()).ok().map(str::to_string))
+                .flatten()
+                .map(|ident| (ident, FunctionCategory::Function))
+        }
+        "public_field_definition" | "field_definition" => {
+            if parent.child_by_field_name("value")?.id() != node.id() {
+                return None;
+            }
+            let name = parent.child_by_field_name(NAME_FIELD)?;
+            name.utf8_text(source.as_bytes())
+                .ok()
+                .map(|ident| (ident.to_string(), FunctionCategory::Method))
+        }
+        "pair" => {
+            if parent.child_by_field_name("value")?.id() != node.id() {
+                return None;
+            }
+            let key = parent.child_by_field_name("key")?;
+            matches!(key.kind(), PROPERTY_IDENTIFIER_KIND | IDENTIFIER_KIND)
+                .then(|| key.utf8_text(source.as_bytes()).ok().map(str::to_string))
+                .flatten()
+                .map(|ident| (ident, FunctionCategory::Function))
+        }
+        _ => None,
     }
 }
 
@@ -182,7 +250,7 @@ fn normalized_named_token(kind: &str) -> Option<&'static str> {
     }
 }
 
-fn token_counts(tokens: &[TokenId]) -> Vec<(TokenId, usize)> {
+pub(super) fn token_counts(tokens: &[TokenId]) -> Vec<(TokenId, usize)> {
     let mut counts = BTreeMap::new();
     for token in tokens {
         *counts.entry(*token).or_insert(0) += 1;

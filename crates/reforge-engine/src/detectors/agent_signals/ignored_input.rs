@@ -22,8 +22,24 @@ pub(super) fn detect(
 }
 
 fn detect_unused_cli_flags(facts: &WorkspaceFacts, out: &mut Vec<DetectedEvidence>) {
+    let mut ordinals = BTreeMap::<(&str, &str), usize>::new();
     for flag in &facts.cli_flags {
         if is_cli_flag_unused(flag, &facts.identifier_counts) {
+            let ord = ordinals
+                .entry((flag.path.as_str(), flag.raw_flag.as_str()))
+                .or_insert(0);
+            *ord += 1;
+            let ordinal = *ord;
+            let discriminator = if ordinal == 1 {
+                flag.canonical_ident.clone()
+            } else {
+                format!("{}#{ordinal}", flag.canonical_ident)
+            };
+            let entity_key = if ordinal == 1 {
+                format!("cli_flag:{}:{}", flag.path, flag.raw_flag)
+            } else {
+                format!("cli_flag:{}:{}#{ordinal}", flag.path, flag.raw_flag)
+            };
             out.push(DetectedEvidence::from(
                 DetectedEvidenceInput::new(
                     Rule::IgnoredBoundaryInput,
@@ -39,16 +55,9 @@ fn detect_unused_cli_flags(facts: &WorkspaceFacts, out: &mut Vec<DetectedEvidenc
                     path: flag.path.clone(),
                     line: flag.line,
                     name: Some(flag.raw_flag.clone()),
-                    entity_key: Some(format!(
-                        "cli_flag:{}:{}:{}",
-                        flag.path, flag.line, flag.raw_flag
-                    )),
+                    entity_key: Some(entity_key),
                 }])
-                .with_symbol_subject(
-                    "cli_flag",
-                    &flag.raw_flag,
-                    Some(format!("L{}", flag.line)),
-                ),
+                .with_symbol_subject("cli_flag", &flag.raw_flag, Some(discriminator)),
             ));
         }
     }
@@ -77,6 +86,7 @@ fn detect_ignored_route_schema_fields(
             .push(schema);
     }
 
+    let mut ordinals = BTreeMap::<(&str, &str, &str, &str), usize>::new();
     for entry in &facts.boundaries {
         let Some(source_text) = sources_by_path.get(entry.path.as_str()) else {
             continue;
@@ -93,7 +103,13 @@ fn detect_ignored_route_schema_fields(
             let Some(schema) = resolve_schema(&schemas_by_name, &entry.path, schema_name) else {
                 continue;
             };
-            check_handler_schema_usage(entry, param_name, schema, &body, out);
+            let check = HandlerSchemaCheck {
+                entry,
+                param_name,
+                schema,
+                body: &body,
+            };
+            check_handler_schema_usage(&check, &mut ordinals, out);
         }
     }
 }
@@ -110,20 +126,25 @@ fn resolve_schema<'a>(
     (candidates.len() == 1).then(|| candidates[0])
 }
 
-fn check_handler_schema_usage(
-    entry: &BoundaryEntry,
-    param_name: &str,
-    schema: &BoundarySchema,
-    body: &str,
+struct HandlerSchemaCheck<'a, 'b> {
+    entry: &'a BoundaryEntry,
+    param_name: &'b str,
+    schema: &'a BoundarySchema,
+    body: &'b str,
+}
+
+fn check_handler_schema_usage<'a>(
+    check: &HandlerSchemaCheck<'a, '_>,
+    ordinals: &mut BTreeMap<(&'a str, &'a str, &'a str, &'a str), usize>,
     out: &mut Vec<DetectedEvidence>,
 ) {
-    if binding_is_forwarded_whole(param_name, body) {
+    if binding_is_forwarded_whole(check.param_name, check.body) {
         return;
     }
     let mut used = Vec::new();
     let mut ignored = Vec::new();
-    for (field, field_line) in &schema.fields {
-        if handler_reads_field(body, param_name, field) {
+    for (field, field_line) in &check.schema.fields {
+        if handler_reads_field(check.body, check.param_name, field) {
             used.push(field.as_str());
         } else {
             ignored.push((field.as_str(), *field_line));
@@ -132,11 +153,35 @@ fn check_handler_schema_usage(
     if used.is_empty() || ignored.is_empty() {
         return;
     }
+    let ord = ordinals
+        .entry((
+            check.entry.path.as_str(),
+            check.entry.route_path.as_str(),
+            check.entry.handler_name.as_str(),
+            check.schema.name.as_str(),
+        ))
+        .or_insert(0);
+    *ord += 1;
+    out.push(build_ignored_schema_detection(check, &ignored, *ord));
+}
+
+fn build_ignored_schema_detection(
+    check: &HandlerSchemaCheck<'_, '_>,
+    ignored: &[(&str, usize)],
+    ordinal: usize,
+) -> DetectedEvidence {
+    let entry = check.entry;
+    let schema = check.schema;
     let ignored_names = ignored
         .iter()
         .map(|(name, _)| *name)
         .collect::<Vec<_>>()
         .join(", ");
+    let discriminator = if ordinal == 1 {
+        format!("{}:{}", entry.route_path, schema.name)
+    } else {
+        format!("{}:{}#{ordinal}", entry.route_path, schema.name)
+    };
     let mut related = vec![
         RelatedLocation {
             path: entry.path.clone(),
@@ -144,7 +189,7 @@ fn check_handler_schema_usage(
             name: Some(entry.handler_name.clone()),
             entity_key: Some(format!(
                 "route:{}:{}:{}",
-                entry.path, entry.line, entry.handler_name
+                entry.path, entry.route_path, entry.handler_name
             )),
         },
         RelatedLocation {
@@ -154,7 +199,7 @@ fn check_handler_schema_usage(
             entity_key: Some(format!("schema:{}:{}", schema.path, schema.name)),
         },
     ];
-    for (field_name, field_line) in &ignored {
+    for (field_name, field_line) in ignored {
         related.push(RelatedLocation {
             path: schema.path.clone(),
             line: *field_line,
@@ -166,14 +211,14 @@ fn check_handler_schema_usage(
         });
     }
 
-    out.push(DetectedEvidence::from(
+    DetectedEvidence::from(
         DetectedEvidenceInput::new(
             Rule::IgnoredBoundaryInput,
             entry.path.clone(),
             Some(entry.line),
             format!(
                 "handler `{}` reads `{}` fields directly but ignores `{}` from `{}`",
-                entry.handler_name, param_name, ignored_names, schema.name
+                entry.handler_name, check.param_name, ignored_names, schema.name
             ),
             vec![DetectedMeasurement::measurement(
                 MetricId::FunctionLoc,
@@ -182,12 +227,8 @@ fn check_handler_schema_usage(
             )],
         )
         .with_related_locations(related)
-        .with_symbol_subject(
-            "handler",
-            &entry.handler_name,
-            Some(format!("{}:L{}", schema.name, entry.line)),
-        ),
-    ));
+        .with_symbol_subject("handler", &entry.handler_name, Some(discriminator)),
+    )
 }
 
 fn handler_reads_field(body: &str, param_name: &str, field: &str) -> bool {

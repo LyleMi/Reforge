@@ -1,22 +1,32 @@
-﻿use super::*;
+﻿use std::collections::BTreeMap;
+use std::path::Path;
 
-pub(super) fn parallel_implementation_message(key: &str, count: usize) -> String {
+use crate::detectors::similarity::SourceFile;
+use crate::scan::is_test_source;
+
+use super::constants::{
+    CONFIG_BOUNDARY_WORDS, FS_BOUNDARY_WORDS, HTTP_BOUNDARY_WORDS, LOG_BOUNDARY_WORDS, WORD_CONFIG,
+};
+use super::naming::path_words;
+use super::super::{BoundaryInventory, BypassKind};
+
+pub(in crate::detectors::drift) fn parallel_implementation_message(key: &str, count: usize) -> String {
     format!("capability `{key}` has {count} parallel-looking implementations")
 }
 
-pub(super) fn shadowed_abstraction_message(key: &str, count: usize) -> String {
+pub(in crate::detectors::drift) fn shadowed_abstraction_message(key: &str, count: usize) -> String {
     format!("helper abstraction `{key}` is shadowed in {count} locations")
 }
 
-pub(super) fn config_key_drift_message(key: &str, count: usize) -> String {
+pub(in crate::detectors::drift) fn config_key_drift_message(key: &str, count: usize) -> String {
     format!("config or route key {key:?} appears in {count} locations")
 }
 
-pub(super) fn fixture_factory_drift_message(key: &str, count: usize) -> String {
+pub(in crate::detectors::drift) fn fixture_factory_drift_message(key: &str, count: usize) -> String {
     format!("test fixture factory concept `{key}` appears in {count} locations")
 }
 
-pub(super) fn boundary_inventories(
+pub(in crate::detectors::drift) fn boundary_inventories(
     files: &[SourceFile],
 ) -> BTreeMap<Option<String>, BoundaryInventory> {
     let mut inventories: BTreeMap<Option<String>, BoundaryInventory> = BTreeMap::new();
@@ -31,7 +41,7 @@ pub(super) fn boundary_inventories(
     inventories
 }
 
-pub(super) fn package_prefix(path: &Path) -> Option<String> {
+pub(in crate::detectors::drift) fn package_prefix(path: &Path) -> Option<String> {
     let components = path
         .components()
         .filter_map(|part| match part {
@@ -45,7 +55,7 @@ pub(super) fn package_prefix(path: &Path) -> Option<String> {
         .map(|pair| format!("{}/{}", pair[0], pair[1]))
 }
 
-pub(super) fn is_boundary_file(path: &Path, kind: BypassKind) -> bool {
+pub(in crate::detectors::drift) fn is_boundary_file(path: &Path, kind: BypassKind) -> bool {
     has_boundary_word(&path_words(path), kind)
 }
 
@@ -57,7 +67,7 @@ fn has_boundary_word(words: &[String], kind: BypassKind) -> bool {
 }
 
 impl BoundaryInventory {
-    pub(super) fn has(self, kind: BypassKind) -> bool {
+    pub(in crate::detectors::drift) fn has(self, kind: BypassKind) -> bool {
         match kind {
             BypassKind::Http => self.http,
             BypassKind::Config => self.config,
@@ -77,7 +87,7 @@ impl BypassKind {
         }
     }
 
-    pub(super) fn label(self) -> &'static str {
+    pub(in crate::detectors::drift) fn label(self) -> &'static str {
         match self {
             BypassKind::Http => "HTTP",
             BypassKind::Config => WORD_CONFIG,

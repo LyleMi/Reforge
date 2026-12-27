@@ -1,3 +1,14 @@
+use super::*;
+
+fn options() -> SimilarFunctionOptions {
+    SimilarFunctionOptions {
+        min_group_size: 3,
+        min_tokens: 12,
+        threshold: 0.80,
+        include_test_similarity: false,
+    }
+}
+
 #[test]
 fn requires_minimum_group_size() -> Result<()> {
     let source = r#"
@@ -175,7 +186,54 @@ function gamma(rows) {
     Ok(())
 }
 
-fn javascript_three_similar_functions() -> &'static str {
+#[test]
+fn detects_similar_javascript_arrow_functions_and_function_expressions() -> Result<()> {
+    let source = r#"
+const alpha = (items) => {
+  let total = 0;
+  for (const item of items) {
+    if (item.score > 10) {
+      total += item.score * 2;
+    } else {
+      total += item.score;
+    }
+  }
+  return total;
+};
+
+const beta = function (records) {
+  let sum = 1;
+  for (const record of records) {
+    if (record.score > 20) {
+      sum += record.score * 2;
+    } else {
+      sum += record.score;
+    }
+  }
+  return sum;
+};
+
+const gamma = (rows) => {
+  let acc = 2;
+  for (const row of rows) {
+    if (row.score > 30) {
+      acc += row.score * 2;
+    } else {
+      acc += row.score;
+    }
+  }
+  return acc;
+};
+"#;
+
+    let scan = scan_similar_functions_report(&[SourceFile::new("src/app.js", source)], &options())?;
+    assert_eq!(scan.candidate_count, 3, "{scan:#?}");
+    assert_eq!(scan.detections.len(), 1, "{scan:#?}");
+    assert_eq!(scan.detections[0].metrics[0].value, 3);
+    Ok(())
+}
+
+pub(super) fn javascript_three_similar_functions() -> &'static str {
     r#"
 function alpha(items) {
   let total = 0;

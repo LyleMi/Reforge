@@ -1,3 +1,4 @@
+use super::extraction::token_counts;
 use super::*;
 
 fn candidate(tokens: Vec<TokenId>) -> FunctionCandidate {
@@ -102,4 +103,40 @@ fn repeated_scaffolds_do_not_materialize_quadratic_candidate_pairs() {
     assert_eq!(stats.total_candidate_pairs, 49_995_000);
     assert_eq!(stats.indexed_candidate_pairs, 9_999);
     assert_eq!(stats.lcs_comparisons, 0);
+}
+
+#[test]
+fn bucket_index_is_lossless_against_exhaustive_oracle() {
+    let candidates = (1..=4)
+        .flat_map(|length| sequences(length, 3))
+        .map(candidate)
+        .collect::<Vec<_>>();
+    let indexes: Vec<usize> = (0..candidates.len()).collect();
+    let used = vec![false; candidates.len()];
+
+    for threshold in [0.0, 0.5, 0.75, 0.85, 1.0] {
+        let mut bucket_index = BucketIndex::new(&candidates, &indexes, threshold);
+        for left in 0..candidates.len() {
+            let query = bucket_index.query_candidates_after(left, &used);
+            for right in (left + 1)..candidates.len() {
+                let mut workspace = LcsWorkspace::default();
+                let exact = length_ratio(
+                    candidates[left].tokens.len(),
+                    candidates[right].tokens.len(),
+                ) >= threshold
+                    && multiset_dice_upper_bound(&candidates[left], &candidates[right])
+                        >= threshold
+                    && token_similarity_reaches(
+                        &candidates[left].tokens,
+                        &candidates[right].tokens,
+                        threshold,
+                        &mut workspace,
+                    );
+                assert!(
+                    !exact || query.surviving_positions.contains(&right),
+                    "BucketIndex dropped exact match ({left}, {right}) at threshold {threshold}"
+                );
+            }
+        }
+    }
 }
