@@ -268,7 +268,7 @@ fn verify(args: VerifyArgs) -> Result<()> {
     checks::evaluate(&plan, &checks, &mut failed, &mut needs_input);
     verification::evaluate_suppressions(&initial, &fresh, &mut failed);
     verification::evaluate_coverage(&initial, &fresh, &plan, &mut failed, &mut needs_input);
-    needs_input.extend(verification::missing_producers(&run, &fresh));
+    needs_input.extend(verification::missing_producers(&run, &initial, &fresh));
     let (outcome, reasons) = verification::outcome(failed, needs_input);
     let stored = store_reports(&args.run, "verification", &fresh)?;
     write_json(
@@ -287,10 +287,18 @@ fn verify(args: VerifyArgs) -> Result<()> {
     run.phase = Phase::Verified;
     write_json(&args.run.join("run.json"), &run)?;
     println!("Verification outcome: {:?}", outcome);
-    for reason in reasons {
+    for reason in &reasons {
         println!("  - {reason}");
     }
-    Ok(())
+    match outcome {
+        VerificationOutcome::Pass => Ok(()),
+        VerificationOutcome::Failed => {
+            bail!("verification failed: {}", reasons.join("; "))
+        }
+        VerificationOutcome::NeedsInput => {
+            bail!("verification needs input: {}", reasons.join("; "))
+        }
+    }
 }
 
 fn status(args: RunArgs) -> Result<()> {
@@ -380,147 +388,6 @@ fn load_stored_reports(run: &Path, names: &[String]) -> Result<Vec<Report>> {
         .map(|name| reforge_output::load_report(&run.join("reports").join(name)))
         .collect()
 }
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use reforge_schema::{
-        AnalysisCoverage, CoverageStatus, Evidence, Producer, Subject, SuppressionSummary, Target,
-    };
-    #[test]
-    fn rejects_path_escape() {
-        assert!(normalize_write_path("../outside").is_err());
-        assert!(normalize_write_path("/absolute").is_err());
-    }
-    #[test]
-    fn write_set_accepts_files_and_children() {
-        assert!(path_allowed("src/lib.rs", "src"));
-        assert!(!path_allowed("src-old/lib.rs", "src"));
-    }
-
-    #[test]
-    fn workflow_guide_names_the_current_artifact_schema() {
-        let guide = include_str!("../../../docs/agent-workflows.md");
-        assert!(guide.contains(&format!("Artifact v{SCHEMA_VERSION}")));
-    }
-
-    fn report(workspace: &str, message: &str, status: CoverageStatus) -> Report {
-        let issue = Issue::new(reforge_schema::IssueInput {
-            kind: reforge_schema::IssueKind::Advisory,
-            analysis: "codebase".into(),
-            family: "reforge.codebase.large_file".into(),
-            subject: Subject::File {
-                entity: reforge_schema::EntityRef::new("file", "src/lib.rs", None),
-            },
-            title: "Large file".into(),
-            guidance: "Split it".into(),
-            evidence: vec![Evidence::new(
-                "reforge.codebase.large_file",
-                "src/lib.rs",
-                message,
-            )],
-        });
-        let coverage = BTreeMap::from([(
-            "codebase".into(),
-            AnalysisCoverage {
-                status,
-                scanned_files: 1,
-                languages: BTreeMap::new(),
-                rules: BTreeMap::new(),
-                limitations: Vec::new(),
-            },
-        )]);
-        let issues = vec![issue];
-        Report::new(reforge_schema::ReportInput {
-            producer: Producer {
-                name: "reforge.analyze".into(),
-                version: "test".into(),
-                revision: None,
-            },
-            target: Target {
-                root: "/tmp/work".into(),
-                workspace_identity: workspace.into(),
-                source_revision: Some("revision".into()),
-            },
-            provenance: reforge_schema::default_provenance(&coverage, &issues),
-            suppression: SuppressionSummary::default(),
-            coverage,
-            issues,
-        })
-    }
-
-    #[test]
-    fn coverage_downgrade_fails_verification() {
-        let initial = report("rw5-one", "before", CoverageStatus::Observed);
-        let fresh = report("rw5-one", "before", CoverageStatus::Partial);
-        let plan = PlanArtifact {
-            artifact_schema_version: SCHEMA_VERSION,
-            goal: "goal".into(),
-            selected_issue_ids: vec![initial.issues[0].id.clone()],
-            notes: vec![],
-            changes: vec![],
-            write_set: vec!["src/lib.rs".into()],
-            required_checks: vec![RequiredCheck {
-                kind: CheckKind::Test,
-                description: String::new(),
-            }],
-        };
-        let mut failed = Vec::new();
-        let mut needs_input = Vec::new();
-        verification::evaluate_coverage(&[initial], &[fresh], &plan, &mut failed, &mut needs_input);
-        assert!(failed.iter().any(|reason| reason.contains("degraded")));
-    }
-
-    #[test]
-    fn duplicate_issue_content_must_match() {
-        let root =
-            std::env::temp_dir().join(format!("reforge-workflow-merge-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let first = root.join("first.json");
-        let second = root.join("second.json");
-        write_json(
-            &first,
-            &report("rw5-one", "first", CoverageStatus::Observed),
-        )
-        .unwrap();
-        write_json(
-            &second,
-            &report("rw5-one", "conflict", CoverageStatus::Observed),
-        )
-        .unwrap();
-        assert!(load_and_merge(&[first, second]).is_err());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn combined_analyze_coverage_is_consumed_as_one_producer() {
-        let mut initial = report("rw5-one", "before", CoverageStatus::Observed);
-        initial.coverage.insert(
-            "dataflow".into(),
-            AnalysisCoverage {
-                status: CoverageStatus::Partial,
-                scanned_files: 3,
-                languages: BTreeMap::new(),
-                rules: BTreeMap::new(),
-                limitations: Vec::new(),
-            },
-        );
-        let fresh = initial.clone();
-        let plan = PlanArtifact {
-            artifact_schema_version: SCHEMA_VERSION,
-            goal: "goal".into(),
-            selected_issue_ids: vec![initial.issues[0].id.clone()],
-            notes: vec![],
-            changes: vec![],
-            write_set: vec!["src/lib.rs".into()],
-            required_checks: vec![RequiredCheck {
-                kind: CheckKind::Test,
-                description: String::new(),
-            }],
-        };
-        let mut failed = Vec::new();
-        let mut needs_input = Vec::new();
-        verification::evaluate_coverage(&[initial], &[fresh], &plan, &mut failed, &mut needs_input);
-        assert!(failed.is_empty());
-        assert!(needs_input.is_empty());
-    }
-}
+mod tests;

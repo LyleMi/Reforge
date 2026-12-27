@@ -125,7 +125,7 @@ pub(crate) fn load_run(run: &Path) -> Result<RunArtifact> {
         .is_some_and(|version| version < u64::from(SCHEMA_VERSION))
     {
         bail!(
-            "legacy workflow artifact is unsupported; start a new artifact v6 workflow; see docs/upgrading-to-0.2.md"
+            "legacy workflow artifact is unsupported; start a new artifact v{SCHEMA_VERSION} workflow; see docs/agent-workflows.md"
         );
     }
     let artifact: RunArtifact = serde_json::from_value(value)?;
@@ -192,7 +192,7 @@ pub(crate) fn read_versioned_json<T: DeserializeOwned + VersionedArtifact>(
 
 pub(crate) fn validate_artifact_version(version: u16) -> Result<()> {
     if version != SCHEMA_VERSION {
-        bail!("unsupported workflow artifact schema {version}; expected v6");
+        bail!("unsupported workflow artifact schema {version}; expected v{SCHEMA_VERSION}");
     }
     Ok(())
 }
@@ -251,6 +251,25 @@ mod tests {
     fn rejects_artifact_v5() {
         let error = validate_artifact_version(5).unwrap_err().to_string();
         assert!(error.contains("expected v6"));
+    }
+
+    #[test]
+    fn load_run_rejects_legacy_artifact_with_current_guide_reference() {
+        let dir = std::env::temp_dir().join(format!(
+            "reforge-workflow-legacy-run-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("run.json"),
+            r#"{"artifact_schema_version": 5}"#,
+        )
+        .unwrap();
+        let error = load_run(&dir).unwrap_err().to_string();
+        assert!(error.contains("docs/agent-workflows.md"));
+        assert!(!error.contains("upgrading-to-0.2"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
