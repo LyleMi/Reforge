@@ -204,7 +204,9 @@ fn resolve_rust_use_path(
 ) -> Option<String> {
     match segments.first()?.as_str() {
         "crate" => resolve_rust_prefix(crate_root, &segments[1..], index),
-        "super" => resolve_rust_super_use(segments, inline_mod_depth, crate_root, module_dir, index),
+        "super" => {
+            resolve_rust_super_use(segments, inline_mod_depth, crate_root, module_dir, index)
+        }
         "self" if inline_mod_depth == 0 => resolve_rust_prefix(module_dir, &segments[1..], index),
         _ => None,
     }
@@ -218,7 +220,12 @@ fn resolve_rust_prefix(
     if rest.is_empty() {
         return None;
     }
-    resolve_module_path(base_dir, rest.iter().map(String::as_str), Language::Rust, index)
+    resolve_module_path(
+        base_dir,
+        rest.iter().map(String::as_str),
+        Language::Rust,
+        index,
+    )
 }
 
 fn resolve_rust_super_use(
@@ -366,9 +373,7 @@ fn resolve_python_in_root(
                 found_named = true;
             }
         }
-        if !found_named
-            && let Some(init) = indexed_path(&search_root.join("__init__.py"), index)
-        {
+        if !found_named && let Some(init) = indexed_path(&search_root.join("__init__.py"), index) {
             resolved.insert(init);
         }
         return;
@@ -412,9 +417,13 @@ fn resolve_import(
     index: &BTreeMap<PathBuf, String>,
 ) -> Option<String> {
     match language {
-        Language::JavaScript | Language::Ruby | Language::CLike => {
-            resolve_relative_import(source.path.parent()?, Some(root), specifier, language, index)
-        }
+        Language::JavaScript | Language::Ruby | Language::CLike => resolve_relative_import(
+            source.path.parent()?,
+            Some(root),
+            specifier,
+            language,
+            index,
+        ),
         _ => None,
     }
 }
@@ -495,8 +504,7 @@ fn resolve_file_candidate(
         return Some(found);
     }
     if language == Language::JavaScript
-        && let Some(found) =
-            resolve_ts_nodenext_extension(&candidate, index, normalize_index_path)
+        && let Some(found) = resolve_ts_nodenext_extension(&candidate, index, normalize_index_path)
     {
         return Some(found);
     }

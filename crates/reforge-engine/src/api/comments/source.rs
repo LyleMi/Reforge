@@ -35,13 +35,14 @@ impl Source {
             Encoding::Utf8 | Encoding::Utf8Bom => String::from_utf8(payload.to_vec())
                 .context("unsupported or invalid UTF-8 encoding")?,
             Encoding::Utf16Le | Encoding::Utf16Be => {
-                if payload.len() % 2 != 0 {
+                let (chunks, remainder) = payload.as_chunks::<2>();
+                if !remainder.is_empty() {
                     bail!("invalid UTF-16 encoding");
                 }
-                let units = payload
-                    .chunks_exact(2)
+                let units = chunks
+                    .iter()
+                    .copied()
                     .map(|pair| {
-                        let pair = [pair[0], pair[1]];
                         if encoding == Encoding::Utf16Le {
                             u16::from_le_bytes(pair)
                         } else {

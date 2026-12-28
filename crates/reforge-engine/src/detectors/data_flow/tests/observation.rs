@@ -254,7 +254,8 @@ pub fn direct_disk(body: String) {
         }],
         ..DataFlowConfig::default()
     };
-    let rust_scan = scan_data_flow(Path::new(PROJECT_ROOT), &rust_files, &[], &rust_policy).unwrap();
+    let rust_scan =
+        scan_data_flow(Path::new(PROJECT_ROOT), &rust_files, &[], &rust_policy).unwrap();
     let mut rust_pairs = rust_scan
         .detections
         .iter()
@@ -276,10 +277,12 @@ pub fn direct_disk(body: String) {
         ]
     );
     assert!(
-        rust_scan
-            .detections
-            .iter()
-            .all(|d| d.flow_witness.as_ref().unwrap().conforming_path.is_some()),
+        rust_scan.detections.iter().all(|d| d
+            .flow_witness
+            .as_ref()
+            .unwrap()
+            .conforming_path
+            .is_some()),
         "adapter path calling reqwest::get should be surfaced as conforming_path"
     );
 
@@ -303,7 +306,12 @@ pub fn direct_disk(body: String) {
     .unwrap();
     assert_eq!(js_scan.detections.len(), 1);
     assert_eq!(
-        js_scan.detections[0].flow_witness.as_ref().unwrap().sink.function,
+        js_scan.detections[0]
+            .flow_witness
+            .as_ref()
+            .unwrap()
+            .sink
+            .function,
         "fetch"
     );
 
@@ -321,7 +329,12 @@ pub fn direct_disk(body: String) {
     .unwrap();
     assert_eq!(py_scan.detections.len(), 1);
     assert_eq!(
-        py_scan.detections[0].flow_witness.as_ref().unwrap().sink.function,
+        py_scan.detections[0]
+            .flow_witness
+            .as_ref()
+            .unwrap()
+            .sink
+            .function,
         "sqlite3.connect"
     );
 }
@@ -351,7 +364,8 @@ fn test_files_never_poison_production_observe_sources_end_to_end() {
             "fn test_a() { let _ = crate::a::a(String::new()); }",
         ),
     ];
-    let rust_scan = scan_data_flow(Path::new(PROJECT_ROOT), &rust_files, &[], &observe_config()).unwrap();
+    let rust_scan =
+        scan_data_flow(Path::new(PROJECT_ROOT), &rust_files, &[], &observe_config()).unwrap();
     assert!(
         rust_scan
             .detections
@@ -387,7 +401,8 @@ fn test_files_never_poison_production_observe_sources_end_to_end() {
             "from root import root\ndef test_relay():\n    root('seed')\n",
         ),
     ];
-    let py_scan = scan_data_flow(Path::new(PROJECT_ROOT), &py_files, &[], &observe_config()).unwrap();
+    let py_scan =
+        scan_data_flow(Path::new(PROJECT_ROOT), &py_files, &[], &observe_config()).unwrap();
     assert!(
         py_scan
             .detections

@@ -92,7 +92,12 @@ fn eval_single_arg_combinator(
     item_type: Option<String>,
 ) -> Option<Vec<NodeId>> {
     let output = if arg.kind() == "closure_expression" {
-        eval_closure_with_args(analyzer, arg, &[site.receiver_sources.to_vec()], &[item_type])
+        eval_closure_with_args(
+            analyzer,
+            arg,
+            &[site.receiver_sources.to_vec()],
+            &[item_type],
+        )
     } else if matches!(arg.kind(), NODE_IDENTIFIER | "scoped_identifier") {
         eval_combinator_fn_ref(analyzer, arg, site)?
     } else {
@@ -159,9 +164,9 @@ pub(super) fn eval_closure_with_args(
                 let Some(pattern) = param.child_by_field_name("pattern") else {
                     continue;
                 };
-                let ty = param
-                    .child_by_field_name("type")
-                    .and_then(|ty| extract_simple_type_name(ty, analyzer.file, self_type.as_deref()));
+                let ty = param.child_by_field_name("type").and_then(|ty| {
+                    extract_simple_type_name(ty, analyzer.file, self_type.as_deref())
+                });
                 (pattern, ty)
             } else {
                 (param, None)

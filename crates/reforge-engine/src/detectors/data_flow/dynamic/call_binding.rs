@@ -1,6 +1,9 @@
 use super::calls::CallArgument;
 use super::*;
 
+type KeywordArg<'a> = (&'a str, &'a [NodeId]);
+type SplitCallArguments<'a> = (Vec<Vec<NodeId>>, Vec<KeywordArg<'a>>);
+
 struct CallEdgeTarget<'a> {
     target_name: &'a str,
     line: usize,
@@ -59,15 +62,13 @@ impl DynamicAnalyzer<'_> {
         arguments: &'a [CallArgument],
         receiver_sources: Option<&[NodeId]>,
         parameter_groups: &[Vec<NodeId>],
-    ) -> (Vec<Vec<NodeId>>, Vec<(&'a str, &'a [NodeId])>) {
+    ) -> SplitCallArguments<'a> {
         let mut positional = Vec::new();
         if let Some(recv) = receiver_sources
             && parameter_groups
                 .first()
                 .and_then(|group| group.first())
-                .is_some_and(|&node| {
-                    matches!(self.graph.nodes[node].name.as_str(), "self" | "cls")
-                })
+                .is_some_and(|&node| matches!(self.graph.nodes[node].name.as_str(), "self" | "cls"))
         {
             positional.push(recv.to_vec());
         }
@@ -105,7 +106,7 @@ impl DynamicAnalyzer<'_> {
         &mut self,
         target: &CallEdgeTarget<'_>,
         positional_count: usize,
-        keyword_args: &[(&str, &[NodeId])],
+        keyword_args: &[KeywordArg<'_>],
         parameter_groups: &[Vec<NodeId>],
         variadic: bool,
     ) {

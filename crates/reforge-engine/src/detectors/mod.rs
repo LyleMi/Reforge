@@ -35,10 +35,7 @@ mod repository_contract_tests {
         };
         let lowered = user_guide.to_ascii_lowercase();
         for topic in ["install", "analyze", "output", "troubleshoot"] {
-            assert!(
-                lowered.contains(topic),
-                "user guide must cover {topic}"
-            );
+            assert!(lowered.contains(topic), "user guide must cover {topic}");
         }
     }
 

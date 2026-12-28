@@ -33,7 +33,11 @@ impl<'a> FunctionAnalyzer<'a> {
             let name = self.graph.nodes[parameter].name.clone();
             self.scopes[0].insert(name, vec![parameter]);
         }
-        if let Some(param_types) = self.rust_index.function_param_types.get(&self.function_index) {
+        if let Some(param_types) = self
+            .rust_index
+            .function_param_types
+            .get(&self.function_index)
+        {
             for (name, ty) in param_types {
                 self.binding_types[0].insert(name.clone(), ty.clone());
             }
@@ -105,7 +109,10 @@ impl<'a> FunctionAnalyzer<'a> {
             }
             return;
         }
-        let self_type = self.enclosing_impl.as_ref().map(|ctx| ctx.short_type.as_str());
+        let self_type = self
+            .enclosing_impl
+            .as_ref()
+            .map(|ctx| ctx.short_type.as_str());
         let annotated_type = declaration
             .child_by_field_name("type")
             .and_then(|ty| extract_simple_type_name(ty, self.file, self_type));

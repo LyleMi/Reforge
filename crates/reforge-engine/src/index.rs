@@ -95,14 +95,17 @@ pub fn is_test_path(path: &Path) -> bool {
 
 fn has_test_dir_segment(path: &Path) -> bool {
     let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
-    normalized.split('/').filter(|s| !s.is_empty()).any(|segment| {
-        let lower = segment.to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "test" | "tests" | "__tests__" | "spec" | "specs"
-        ) || lower.ends_with("_tests")
-            || lower.ends_with("-tests")
-    })
+    normalized
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .any(|segment| {
+            let lower = segment.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "test" | "tests" | "__tests__" | "spec" | "specs"
+            ) || lower.ends_with("_tests")
+                || lower.ends_with("-tests")
+        })
 }
 
 fn has_test_file_name(path: &Path) -> bool {
@@ -128,8 +131,7 @@ fn has_test_stem(path: &Path) -> bool {
         || lower_stem.ends_with(".spec");
     // Case-sensitive PascalCase test suffixes (Java/C#/Kotlin/Scala/etc.)
     // so lowercase words like `contests.rs`, `latest.rs`, `specs.rs` are never matched.
-    let pascal_suffix =
-        stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("Spec");
+    let pascal_suffix = stem.ends_with("Test") || stem.ends_with("Tests") || stem.ends_with("Spec");
     snake_or_dot_suffix || pascal_suffix
 }
 

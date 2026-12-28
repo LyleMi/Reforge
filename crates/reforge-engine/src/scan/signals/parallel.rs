@@ -1,5 +1,5 @@
-use crate::detectors::dependency_graph::DependencyGraphScan;
 use crate::detectors::data_flow::DataFlowScan;
+use crate::detectors::dependency_graph::DependencyGraphScan;
 
 use super::*;
 
@@ -65,15 +65,23 @@ pub(super) fn run_parallel_stages(
 }
 
 fn join_stage<T>(handle: Option<std::thread::ScopedJoinHandle<'_, T>>, name: &str) -> Option<T> {
-    handle.map(|h| h.join().unwrap_or_else(|_| panic!("{name} detector worker panicked")))
+    handle.map(|h| {
+        h.join()
+            .unwrap_or_else(|_| panic!("{name} detector worker panicked"))
+    })
 }
 
 fn execute_scoped_stages(
     ctx: &ScanSignalContext<'_>,
     stages: StageSelection,
 ) -> ParallelStageResults {
-    let (root, args, data_flow, architecture, plan) =
-        (ctx.root, ctx.args, ctx.data_flow, ctx.architecture, ctx.plan);
+    let (root, args, data_flow, architecture, plan) = (
+        ctx.root,
+        ctx.args,
+        ctx.data_flow,
+        ctx.architecture,
+        ctx.plan,
+    );
     let parsed = &ctx.scan.parsed_sources;
     let sources = &ctx.scan.codebase_sources;
     let parse_failures = &ctx.scan.parse_failures;
@@ -81,9 +89,8 @@ fn execute_scoped_stages(
     std::thread::scope(|scope| {
         let h_structure = stages.structure.then(|| {
             let options = build_structure_options(args);
-            scope.spawn(move || {
-                crate::detectors::structure::scan_parsed_structure(parsed, &options)
-            })
+            scope
+                .spawn(move || crate::detectors::structure::scan_parsed_structure(parsed, &options))
         });
         let h_dup = stages.duplicate_files.then(|| {
             let min_lines = args.min_duplicate_file_lines;
@@ -109,8 +116,7 @@ fn execute_scoped_stages(
         });
         let h_agent = stages.agent_signals.then(|| {
             scope.spawn(move || {
-                let facts =
-                    crate::detectors::facts::extract_workspace_facts(root, parsed, sources);
+                let facts = crate::detectors::facts::extract_workspace_facts(root, parsed, sources);
                 crate::detectors::agent_signals::scan_agent_signals(
                     root,
                     sources,
@@ -145,10 +151,7 @@ fn execute_scoped_stages(
     })
 }
 
-fn merge_parallel_results(
-    scan: &mut WorkspaceIndex,
-    results: ParallelStageResults,
-) -> Result<()> {
+fn merge_parallel_results(scan: &mut WorkspaceIndex, results: ParallelStageResults) -> Result<()> {
     if let Some(detections) = results.structure {
         scan.detections.extend(detections?);
     }

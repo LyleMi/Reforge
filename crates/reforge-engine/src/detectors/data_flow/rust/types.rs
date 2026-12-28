@@ -91,7 +91,11 @@ pub(super) fn index_struct(
             .and_then(|ty| extract_simple_type_name(ty, context.file, Some(&struct_name)))
         {
             rust_index.struct_field_types.insert(
-                (context.crate_key.to_owned(), struct_name.clone(), field_name),
+                (
+                    context.crate_key.to_owned(),
+                    struct_name.clone(),
+                    field_name,
+                ),
                 field_type,
             );
         }
@@ -121,11 +125,7 @@ pub(super) fn impl_context(
     })
 }
 
-pub(super) fn function_symbol(
-    module: &str,
-    impl_ctx: Option<&ImplContext>,
-    name: &str,
-) -> String {
+pub(super) fn function_symbol(module: &str, impl_ctx: Option<&ImplContext>, name: &str) -> String {
     match impl_ctx {
         Some(ctx) => match &ctx.trait_name {
             Some(trait_name) => format!("{}::<{trait_name}>::{name}", ctx.prefix),

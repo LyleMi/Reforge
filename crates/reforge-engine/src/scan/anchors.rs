@@ -115,9 +115,12 @@ fn direct_symbol_anchor(
     let qualified = detection
         .line
         .and_then(|line| {
-            lookups
-                .qualified_symbols
-                .get(&symbol_key(declaration_kind, &detection.path, line, name))
+            lookups.qualified_symbols.get(&symbol_key(
+                declaration_kind,
+                &detection.path,
+                line,
+                name,
+            ))
         })
         .cloned()
         .unwrap_or_else(|| normalize_symbol(name));

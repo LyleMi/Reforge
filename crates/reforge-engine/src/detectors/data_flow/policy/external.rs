@@ -44,24 +44,23 @@ pub(super) fn attach_external_sink_nodes(
             "flow:{}:{}:{}:external-sink-{}-{}",
             call.language, call.stable_path, call.caller_function, call.target, call.call_ordinal
         );
-        let sink_node = if let Some(existing) =
-            graph.nodes.iter().position(|node| node.id == sink_id)
-        {
-            existing
-        } else {
-            let id = graph.nodes.len();
-            graph.nodes.push(FlowLocation {
-                id: sink_id,
-                kind: FlowNodeKind::Sink,
-                language: call.language.clone(),
-                path: call.caller_path.clone(),
-                line: call.line,
-                function: call.target.clone(),
-                module: call.caller_module.clone(),
-                name: call.target.clone(),
-            });
-            id
-        };
+        let sink_node =
+            if let Some(existing) = graph.nodes.iter().position(|node| node.id == sink_id) {
+                existing
+            } else {
+                let id = graph.nodes.len();
+                graph.nodes.push(FlowLocation {
+                    id: sink_id,
+                    kind: FlowNodeKind::Sink,
+                    language: call.language.clone(),
+                    path: call.caller_path.clone(),
+                    line: call.line,
+                    function: call.target.clone(),
+                    module: call.caller_module.clone(),
+                    name: call.target.clone(),
+                });
+                id
+            };
         for &arg_node in &call.argument_nodes {
             graph.add_edge(FlowEdge {
                 from: arg_node,
@@ -109,7 +108,7 @@ fn external_call_matches(
         candidates.iter().any(|candidate| glob.is_match(candidate))
     } else {
         let expected = normalize_external_target(sink_symbol.trim());
-        candidates.iter().any(|candidate| *candidate == expected)
+        candidates.contains(&expected)
     }
 }
 

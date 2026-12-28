@@ -82,9 +82,7 @@ struct FunctionHeader<'a> {
 pub(super) fn build_graph(root: &Path, parsed_sources: &[ParsedSourceFile]) -> FlowGraph {
     let mut files = parsed_sources
         .iter()
-        .filter(|file| {
-            file.family == LanguageFamily::Rust && !is_test_path(root, &file.file.path)
-        })
+        .filter(|file| file.family == LanguageFamily::Rust && !is_test_path(root, &file.file.path))
         .collect::<Vec<_>>();
     files.sort_by(|left, right| left.file.display_path.cmp(&right.file.display_path));
 
@@ -324,7 +322,10 @@ impl ParameterIndexer<'_> {
         let parameter_node = add_location(
             self.graph,
             FlowLocation {
-                id: format!("flow:{}:{}:param-{ordinal}", self.stable, self.header.symbol),
+                id: format!(
+                    "flow:{}:{}:param-{ordinal}",
+                    self.stable, self.header.symbol
+                ),
                 kind: FlowNodeKind::Parameter,
                 language: "rust".into(),
                 path: self.context.file.file.display_path.clone(),
@@ -360,7 +361,10 @@ impl ParameterIndexer<'_> {
             let parameter_node = add_location(
                 self.graph,
                 FlowLocation {
-                    id: format!("flow:{}:{}:param-{ordinal}", self.stable, self.header.symbol),
+                    id: format!(
+                        "flow:{}:{}:param-{ordinal}",
+                        self.stable, self.header.symbol
+                    ),
                     kind: FlowNodeKind::Parameter,
                     language: "rust".into(),
                     path: self.context.file.file.display_path.clone(),

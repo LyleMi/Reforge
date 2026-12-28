@@ -98,13 +98,10 @@ fn is_assertion_ast_node(node: Node<'_>, source: &str, family: LanguageFamily) -
                     | "call"
                     | "function_call_expression"
                     | "member_call_expression"
-            ) && node
-                .utf8_text(source.as_bytes())
-                .ok()
-                .is_some_and(|text| {
-                    let head = text.split('(').next().unwrap_or(text).to_ascii_lowercase();
-                    head.contains("assert") || head.contains("expect") || head.contains("should")
-                })
+            ) && node.utf8_text(source.as_bytes()).ok().is_some_and(|text| {
+                let head = text.split('(').next().unwrap_or(text).to_ascii_lowercase();
+                head.contains("assert") || head.contains("expect") || head.contains("should")
+            })
         }
     }
 }
@@ -196,7 +193,7 @@ fn assertion_node_tests_negative_or_boundary(
         return true;
     }
 
-    has_boundary_assertion_value(&raw)
+    has_boundary_assertion_value(raw)
 }
 
 fn enclosing_call_chain(mut node: Node<'_>) -> Node<'_> {

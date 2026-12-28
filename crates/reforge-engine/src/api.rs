@@ -463,12 +463,10 @@ impl Config {
 }
 
 pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
-    let root = crate::pathing::strip_verbatim_prefix(
-        &options
-            .root
-            .canonicalize()
-            .with_context(|| format!("failed to resolve analysis root {}", options.root.display()))?,
-    );
+    let root =
+        crate::pathing::strip_verbatim_prefix(&options.root.canonicalize().with_context(|| {
+            format!("failed to resolve analysis root {}", options.root.display())
+        })?);
     let args = options
         .config
         .effective_config(root.clone(), options.reproducible);

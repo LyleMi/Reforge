@@ -93,20 +93,14 @@ fn baseline_allows_producer_version_and_analysis_set_changes_and_compare_to_vali
         "baseline producer does not match the current report"
     );
     assert_eq!(
-        current
-            .compare_to(&different_name)
-            .unwrap_err()
-            .to_string(),
+        current.compare_to(&different_name).unwrap_err().to_string(),
         "baseline producer does not match the current report"
     );
 
     let mut different = current.clone();
     different.target.workspace_identity = "rw5-other".into();
     assert_eq!(
-        current
-            .compare_to(&different)
-            .unwrap_err()
-            .to_string(),
+        current.compare_to(&different).unwrap_err().to_string(),
         "baseline workspace does not match the current report"
     );
 

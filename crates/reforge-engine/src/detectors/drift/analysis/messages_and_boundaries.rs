@@ -1,16 +1,19 @@
-﻿use std::collections::BTreeMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::detectors::similarity::SourceFile;
 use crate::index::is_test_path;
 
+use super::super::{BoundaryInventory, BypassKind};
 use super::constants::{
     CONFIG_BOUNDARY_WORDS, FS_BOUNDARY_WORDS, HTTP_BOUNDARY_WORDS, LOG_BOUNDARY_WORDS, WORD_CONFIG,
 };
 use super::naming::path_words;
-use super::super::{BoundaryInventory, BypassKind};
 
-pub(in crate::detectors::drift) fn parallel_implementation_message(key: &str, count: usize) -> String {
+pub(in crate::detectors::drift) fn parallel_implementation_message(
+    key: &str,
+    count: usize,
+) -> String {
     format!("capability `{key}` has {count} parallel-looking implementations")
 }
 
@@ -22,7 +25,10 @@ pub(in crate::detectors::drift) fn config_key_drift_message(key: &str, count: us
     format!("config or route key {key:?} appears in {count} locations")
 }
 
-pub(in crate::detectors::drift) fn fixture_factory_drift_message(key: &str, count: usize) -> String {
+pub(in crate::detectors::drift) fn fixture_factory_drift_message(
+    key: &str,
+    count: usize,
+) -> String {
     format!("test fixture factory concept `{key}` appears in {count} locations")
 }
 

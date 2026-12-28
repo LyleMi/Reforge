@@ -88,9 +88,12 @@ fn is_interpolated_string(node: Node<'_>, family: LanguageFamily) -> bool {
         }),
         LanguageFamily::Php => {
             node.kind() == "encapsed_string"
-                && node
-                    .named_children(&mut cursor)
-                    .any(|child| matches!(child.kind(), "variable_name" | "subscript_expression" | "member_access_expression"))
+                && node.named_children(&mut cursor).any(|child| {
+                    matches!(
+                        child.kind(),
+                        "variable_name" | "subscript_expression" | "member_access_expression"
+                    )
+                })
         }
         _ => false,
     }
@@ -350,11 +353,7 @@ pub(in crate::detectors::structure) fn collect_test_setup_patterns(
     walk_file_nodes(file, node, signals, collect_test_setup_occurrence);
 }
 
-fn collect_test_setup_occurrence(
-    file: &SourceFile,
-    node: Node<'_>,
-    signals: &mut FileSignals,
-) {
+fn collect_test_setup_occurrence(file: &SourceFile, node: Node<'_>, signals: &mut FileSignals) {
     if matches!(node.kind(), "call_expression" | "call")
         && let Ok(text) = node.utf8_text(file.source.as_bytes())
     {

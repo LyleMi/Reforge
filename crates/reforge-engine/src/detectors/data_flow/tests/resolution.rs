@@ -166,7 +166,12 @@ pub fn via_match(input: String, code: u8) {
         .detections
         .iter()
         .filter_map(|detection| detection.flow_witness.as_ref())
-        .map(|witness| (witness.source.function.as_str(), witness.source.name.as_str()))
+        .map(|witness| {
+            (
+                witness.source.function.as_str(),
+                witness.source.name.as_str(),
+            )
+        })
         .collect::<Vec<_>>();
     sources.sort_unstable();
     assert_eq!(
@@ -275,9 +280,14 @@ fn rust_transformations_and_constructions_reduce_relay_ratio() {
         ),
         parsed("/project/src/e.rs", "pub fn e(x: usize) -> usize { x }"),
     ];
-    let scan =
-        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &files, &[], &observe_config(), true)
-            .unwrap();
+    let scan = scan_data_flow_with_ir(
+        Path::new(PROJECT_ROOT),
+        &files,
+        &[],
+        &observe_config(),
+        true,
+    )
+    .unwrap();
     let program = scan.summary.program.as_ref().unwrap();
     assert!(
         program
@@ -313,9 +323,13 @@ fn rust_transformations_and_constructions_reduce_relay_ratio() {
         ),
         parsed("/project/src/e.rs", "pub fn e(x: usize) -> usize { x }"),
     ];
-    let relay_scan =
-        scan_data_flow(Path::new(PROJECT_ROOT), &transformed_chain, &[], &observe_config())
-            .unwrap();
+    let relay_scan = scan_data_flow(
+        Path::new(PROJECT_ROOT),
+        &transformed_chain,
+        &[],
+        &observe_config(),
+    )
+    .unwrap();
     assert!(
         relay_scan
             .detections
@@ -455,7 +469,11 @@ export function shadowed(safe, secret, cond) {
         Path::new(PROJECT_ROOT),
         &py_files,
         &[],
-        &dynamic_policy("python", "src/transport.py", "python:src/transport.py::send"),
+        &dynamic_policy(
+            "python",
+            "src/transport.py",
+            "python:src/transport.py::send",
+        ),
     )
     .unwrap();
     let mut py_sources = py_scan
@@ -480,8 +498,7 @@ fn rust_self_shadowing_module_import_terminates_without_infinite_expansion() {
             "pub fn coverage(x: String) -> String { x }\n",
         ),
     ];
-    let scan =
-        scan_data_flow(Path::new(PROJECT_ROOT), &files, &[], &observe_config()).unwrap();
+    let scan = scan_data_flow(Path::new(PROJECT_ROOT), &files, &[], &observe_config()).unwrap();
     assert_eq!(scan.summary.unresolved_edges, 0);
 
     // Also ensure an unresolved call with a self-shadowing `use foo::foo` terminates.
@@ -505,9 +522,14 @@ fn rust_cfg_test_functions_and_modules_are_excluded_from_dataflow() {
         "/project/src/lib.rs",
         "#[cfg(test)]\npub fn test_helper(x: String) -> String { x }\n#[cfg(test)]\nmod tests {\n    pub fn inside_test_mod(y: String) -> String { y }\n}\npub fn prod_fn(z: String) -> String { z }\n",
     )];
-    let scan =
-        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &files, &[], &observe_config(), true)
-            .unwrap();
+    let scan = scan_data_flow_with_ir(
+        Path::new(PROJECT_ROOT),
+        &files,
+        &[],
+        &observe_config(),
+        true,
+    )
+    .unwrap();
     let program = scan.summary.program.as_ref().unwrap();
     assert!(
         program.nodes.iter().any(|n| n.function == "crate::prod_fn"),

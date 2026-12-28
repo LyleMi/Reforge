@@ -313,10 +313,7 @@ fn unsupported_language_limitation(
     })
 }
 
-fn relevant_failure_counts(
-    entry: &RuleSpec,
-    context: &CoverageContext<'_, '_>,
-) -> (usize, usize) {
+fn relevant_failure_counts(entry: &RuleSpec, context: &CoverageContext<'_, '_>) -> (usize, usize) {
     let parse_failures = context
         .input
         .parse_failures

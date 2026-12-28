@@ -108,9 +108,9 @@ impl DynamicAnalyzer<'_> {
             self.resolve_imported_direct_target(lang, target_name, import)
         } else {
             let current_module = self.graph.functions[self.function_index].module.clone();
-            let local_candidates = self
-                .lookup
-                .by_module_and_name(lang, &current_module, target_name);
+            let local_candidates =
+                self.lookup
+                    .by_module_and_name(lang, &current_module, target_name);
             self.closest_lexical_matches(local_candidates)
         };
         if matches.len() != 1 {

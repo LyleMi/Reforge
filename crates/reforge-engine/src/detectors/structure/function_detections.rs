@@ -53,23 +53,25 @@ fn push_function_threshold_detection(
 
     signals
         .detections
-        .push(crate::model::DetectedEvidence::from(DetectedEvidenceInput::new(
-            signal.kind(),
-            file.display_path.clone(),
-            Some(function.line),
-            signal.message(function),
-            vec![DetectedMeasurement::threshold(
-                signal.metric_name(),
-                value,
-                threshold,
-                signal.unit(),
-            )],
-        )
-        .with_symbol_subject(
-            "function",
-            function.name.clone(),
-            Some(format!("arity:{}", function.parameter_count)),
-        )));
+        .push(crate::model::DetectedEvidence::from(
+            DetectedEvidenceInput::new(
+                signal.kind(),
+                file.display_path.clone(),
+                Some(function.line),
+                signal.message(function),
+                vec![DetectedMeasurement::threshold(
+                    signal.metric_name(),
+                    value,
+                    threshold,
+                    signal.unit(),
+                )],
+            )
+            .with_symbol_subject(
+                "function",
+                function.name.clone(),
+                Some(format!("arity:{}", function.parameter_count)),
+            ),
+        ));
 }
 
 impl FunctionDetectionSignal {
@@ -195,36 +197,42 @@ pub(super) fn scan_file_metrics(
     if imports > options.max_imports {
         signals
             .detections
-            .push(crate::model::DetectedEvidence::from(DetectedEvidenceInput::new(
-                Rule::ImportHeavyFile,
-                file.display_path.clone(),
-                Some(1),
-                format!("file has {imports} imports; consider reducing module coupling"),
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FileImports,
-                    imports,
-                    options.max_imports,
-                    "imports",
-                )],
-            ).with_file_subject()));
+            .push(crate::model::DetectedEvidence::from(
+                DetectedEvidenceInput::new(
+                    Rule::ImportHeavyFile,
+                    file.display_path.clone(),
+                    Some(1),
+                    format!("file has {imports} imports; consider reducing module coupling"),
+                    vec![DetectedMeasurement::threshold(
+                        MetricId::FileImports,
+                        imports,
+                        options.max_imports,
+                        "imports",
+                    )],
+                )
+                .with_file_subject(),
+            ));
     }
 
     let public_items = count_public_items(root, traversal);
     if public_items > options.max_public_items {
         signals
             .detections
-            .push(crate::model::DetectedEvidence::from(DetectedEvidenceInput::new(
-                Rule::LargePublicSurface,
-                file.display_path.clone(),
-                Some(1),
-                format!("file exposes {public_items} public/exported items"),
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FilePublicItems,
-                    public_items,
-                    options.max_public_items,
-                    "items",
-                )],
-            ).with_file_subject()));
+            .push(crate::model::DetectedEvidence::from(
+                DetectedEvidenceInput::new(
+                    Rule::LargePublicSurface,
+                    file.display_path.clone(),
+                    Some(1),
+                    format!("file exposes {public_items} public/exported items"),
+                    vec![DetectedMeasurement::threshold(
+                        MetricId::FilePublicItems,
+                        public_items,
+                        options.max_public_items,
+                        "items",
+                    )],
+                )
+                .with_file_subject(),
+            ));
     }
 }
 

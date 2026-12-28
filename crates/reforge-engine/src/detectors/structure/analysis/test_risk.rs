@@ -295,8 +295,8 @@ fn extract_test_case_node<'tree>(
             if !is_test {
                 return None;
             }
-            let has_negative_attribute = header.contains("expected")
-                || header.contains("ExpectedException");
+            let has_negative_attribute =
+                header.contains("expected") || header.contains("ExpectedException");
             let name = node
                 .child_by_field_name(NAME_FIELD)
                 .or_else(|| child_by_kind(node, "simple_identifier"))

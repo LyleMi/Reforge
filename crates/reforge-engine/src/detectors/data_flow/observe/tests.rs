@@ -129,7 +129,12 @@ fn node_at(id: &str, path: &str, function: &str, module: &str) -> FlowLocation {
     }
 }
 
-fn exact_call_edge(from: usize, to: usize, path: &str, site: &str) -> super::super::model::FlowEdge {
+fn exact_call_edge(
+    from: usize,
+    to: usize,
+    path: &str,
+    site: &str,
+) -> super::super::model::FlowEdge {
     super::super::model::FlowEdge {
         from,
         to,
@@ -147,7 +152,12 @@ fn exact_call_edge(from: usize, to: usize, path: &str, site: &str) -> super::sup
 fn test_file_callers_do_not_poison_production_sources() {
     let mut graph = FlowGraph {
         nodes: vec![
-            node_at("test_arg", "tests/service_test.rs", "test_entry", "tests::service_test"),
+            node_at(
+                "test_arg",
+                "tests/service_test.rs",
+                "test_entry",
+                "tests::service_test",
+            ),
             node_at("p0", "src/a.rs", "crate::a::entry", "crate::a"),
             node_at("p1", "src/b.rs", "crate::b::step1", "crate::b"),
             node_at("p2", "src/c.rs", "crate::c::step2", "crate::c"),
@@ -263,7 +273,9 @@ fn work_budget_slices_fairly_and_records_skipped_sources() {
     // Source 1 is a clean 4-hop relay that must NOT be starved by source 0.
     let mut graph = FlowGraph::default();
     let s0 = graph.nodes.len();
-    graph.nodes.push(node_at("wide", "src/w.rs", "w::root", "w"));
+    graph
+        .nodes
+        .push(node_at("wide", "src/w.rs", "w::root", "w"));
     for branch in 0..40 {
         let child = graph.nodes.len();
         graph.nodes.push(FlowLocation {
@@ -292,7 +304,12 @@ fn work_budget_slices_fairly_and_records_skipped_sources() {
             &format!("r{hop}::f{hop}"),
             &format!("r{hop}"),
         ));
-        graph.add_edge(exact_call_edge(prev, next, "src/r0.rs", &format!("r-{hop}")));
+        graph.add_edge(exact_call_edge(
+            prev,
+            next,
+            "src/r0.rs",
+            &format!("r-{hop}"),
+        ));
         prev = next;
     }
     graph.finish();

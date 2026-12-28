@@ -126,7 +126,10 @@ fn sarif_is_deterministic_percent_encodes_uris_emits_unique_names_and_skips_disa
         res_a["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
         "src/caf%C3%A9.rs"
     );
-    assert_eq!(res_a["locations"][0]["physicalLocation"]["region"]["startLine"], 15);
+    assert_eq!(
+        res_a["locations"][0]["physicalLocation"]["region"]["startLine"],
+        15
+    );
 
     let related = res_a["relatedLocations"].as_array().unwrap();
     assert_eq!(related.len(), 2);

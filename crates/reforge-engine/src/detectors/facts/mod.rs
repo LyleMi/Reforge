@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
-use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::index::is_test_path;
+use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::scan::paths::relative_path;
 
 pub(crate) mod boundaries;

@@ -508,15 +508,9 @@ fn coverage_downgrade_detects_capability_and_limitation_regressions_within_parti
 
     // Decreasing limitations is an improvement, not a downgrade.
     let mut improved = baseline.clone();
-    improved
-        .coverage
-        .get_mut("codebase")
-        .unwrap()
-        .limitations[0]
-        .count = 1;
+    improved.coverage.get_mut("codebase").unwrap().limitations[0].count = 1;
     assert!(improved.coverage_downgrades(&baseline).is_empty());
 }
-
 
 #[path = "validation_tests/coverage_tests.rs"]
 mod coverage_tests;

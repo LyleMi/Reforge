@@ -18,10 +18,7 @@ pub(super) fn is_csharp_path(path: &Path) -> bool {
 
 pub(super) fn csharp_type_index(sources: &[SourceFile]) -> CSharpTypeIndex {
     let mut index = CSharpTypeIndex::default();
-    for source in sources
-        .iter()
-        .filter(|source| is_csharp_path(&source.path))
-    {
+    for source in sources.iter().filter(|source| is_csharp_path(&source.path)) {
         let code = csharp_code_only(&source.source);
         let namespaces = csharp_declared_namespaces(&code);
         let namespace = namespaces.first().cloned().unwrap_or_default();
@@ -75,9 +72,7 @@ fn is_csharp_identifier(value: &str) -> bool {
             .chars()
             .next()
             .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
-        && value
-            .chars()
-            .all(|c| c == '_' || c.is_ascii_alphanumeric())
+        && value.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 pub(super) fn resolve_csharp_dependencies(

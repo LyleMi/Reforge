@@ -9,12 +9,12 @@ use crate::model::{
 
 use super::similarity::SourceFile;
 
+#[path = "dependency_graph_algorithms.rs"]
+mod algorithms;
 mod resolution;
 mod resolution_csharp;
 mod resolution_js_py;
 mod resolution_rust;
-#[path = "dependency_graph_algorithms.rs"]
-mod algorithms;
 
 use algorithms::*;
 use resolution::build_dependency_graph;

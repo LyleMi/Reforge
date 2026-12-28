@@ -179,7 +179,10 @@ public class Codec {
         "expected 3 unreasoned Rust allows (dead_code, too_many_arguments, cognitive_complexity): {waivers:#?}"
     );
     assert_eq!(
-        waivers.iter().filter(|w| w.path == "src/Codec.java").count(),
+        waivers
+            .iter()
+            .filter(|w| w.path == "src/Codec.java")
+            .count(),
         1,
         "Java @SuppressWarnings with preceding or same-line rationale must not be flagged: {waivers:#?}"
     );
@@ -318,8 +321,14 @@ def save():
         .filter(|r| r.kind == ResourceKind::StateFile)
         .map(|r| r.name.as_str())
         .collect();
-    assert!(state_files.contains(&"svc_a/config.json"), "{state_files:?}");
-    assert!(state_files.contains(&"svc_b/config.json"), "{state_files:?}");
+    assert!(
+        state_files.contains(&"svc_a/config.json"),
+        "{state_files:?}"
+    );
+    assert!(
+        state_files.contains(&"svc_b/config.json"),
+        "{state_files:?}"
+    );
     assert!(
         !state_files.contains(&"config.json"),
         "distinct service paths must not collapse to basename: {state_files:?}"

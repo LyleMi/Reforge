@@ -57,7 +57,9 @@ struct RustLineCtx<'a> {
 
 pub(super) fn detect_rust_silent_swallow(lines: &[&str], index: usize) -> Option<String> {
     let trimmed = lines[index].trim();
-    if trimmed.starts_with("//") || trimmed.starts_with("/*") || line_has_substantive_comment(trimmed)
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || line_has_substantive_comment(trimmed)
     {
         return None;
     }
@@ -131,7 +133,8 @@ fn detect_rust_if_let_ok_swallow(ctx: &RustLineCtx<'_>) -> Option<String> {
                 .into(),
         );
     }
-    if compact_tail.ends_with('{') && rust_if_let_body_is_silent_without_else(ctx.lines, ctx.index) {
+    if compact_tail.ends_with('{') && rust_if_let_body_is_silent_without_else(ctx.lines, ctx.index)
+    {
         return Some(
             "Rust `if let Ok(...)` with empty body silently discards errors without explanation"
                 .into(),
@@ -260,7 +263,10 @@ fn is_benign_rust_discard_expr(callee: &str) -> bool {
     let normalized = callee.trim();
     let (receiver, leaf_raw) = match normalized.rsplit_once('.') {
         Some((recv, method)) => (Some(recv.trim()), method.trim()),
-        None => (None, normalized.rsplit("::").next().unwrap_or(normalized).trim()),
+        None => (
+            None,
+            normalized.rsplit("::").next().unwrap_or(normalized).trim(),
+        ),
     };
     let leaf = leaf_raw.split("::<").next().unwrap_or(leaf_raw).trim();
     if has_infallible_method_prefix(leaf) || BENIGN_RUST_DISCARD_LEAVES.contains(&leaf) {

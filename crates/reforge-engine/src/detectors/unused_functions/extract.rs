@@ -229,14 +229,16 @@ fn is_binding_declaration_site(node: Node<'_>, parent: Node<'_>, family: Languag
                     .is_some_and(|n| n.id() == node.id()))
         }
         LanguageFamily::Python => {
-            matches!(pk, "parameters" | "list_splat_pattern" | "dictionary_splat_pattern")
-                || (matches!(
-                    pk,
-                    "typed_parameter" | "default_parameter" | "typed_default_parameter"
-                ) && parent
-                    .child_by_field_name("name")
-                    .or_else(|| parent.named_child(0))
-                    .is_some_and(|n| n.id() == node.id()))
+            matches!(
+                pk,
+                "parameters" | "list_splat_pattern" | "dictionary_splat_pattern"
+            ) || (matches!(
+                pk,
+                "typed_parameter" | "default_parameter" | "typed_default_parameter"
+            ) && parent
+                .child_by_field_name("name")
+                .or_else(|| parent.named_child(0))
+                .is_some_and(|n| n.id() == node.id()))
         }
         LanguageFamily::Go => {
             (pk == "parameter_declaration"
@@ -270,9 +272,7 @@ fn function_definition(
 ) -> Option<FunctionDefinition> {
     let name_node = candidate_name_node(node, context)?;
     let name = name_node.utf8_text(context.source.as_bytes()).ok()?;
-    if should_skip_function_name(name)
-        || is_public_or_exported_function(node, name, context)
-    {
+    if should_skip_function_name(name) || is_public_or_exported_function(node, name, context) {
         return None;
     }
 

@@ -14,8 +14,9 @@ impl FunctionAnalyzer<'_> {
                 .enclosing_impl
                 .as_ref()
                 .map(|ctx| ctx.short_type.clone()),
-            NODE_IDENTIFIER => text(expression, self.file)
-                .and_then(|name| self.resolve_binding_type(&name)),
+            NODE_IDENTIFIER => {
+                text(expression, self.file).and_then(|name| self.resolve_binding_type(&name))
+            }
             "reference_expression" => expression
                 .child_by_field_name("value")
                 .or_else(|| expression.named_child(0))
@@ -91,11 +92,11 @@ impl FunctionAnalyzer<'_> {
         let base_type = base_type_name(&raw_base).to_owned();
         let field_name = text(expression.child_by_field_name("field")?, self.file)?;
         let crate_key = &self.graph.functions[self.function_index].crate_key;
-        if let Some(found) = self
-            .rust_index
-            .struct_field_types
-            .get(&(crate_key.clone(), base_type.clone(), field_name.clone()))
-        {
+        if let Some(found) = self.rust_index.struct_field_types.get(&(
+            crate_key.clone(),
+            base_type.clone(),
+            field_name.clone(),
+        )) {
             return Some(found.clone());
         }
         let mut matches = self

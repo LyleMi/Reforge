@@ -16,7 +16,9 @@ fn coverage_for_issues(issues: &[Issue]) -> BTreeMap<String, AnalysisCoverage> {
     let mut rules = BTreeMap::from([("reforge.codebase.large_file".into(), observed_rule())]);
     for issue in issues {
         for evidence in &issue.evidence {
-            rules.entry(evidence.rule.clone()).or_insert_with(observed_rule);
+            rules
+                .entry(evidence.rule.clone())
+                .or_insert_with(observed_rule);
         }
     }
     BTreeMap::from([(
@@ -142,7 +144,11 @@ fn input_structures_preserve_the_schema_28_json_contract() {
         json["coverage"]["codebase"]["rules"]["reforge.codebase.large_file"]["maturity"],
         "stable"
     );
-    assert!(json["suppression"].get("unused_config_suppressions").is_none());
+    assert!(
+        json["suppression"]
+            .get("unused_config_suppressions")
+            .is_none()
+    );
 }
 
 #[test]
@@ -182,7 +188,10 @@ fn unused_config_suppressions_round_trips_and_validates() {
         vec!["reforge.codebase.long_function: src/legacy.rs"]
     );
 
-    report.suppression.unused_config_suppressions.push("   ".into());
+    report
+        .suppression
+        .unused_config_suppressions
+        .push("   ".into());
     assert!(
         report
             .validate()
@@ -201,7 +210,10 @@ fn load_report_str_and_file_enforce_schema_version_boundaries() {
     let older_err = load_report_str(r#"{"schema_version": 27, "legacy": true}"#)
         .unwrap_err()
         .to_string();
-    assert!(older_err.contains("older Reforge report schema 27"), "{older_err}");
+    assert!(
+        older_err.contains("older Reforge report schema 27"),
+        "{older_err}"
+    );
     assert!(
         older_err.contains(&format!("expected schema {REPORT_SCHEMA_VERSION}")),
         "{older_err}"
@@ -210,7 +222,10 @@ fn load_report_str_and_file_enforce_schema_version_boundaries() {
     let newer_err = load_report_str(r#"{"schema_version": 29, "future_field": 1}"#)
         .unwrap_err()
         .to_string();
-    assert!(newer_err.contains("newer Reforge report schema 29"), "{newer_err}");
+    assert!(
+        newer_err.contains("newer Reforge report schema 29"),
+        "{newer_err}"
+    );
     assert!(
         newer_err.contains(&format!("expected schema {REPORT_SCHEMA_VERSION}")),
         "{newer_err}"
@@ -219,7 +234,10 @@ fn load_report_str_and_file_enforce_schema_version_boundaries() {
     let missing_err = load_report_str(r#"{"issues": []}"#)
         .unwrap_err()
         .to_string();
-    assert!(missing_err.contains("missing schema_version"), "{missing_err}");
+    assert!(
+        missing_err.contains("missing schema_version"),
+        "{missing_err}"
+    );
 
     let mut path = std::env::temp_dir();
     path.push(format!("reforge-schema-test-{}.json", std::process::id()));
@@ -277,7 +295,10 @@ fn producer_neutral_analyses_validate_with_safe_dotted_identifiers() {
         let cov = invalid.coverage.remove(analysis).unwrap();
         let prov = invalid.provenance.analyses.remove(analysis).unwrap();
         invalid.coverage.insert(bad_analysis.into(), cov);
-        invalid.provenance.analyses.insert(bad_analysis.into(), prov);
+        invalid
+            .provenance
+            .analyses
+            .insert(bad_analysis.into(), prov);
         invalid.issues[0].analysis = bad_analysis.into();
         invalid.issues[0].content_fingerprint = content_fingerprint(&invalid.issues[0]);
         assert!(
@@ -437,7 +458,6 @@ fn evidence_id_ignores_prose_and_measurements() {
         evidence_id("reforge.codebase.similar", "same-anchor")
     );
 }
-
 
 #[path = "tests/contract_tests.rs"]
 mod contract_tests;

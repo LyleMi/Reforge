@@ -29,7 +29,12 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
     let mut seen_rule_anchors = BTreeMap::<(&'static str, &str), usize>::new();
     let mut grouped = BTreeMap::<
         (String, Subject),
-        (reforge_schema::IssueKind, String, IssueFamily, Vec<Evidence>),
+        (
+            reforge_schema::IssueKind,
+            String,
+            IssueFamily,
+            Vec<Evidence>,
+        ),
     >::new();
 
     for detection in ordered {
@@ -43,14 +48,16 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
         } else {
             reforge_schema::IssueKind::Advisory
         };
-        let entry = grouped.entry((definition.family, subject)).or_insert_with(|| {
-            (
-                kind,
-                crate::detectors::manifest::analysis_name(detection.kind).into(),
-                definition.issue_family,
-                Vec::new(),
-            )
-        });
+        let entry = grouped
+            .entry((definition.family, subject))
+            .or_insert_with(|| {
+                (
+                    kind,
+                    crate::detectors::manifest::analysis_name(detection.kind).into(),
+                    definition.issue_family,
+                    Vec::new(),
+                )
+            });
         if kind == reforge_schema::IssueKind::Policy {
             entry.0 = reforge_schema::IssueKind::Policy;
         }

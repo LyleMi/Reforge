@@ -162,7 +162,10 @@ def classify(x):
     assert_eq!(js_fn.nesting_depth, 1, "{js_fn:?}");
 
     let py_fn = &metrics[1].functions[0];
-    assert_eq!(py_fn.nesting_depth, 1, "if/elif chain should have depth 1: {py_fn:?}");
+    assert_eq!(
+        py_fn.nesting_depth, 1,
+        "if/elif chain should have depth 1: {py_fn:?}"
+    );
     assert_eq!(py_fn.complexity, 4, "base + if + 2 elifs: {py_fn:?}");
     Ok(())
 }
@@ -226,7 +229,11 @@ public class OrderService {
 
     assert_eq!(metrics[0].types.len(), 1);
     assert_eq!(metrics[0].types[0].name, "Service");
-    assert_eq!(metrics[0].types[0].member_count, 2, "{:?}", metrics[0].types[0]);
+    assert_eq!(
+        metrics[0].types[0].member_count, 2,
+        "{:?}",
+        metrics[0].types[0]
+    );
 
     let impl_metric = metrics[1]
         .types
@@ -260,9 +267,7 @@ fn repeat_tags() -> (&'static str, &'static str, usize, usize) {
 "#;
     let detections = scan_structure(&[SourceFile::new("src/ast.rs", source)], &options())?;
     assert!(
-        detections
-            .iter()
-            .all(|d| d.kind != Rule::RepeatedLiteral),
+        detections.iter().all(|d| d.kind != Rule::RepeatedLiteral),
         "plain snake_case structural tags, match arms, and small typed integers must not fire RepeatedLiteral: {detections:#?}"
     );
     Ok(())
@@ -281,16 +286,12 @@ run_steps() {
 "#;
     let detections = scan_structure(&[SourceFile::new("scripts/run.sh", source)], &options())?;
     assert!(
-        detections
-            .iter()
-            .all(|d| !d.message.contains("$json_file")),
+        detections.iter().all(|d| !d.message.contains("$json_file")),
         "quoted shell variable expansions must not be flagged as repeated literals: {detections:#?}"
     );
     assert!(
-        detections
-            .iter()
-            .any(|d| d.kind == Rule::RepeatedLiteral
-                && d.message.contains("Repeated Static Error Message")),
+        detections.iter().any(|d| d.kind == Rule::RepeatedLiteral
+            && d.message.contains("Repeated Static Error Message")),
         "repeated static shell strings should still be detected: {detections:#?}"
     );
     Ok(())
@@ -345,9 +346,7 @@ fn creates_third_user() {
         &options(),
     )?;
     assert!(
-        clean
-            .iter()
-            .all(|d| d.kind != Rule::HappyPathOnlyTests),
+        clean.iter().all(|d| d.kind != Rule::HappyPathOnlyTests),
         "real .is_err() assertion must satisfy happy_path_only_tests: {clean:#?}"
     );
 
@@ -409,9 +408,7 @@ function d() { return `Repeated Static Template`; }
 "#;
     let js_detections = scan_structure(&[SourceFile::new("src/greet.js", js_source)], &options())?;
     assert!(
-        js_detections
-            .iter()
-            .all(|d| !d.message.contains("${user}")),
+        js_detections.iter().all(|d| !d.message.contains("${user}")),
         "interpolated JS template strings must be skipped: {js_detections:#?}"
     );
     assert!(

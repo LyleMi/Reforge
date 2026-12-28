@@ -391,7 +391,9 @@ fn update_has_set_assignment(lower: &str) -> bool {
 }
 
 fn has_sql_predicate_operator(lower: &str) -> bool {
-    PREDICATE_MARKERS.iter().any(|marker| lower.contains(marker))
+    PREDICATE_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 fn has_sql_keyword(lower: &str, keyword: &str) -> bool {
@@ -520,7 +522,10 @@ fn parse_table_token(after: &str) -> Option<String> {
     let table = token.rsplit('.').next().unwrap_or(token);
     let valid = (2..=48).contains(&table.len())
         && !SQL_STOP_TABLES.contains(&table)
-        && table.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic());
+        && table
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic());
     valid.then(|| table.to_string())
 }
 

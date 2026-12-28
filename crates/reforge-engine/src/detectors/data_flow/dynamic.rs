@@ -411,12 +411,7 @@ impl DynamicAnalyzer<'_> {
     }
 }
 
-fn insert_scoped_binding(
-    scopes: &mut [ScopeMap],
-    name: String,
-    target: NodeId,
-    kind: BindingKind,
-) {
+fn insert_scoped_binding(scopes: &mut [ScopeMap], name: String, target: NodeId, kind: BindingKind) {
     match kind {
         BindingKind::Lexical => {
             if let Some(scope) = scopes.last_mut() {

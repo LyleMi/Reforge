@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use crate::detectors::concepts::{is_useful_concept_word, split_identifier_words};
 use crate::detectors::similarity::SourceFile;
+use crate::index::is_test_path;
 use crate::lang::{LanguageFamily, adapter_for_path};
 use crate::model::{DetectedEvidence, RelatedLocation, Rule};
-use crate::index::is_test_path;
 
 #[derive(Debug, Clone)]
 pub struct ConceptDriftOptions {

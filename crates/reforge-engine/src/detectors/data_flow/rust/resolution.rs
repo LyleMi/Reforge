@@ -191,7 +191,13 @@ fn collect_function_candidates(ctx: &ResolveContext<'_>, raw: &str) -> BTreeSet<
         return candidates;
     }
     if raw.contains("::") {
-        collect_qualified_candidates(ctx.module, raw, module_imports, glob_modules, &mut candidates);
+        collect_qualified_candidates(
+            ctx.module,
+            raw,
+            module_imports,
+            glob_modules,
+            &mut candidates,
+        );
         return candidates;
     }
     candidates.insert(format!("{}::{raw}", ctx.module));
@@ -233,7 +239,8 @@ fn resolve_associated_fallback(
 ) -> Option<(String, usize)> {
     let (type_part, method_name) = raw.rsplit_once("::")?;
     let short_type = if type_part == "Self" {
-        ctx.enclosing_impl.map(|impl_ctx| impl_ctx.short_type.as_str())?
+        ctx.enclosing_impl
+            .map(|impl_ctx| impl_ctx.short_type.as_str())?
     } else {
         type_part.rsplit("::").next()?
     };

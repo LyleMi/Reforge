@@ -275,12 +275,7 @@ mod tests {
         assert_eq!(language_name_for_path(Path::new("foo.c")), Some("c"));
         assert_eq!(language_name_for_path(Path::new("foo.h")), Some("c"));
         for path in [
-            "foo.cc",
-            "foo.cpp",
-            "foo.cxx",
-            "foo.hh",
-            "foo.hpp",
-            "foo.hxx",
+            "foo.cc", "foo.cpp", "foo.cxx", "foo.hh", "foo.hpp", "foo.hxx",
         ] {
             assert_eq!(
                 language_name_for_path(Path::new(path)),

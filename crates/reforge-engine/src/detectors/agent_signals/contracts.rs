@@ -208,7 +208,8 @@ fn evaluate_owner_rule(
     let check_write =
         rule.ops.is_empty() || rule.ops.iter().any(|op| op.eq_ignore_ascii_case("write"));
 
-    let allowed_locs = collect_allowed_owner_locations(resources, rule, &resource_glob, &allowed_set);
+    let allowed_locs =
+        collect_allowed_owner_locations(resources, rule, &resource_glob, &allowed_set);
     let mut ordinals = BTreeMap::<(&str, &str, String), usize>::new();
 
     for access in resources {

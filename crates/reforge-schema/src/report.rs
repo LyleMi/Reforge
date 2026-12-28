@@ -5,14 +5,14 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[cfg(test)]
-use crate::{AnalysisProvenance, RuleProvenance, stable_id};
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineState, Issue, REPORT_SCHEMA_VERSION,
     ReportProvenance, comparison_entry, coverage_is_downgraded, validate_baseline_comparison,
     validate_coverage, validate_issues, validate_namespace, validate_provenance,
     validate_rule_provenance, validate_suppression,
 };
+#[cfg(test)]
+use crate::{AnalysisProvenance, RuleProvenance, stable_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

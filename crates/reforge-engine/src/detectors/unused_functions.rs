@@ -7,9 +7,9 @@ use crate::detectors::similarity::ParsedSourceFile;
 #[cfg(test)]
 use crate::detectors::similarity::{SourceFile, parse_source_files};
 use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::index::is_test_path;
 use crate::lang::LanguageFamily;
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule};
-use crate::index::is_test_path;
 
 mod extract;
 use extract::{
@@ -35,7 +35,8 @@ pub(crate) fn scan_parsed_unused_functions(
     options: &UnusedFunctionOptions,
 ) -> Vec<DetectedEvidence> {
     let mut definitions = Vec::new();
-    let mut references = BTreeMap::<LanguageFamily, HashMap<String, Vec<IdentifierReference>>>::new();
+    let mut references =
+        BTreeMap::<LanguageFamily, HashMap<String, Vec<IdentifierReference>>>::new();
 
     for (file_index, file) in files.iter().enumerate() {
         let context = UnusedFunctionContext {

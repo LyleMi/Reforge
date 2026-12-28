@@ -208,7 +208,12 @@ fn is_opening_triple_quote(chars: &[char], i: usize, single_triple: bool) -> boo
     has_triple_delim(chars, i, '"') || (single_triple && has_triple_delim(chars, i, '\''))
 }
 
-fn advance_regular_quote(chars: &[char], i: usize, active: char, quote: &mut Option<char>) -> usize {
+fn advance_regular_quote(
+    chars: &[char],
+    i: usize,
+    active: char,
+    quote: &mut Option<char>,
+) -> usize {
     if chars[i] == '\\' {
         return i + 2;
     }

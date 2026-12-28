@@ -132,7 +132,13 @@ fn expand_bypass_edges(
     frontier: &mut BfsFrontier,
     is_adapter: &impl Fn(NodeId) -> bool,
 ) {
-    for edge_index in query.outgoing.get(&state.node).into_iter().flatten().copied() {
+    for edge_index in query
+        .outgoing
+        .get(&state.node)
+        .into_iter()
+        .flatten()
+        .copied()
+    {
         let edge = &query.graph.edges[edge_index];
         if is_adapter(edge.to) {
             continue;
@@ -152,7 +158,13 @@ fn expand_conforming_edges(
     frontier: &mut BfsFrontier,
     is_adapter: &impl Fn(NodeId) -> bool,
 ) {
-    for edge_index in query.outgoing.get(&state.node).into_iter().flatten().copied() {
+    for edge_index in query
+        .outgoing
+        .get(&state.node)
+        .into_iter()
+        .flatten()
+        .copied()
+    {
         let edge = &query.graph.edges[edge_index];
         let next_visited = state.visited_adapter || is_adapter(edge.to);
         match advance_state(state, edge, query.max_hops, next_visited) {

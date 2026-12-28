@@ -7,9 +7,7 @@ use super::super::model::{CallTransition, ExternalCallSite, FlowEdge, NodeId};
 use super::FunctionAnalyzer;
 use super::closures::{eval_closure_with_args, find_node_by_span};
 use super::resolution::{expand_external_call_target, resolve_function};
-use super::stdlib::{
-    is_known_constructor, is_known_conversion_call, is_known_noop_or_destructor,
-};
+use super::stdlib::{is_known_constructor, is_known_conversion_call, is_known_noop_or_destructor};
 use super::{ResolvedCallSite, dedup, text, unwrap_parens};
 
 struct UnresolvedCallSite<'a> {
@@ -36,7 +34,8 @@ impl FunctionAnalyzer<'_> {
 
         let unwrapped_fn = unwrap_parens(function);
         if unwrapped_fn.kind() == "closure_expression" {
-            let (_, arg_sources, arg_types) = self.eval_call_arguments_with_types(call, call_ordinal);
+            let (_, arg_sources, arg_types) =
+                self.eval_call_arguments_with_types(call, call_ordinal);
             return eval_closure_with_args(self, unwrapped_fn, &arg_sources, &arg_types);
         }
 

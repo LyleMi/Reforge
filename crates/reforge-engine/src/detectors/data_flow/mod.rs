@@ -55,7 +55,12 @@ pub(crate) fn scan_data_flow_with_ir(
     materialize_flow_ir: bool,
 ) -> Result<DataFlowScan> {
     let mut graph = rust::build_graph(root, files);
-    dynamic::extend_graph(root, files, &mut graph, LanguageFamily::JavaScriptTypeScript);
+    dynamic::extend_graph(
+        root,
+        files,
+        &mut graph,
+        LanguageFamily::JavaScriptTypeScript,
+    );
     dynamic::extend_graph(root, files, &mut graph, LanguageFamily::Python);
     graph.finish();
     let observe_result = observe::evaluate(root, &graph, config);

@@ -34,8 +34,7 @@ pub(super) fn resolve_member_target(
         return unresolved_member(String::new(), String::new(), receiver_sources, lang);
     };
 
-    if analyzer.file.family == LanguageFamily::JavaScriptTypeScript
-        && object_node.kind() == "this"
+    if analyzer.file.family == LanguageFamily::JavaScriptTypeScript && object_node.kind() == "this"
     {
         return resolve_this_method(analyzer, lang, &property_name);
     }

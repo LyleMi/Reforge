@@ -4,11 +4,11 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use crate::detectors::similarity::ParsedSourceFile;
+use crate::index::is_test_path;
 use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, LanguageFamily, METHOD_DECLARATION,
     METHOD_DEFINITION, child_by_kind,
 };
-use crate::index::is_test_path;
 use crate::scan::paths::relative_path;
 
 use super::wrapper_visibility::{
@@ -232,10 +232,7 @@ fn is_delegation_or_generic_specialization(stmt: &str) -> bool {
     };
     let callee = stmt[..open_idx].trim();
     // Standard field/object delegation (`self.inner.foo(...)`, `this.inner.foo(...)`, `$this->inner->foo(...)`).
-    if callee.starts_with("self.")
-        || callee.starts_with("this.")
-        || callee.starts_with("$this->")
-    {
+    if callee.starts_with("self.") || callee.starts_with("this.") || callee.starts_with("$this->") {
         return true;
     }
     // Generic specialization (`parse::<Config>(x)`, `parse<Config>(x)`, Go `parse[Config](x)`).
@@ -259,12 +256,10 @@ fn single_forwarding_call_stmt(
     source: &str,
     family: LanguageFamily,
 ) -> Option<String> {
-    let body_node = node.child_by_field_name("body").or_else(|| {
-        match family {
-            LanguageFamily::Kotlin => child_by_kind(node, "function_body"),
-            LanguageFamily::CSharp => child_by_kind(node, "arrow_expression_clause"),
-            _ => None,
-        }
+    let body_node = node.child_by_field_name("body").or_else(|| match family {
+        LanguageFamily::Kotlin => child_by_kind(node, "function_body"),
+        LanguageFamily::CSharp => child_by_kind(node, "arrow_expression_clause"),
+        _ => None,
     })?;
     let body_text = body_node.utf8_text(source.as_bytes()).ok()?.trim();
     let inner = body_text
@@ -403,14 +398,15 @@ fn forwards_exact_params(stmt: &str, params: &[String]) -> bool {
 }
 
 fn extract_param_names(node: Node<'_>, source: &str, family: LanguageFamily) -> Vec<String> {
-    let Some(params_node) = node.child_by_field_name("parameters").or_else(|| {
-        match family {
+    let Some(params_node) = node
+        .child_by_field_name("parameters")
+        .or_else(|| match family {
             LanguageFamily::Kotlin => child_by_kind(node, "function_value_parameters"),
             LanguageFamily::Java | LanguageFamily::Php => child_by_kind(node, "formal_parameters"),
             LanguageFamily::CSharp => child_by_kind(node, "parameter_list"),
             _ => None,
-        }
-    }) else {
+        })
+    else {
         return Vec::new();
     };
     let text = params_node
@@ -434,7 +430,9 @@ fn extract_param_names(node: Node<'_>, source: &str, family: LanguageFamily) -> 
                     .split('=')
                     .next()?
                     .split_whitespace()
-                    .find(|tok| tok.starts_with('$') || tok.starts_with("&$") || tok.starts_with("...$"))
+                    .find(|tok| {
+                        tok.starts_with('$') || tok.starts_with("&$") || tok.starts_with("...$")
+                    })
                     .unwrap_or("")
                     .trim_start_matches(['&', '.']),
                 _ => {
@@ -453,8 +451,7 @@ fn extract_param_names(node: Node<'_>, source: &str, family: LanguageFamily) -> 
                     }
                 }
             };
-            if clean.is_empty()
-                || matches!(clean, "self" | "&self" | "&mut self" | "cls" | "this")
+            if clean.is_empty() || matches!(clean, "self" | "&self" | "&mut self" | "cls" | "this")
             {
                 return None;
             }

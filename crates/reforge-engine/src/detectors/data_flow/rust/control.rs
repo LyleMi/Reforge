@@ -36,7 +36,11 @@ impl FunctionAnalyzer<'_> {
         bindings
     }
 
-    fn eval_condition_node<'tree>(&mut self, node: Node<'tree>, bindings: &mut Vec<LetBinding<'tree>>) {
+    fn eval_condition_node<'tree>(
+        &mut self,
+        node: Node<'tree>,
+        bindings: &mut Vec<LetBinding<'tree>>,
+    ) {
         match node.kind() {
             "let_condition" => {
                 let value_node = node.child_by_field_name("value");
@@ -64,7 +68,11 @@ impl FunctionAnalyzer<'_> {
         }
     }
 
-    fn run_block_with_let(&mut self, block: Node<'_>, bindings: Vec<LetBinding<'_>>) -> Vec<NodeId> {
+    fn run_block_with_let(
+        &mut self,
+        block: Node<'_>,
+        bindings: Vec<LetBinding<'_>>,
+    ) -> Vec<NodeId> {
         if bindings.is_empty() {
             return self.process_block(block, false);
         }
@@ -194,11 +202,7 @@ impl FunctionAnalyzer<'_> {
         values
     }
 
-    fn run_optional_loop_branch(
-        &mut self,
-        body: Option<Node<'_>>,
-        bindings: Vec<LetBinding<'_>>,
-    ) {
+    fn run_optional_loop_branch(&mut self, body: Option<Node<'_>>, bindings: Vec<LetBinding<'_>>) {
         let before_scopes = self.scopes.clone();
         let before_types = self.binding_types.clone();
         let before_closures = self.local_closures.clone();

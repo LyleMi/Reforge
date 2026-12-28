@@ -3,22 +3,27 @@ use super::*;
 #[test]
 fn coverage_unknown_reason_does_not_short_circuit_past_analysis_or_language_changes() {
     let mut baseline = large_file_report();
-    baseline.coverage.get_mut("codebase").unwrap().languages.insert(
-        "rust".into(),
-        LanguageCoverage {
-            status: CoverageStatus::Observed,
-            files: 2,
-            functions: 5,
-            capabilities: BTreeMap::from([(
-                "direct_calls".into(),
-                CapabilityReceipt {
-                    status: CoverageStatus::Observed,
-                    limitations: Vec::new(),
-                },
-            )]),
-            limitations: Vec::new(),
-        },
-    );
+    baseline
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .languages
+        .insert(
+            "rust".into(),
+            LanguageCoverage {
+                status: CoverageStatus::Observed,
+                files: 2,
+                functions: 5,
+                capabilities: BTreeMap::from([(
+                    "direct_calls".into(),
+                    CapabilityReceipt {
+                        status: CoverageStatus::Observed,
+                        limitations: Vec::new(),
+                    },
+                )]),
+                limitations: Vec::new(),
+            },
+        );
     let id = baseline.issues[0].id.clone();
 
     // Inventory growth remains comparable.
@@ -289,8 +294,7 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
         baseline.compare_to(&baseline).unwrap().issues[&id].state,
         BaselineState::Unchanged
     );
-    let mut resolved =
-        make_dataflow_report(observed_cap(), unsupported_field(), Vec::new(), false);
+    let mut resolved = make_dataflow_report(observed_cap(), unsupported_field(), Vec::new(), false);
     resolved
         .coverage
         .get_mut("dataflow")
@@ -320,8 +324,7 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
     );
 
     // Static capability status change (Unsupported -> Observed) becomes Unknown.
-    let upgraded_cap =
-        make_dataflow_report(observed_cap(), observed_cap(), Vec::new(), true);
+    let upgraded_cap = make_dataflow_report(observed_cap(), observed_cap(), Vec::new(), true);
     assert_eq!(
         upgraded_cap.compare_to(&baseline).unwrap().issues[&id].state,
         BaselineState::Unknown

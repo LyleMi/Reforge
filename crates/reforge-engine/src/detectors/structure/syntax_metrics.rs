@@ -71,14 +71,23 @@ fn is_standard_function_node(family: LanguageFamily, kind: &str) -> bool {
     matches!(
         (family, kind),
         (LanguageFamily::Rust, FUNCTION_ITEM)
-            | (LanguageFamily::Python | LanguageFamily::Bash, FUNCTION_DEFINITION)
-            | (LanguageFamily::Go, FUNCTION_DECLARATION | METHOD_DECLARATION)
+            | (
+                LanguageFamily::Python | LanguageFamily::Bash,
+                FUNCTION_DEFINITION
+            )
+            | (
+                LanguageFamily::Go,
+                FUNCTION_DECLARATION | METHOD_DECLARATION
+            )
             | (LanguageFamily::Java, METHOD_DECLARATION)
             | (
                 LanguageFamily::CSharp,
                 METHOD_DECLARATION | "constructor_declaration" | "local_function_statement"
             )
-            | (LanguageFamily::Php, FUNCTION_DEFINITION | METHOD_DECLARATION)
+            | (
+                LanguageFamily::Php,
+                FUNCTION_DEFINITION | METHOD_DECLARATION
+            )
             | (LanguageFamily::Ruby, "method" | "singleton_method")
     )
 }
@@ -119,7 +128,9 @@ fn callable_binding_name(node: Node<'_>, source: &str) -> Option<String> {
 pub(super) fn is_module_scope_callable(node: Node<'_>, family: LanguageFamily) -> bool {
     if family == LanguageFamily::Python {
         return node.kind() == FUNCTION_DEFINITION
-            && node.parent().is_some_and(|parent| parent.kind() == "module");
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "module");
     }
     if family != LanguageFamily::JavaScriptTypeScript || node.kind() == METHOD_DEFINITION {
         return false;

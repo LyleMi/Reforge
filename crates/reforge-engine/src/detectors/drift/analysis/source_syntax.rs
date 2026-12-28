@@ -52,9 +52,9 @@ fn strip_declaration_modifiers(mut line: &str) -> &str {
         .iter()
         .find_map(|prefix| trimmed.strip_prefix(prefix))
         .or_else(|| {
-            trimmed
-                .strip_prefix("const ")
-                .filter(|rest| rest.trim_start().starts_with("fn ") || rest.trim_start().starts_with("unsafe "))
+            trimmed.strip_prefix("const ").filter(|rest| {
+                rest.trim_start().starts_with("fn ") || rest.trim_start().starts_with("unsafe ")
+            })
         });
         if let Some(rest) = next {
             line = rest;

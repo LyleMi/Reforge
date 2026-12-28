@@ -1,4 +1,6 @@
-use super::exports::{FileExportInfo, collect_js_exports, export_flags, has_default_export_keyword};
+use super::exports::{
+    FileExportInfo, collect_js_exports, export_flags, has_default_export_keyword,
+};
 use super::params::{ParameterIdentity, index_parameters};
 use super::*;
 
@@ -209,7 +211,9 @@ impl<'a, 'b> FunctionIndexer<'a, 'b> {
             file_index: self.file_index,
             function_index,
             id_prefix,
-            enclosing_class: parts.class_name.or_else(|| enclosing_class.map(str::to_owned)),
+            enclosing_class: parts
+                .class_name
+                .or_else(|| enclosing_class.map(str::to_owned)),
             node_start: node.start_byte(),
             node_end: node.end_byte(),
             node_kind: node.kind().to_owned(),

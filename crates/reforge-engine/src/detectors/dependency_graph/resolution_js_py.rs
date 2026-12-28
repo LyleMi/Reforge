@@ -510,7 +510,9 @@ pub(super) fn resolve_ts_nodenext_extension(
         "cjs" => &["cts"],
         _ => return None,
     };
-    fallbacks
-        .iter()
-        .find_map(|fallback_ext| index.get(&normalize(&candidate.with_extension(fallback_ext))).cloned())
+    fallbacks.iter().find_map(|fallback_ext| {
+        index
+            .get(&normalize(&candidate.with_extension(fallback_ext)))
+            .cloned()
+    })
 }

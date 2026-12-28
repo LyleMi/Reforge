@@ -15,8 +15,14 @@ pub struct PresetDefaults {
 macro_rules! preset_integer_table {
     ($settings:expr) => {
         &[
-            ("codebase.max-file-lines", $settings.file.max_file_lines as i64),
-            ("codebase.max-dir-files", $settings.file.max_dir_files as i64),
+            (
+                "codebase.max-file-lines",
+                $settings.file.max_file_lines as i64,
+            ),
+            (
+                "codebase.max-dir-files",
+                $settings.file.max_dir_files as i64,
+            ),
             (
                 "codebase.min-similar-functions",
                 $settings.similarity.min_similar_functions as i64,
@@ -49,7 +55,10 @@ macro_rules! preset_integer_table {
                 "codebase.max-type-members",
                 $settings.structure.max_type_members as i64,
             ),
-            ("codebase.max-imports", $settings.structure.max_imports as i64),
+            (
+                "codebase.max-imports",
+                $settings.structure.max_imports as i64,
+            ),
             (
                 "codebase.max-public-items",
                 $settings.structure.max_public_items as i64,

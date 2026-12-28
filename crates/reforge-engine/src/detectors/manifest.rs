@@ -18,6 +18,7 @@ pub(super) struct RuleSpecSeed {
     pub(super) description: &'static str,
 }
 
+mod descriptions;
 mod specs;
 use specs::RULE_SPEC_SEEDS;
 

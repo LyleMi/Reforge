@@ -102,9 +102,7 @@ fn extract_upper_type_name(raw: &str) -> Option<String> {
         .split(['=', ' ', '|', '&', '<', '>', ';', ')', ','])
         .find(|part| !part.is_empty())?;
     (ty.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
-        && ty
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+        && ty.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
     .then(|| ty.to_string())
 }
 

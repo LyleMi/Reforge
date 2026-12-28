@@ -130,24 +130,33 @@ def main():
         "REFORGE_SUMMARY_OPT",
     ] {
         assert!(
-            facts.resources.iter().any(|r| r.kind == ResourceKind::EnvVar
-                && r.name == read_env
-                && r.access == AccessMode::Read),
+            facts
+                .resources
+                .iter()
+                .any(|r| r.kind == ResourceKind::EnvVar
+                    && r.name == read_env
+                    && r.access == AccessMode::Read),
             "{read_env} must be classified as Read: {:#?}",
             facts.resources
         );
         assert!(
-            !facts.resources.iter().any(|r| r.kind == ResourceKind::EnvVar
-                && r.name == read_env
-                && r.access == AccessMode::Write),
+            !facts
+                .resources
+                .iter()
+                .any(|r| r.kind == ResourceKind::EnvVar
+                    && r.name == read_env
+                    && r.access == AccessMode::Write),
             "{read_env} must not be classified as Write: {:#?}",
             facts.resources
         );
     }
     assert!(
-        facts.resources.iter().any(|r| r.kind == ResourceKind::EnvVar
-            && r.name == "REFORGE_WRITTEN_VAR"
-            && r.access == AccessMode::Write),
+        facts
+            .resources
+            .iter()
+            .any(|r| r.kind == ResourceKind::EnvVar
+                && r.name == "REFORGE_WRITTEN_VAR"
+                && r.access == AccessMode::Write),
         "os.environ[...] = must be classified as Write: {:#?}",
         facts.resources
     );
@@ -192,7 +201,11 @@ func main() {
     );
     let sources = vec![rust_cli, go_cli];
     let facts = extract_workspace_facts(root, &[], &sources);
-    let flags: Vec<&str> = facts.cli_flags.iter().map(|f| f.raw_flag.as_str()).collect();
+    let flags: Vec<&str> = facts
+        .cli_flags
+        .iter()
+        .map(|f| f.raw_flag.as_str())
+        .collect();
     for expected in [
         "--output-file",
         "--ignore-path",

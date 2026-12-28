@@ -51,7 +51,8 @@ pub(super) fn is_comment_line(
         return true;
     }
     if trimmed.starts_with('#') {
-        return !(is_c_like || matches!(family, Some(LanguageFamily::Rust | LanguageFamily::CSharp)));
+        return !(is_c_like
+            || matches!(family, Some(LanguageFamily::Rust | LanguageFamily::CSharp)));
     }
     false
 }
@@ -136,13 +137,17 @@ fn try_parse_c_include(acc: &mut ImportAcc<'_>, is_c_like: bool) -> Option<usize
         return None;
     }
     let line_no = acc.idx + 1;
-    acc.stmts.push((line_no, strip_import_comment(acc.trimmed, true)));
+    acc.stmts
+        .push((line_no, strip_import_comment(acc.trimmed, true)));
     acc.import_lines.insert(line_no);
     Some(acc.idx + 1)
 }
 
 fn try_parse_go_import_block(acc: &mut ImportAcc<'_>) -> Option<usize> {
-    if !(acc.trimmed.starts_with("import") && acc.trimmed.contains('(') && !acc.trimmed.contains(')')) {
+    if !(acc.trimmed.starts_with("import")
+        && acc.trimmed.contains('(')
+        && !acc.trimmed.contains(')'))
+    {
         return None;
     }
     acc.import_lines.insert(acc.idx + 1);
@@ -155,7 +160,8 @@ fn try_parse_go_import_block(acc: &mut ImportAcc<'_>) -> Option<usize> {
             return Some(cur + 1);
         }
         if !inner.is_empty() && !inner.starts_with("//") && !inner.starts_with("/*") {
-            acc.stmts.push((inner_no, strip_import_comment(inner, false)));
+            acc.stmts
+                .push((inner_no, strip_import_comment(inner, false)));
         }
         cur += 1;
     }
@@ -174,7 +180,8 @@ fn try_parse_rust_import(acc: &mut ImportAcc<'_>) -> Option<usize> {
         return Some(end_idx + 1);
     }
     if after_vis.starts_with("mod ") && after_vis.ends_with(';') {
-        acc.stmts.push((line_no, strip_import_comment(acc.trimmed, false)));
+        acc.stmts
+            .push((line_no, strip_import_comment(acc.trimmed, false)));
         acc.import_lines.insert(line_no);
         return Some(acc.idx + 1);
     }
@@ -188,7 +195,8 @@ fn try_parse_csharp_using(acc: &mut ImportAcc<'_>) -> Option<usize> {
         return None;
     }
     let line_no = acc.idx + 1;
-    acc.stmts.push((line_no, strip_import_comment(acc.trimmed, false)));
+    acc.stmts
+        .push((line_no, strip_import_comment(acc.trimmed, false)));
     acc.import_lines.insert(line_no);
     Some(acc.idx + 1)
 }
@@ -206,7 +214,8 @@ fn try_parse_python_import(acc: &mut ImportAcc<'_>) -> Option<usize> {
         acc.stmts.push((line_no, combined));
         return Some(end_idx + 1);
     }
-    acc.stmts.push((line_no, strip_import_comment(acc.trimmed, true)));
+    acc.stmts
+        .push((line_no, strip_import_comment(acc.trimmed, true)));
     acc.import_lines.insert(line_no);
     Some(acc.idx + 1)
 }
@@ -232,7 +241,9 @@ fn strip_rust_vis_prefix(trimmed: &str) -> &str {
     {
         return after.trim_start();
     }
-    trimmed.strip_prefix("pub ").map_or(trimmed, str::trim_start)
+    trimmed
+        .strip_prefix("pub ")
+        .map_or(trimmed, str::trim_start)
 }
 
 fn collect_until_terminator(

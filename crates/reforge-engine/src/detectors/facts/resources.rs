@@ -36,13 +36,7 @@ const WRITE_VERBS: &[&str] = &[
     "save_json",
 ];
 
-const OPEN_CALL_MARKERS: &[&str] = &[
-    "open(",
-    "fopen(",
-    "file.open(",
-    "fs.open(",
-    "openoptions",
-];
+const OPEN_CALL_MARKERS: &[&str] = &["open(", "fopen(", "file.open(", "fs.open(", "openoptions"];
 
 const OPEN_WRITE_MODES: &[&str] = &["w", "wb", "w+", "wb+", "a", "ab", "a+", "ab+", "x", "xb"];
 

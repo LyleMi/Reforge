@@ -146,9 +146,7 @@ pub(crate) fn parse_config_value(config: &toml::Value) -> Result<ConfigFile> {
                     let rule_str = rule.as_str().context("suppression rule must be a string")?;
                     table.insert(
                         "kind".into(),
-                        toml::Value::String(
-                            rule_str.rsplit('.').next().unwrap_or(rule_str).into(),
-                        ),
+                        toml::Value::String(rule_str.rsplit('.').next().unwrap_or(rule_str).into()),
                     );
                 }
                 Ok(toml::Value::Table(table))

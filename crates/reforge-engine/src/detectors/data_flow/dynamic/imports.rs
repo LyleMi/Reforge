@@ -102,7 +102,12 @@ fn extract_js_import_clause(
         match child.kind() {
             NODE_IDENTIFIER => {
                 if let Some(local) = node_text(child, ctx.file) {
-                    ctx.insert(local, ImportKind::DefaultOrNamespace, module_hint, raw_module);
+                    ctx.insert(
+                        local,
+                        ImportKind::DefaultOrNamespace,
+                        module_hint,
+                        raw_module,
+                    );
                 }
             }
             "namespace_import" => {
@@ -199,7 +204,12 @@ fn bind_require_pattern(
     match name_node.kind() {
         NODE_IDENTIFIER => {
             if let Some(local) = node_text(name_node, ctx.file) {
-                ctx.insert(local, ImportKind::DefaultOrNamespace, module_hint, raw_module);
+                ctx.insert(
+                    local,
+                    ImportKind::DefaultOrNamespace,
+                    module_hint,
+                    raw_module,
+                );
             }
         }
         "object_pattern" => {

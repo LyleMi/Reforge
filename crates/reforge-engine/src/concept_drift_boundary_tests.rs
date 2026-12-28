@@ -218,10 +218,22 @@ fn detects_fs_write_file_bypasses_and_does_not_match_typo_writfile() {
             "src/storage/files.ts",
             "export function save(p: string, d: string) { return fs.writeFile(p, d); }",
         ),
-        SourceFile::new("src/a.ts", "export function a() { return fs.writfile('a'); }"),
-        SourceFile::new("src/b.ts", "export function b() { return fs.writfile('b'); }"),
-        SourceFile::new("src/c.ts", "export function c() { return fs.writfile('c'); }"),
-        SourceFile::new("src/d.ts", "export function d() { return fs.writfile('d'); }"),
+        SourceFile::new(
+            "src/a.ts",
+            "export function a() { return fs.writfile('a'); }",
+        ),
+        SourceFile::new(
+            "src/b.ts",
+            "export function b() { return fs.writfile('b'); }",
+        ),
+        SourceFile::new(
+            "src/c.ts",
+            "export function c() { return fs.writfile('c'); }",
+        ),
+        SourceFile::new(
+            "src/d.ts",
+            "export function d() { return fs.writfile('d'); }",
+        ),
     ];
     assert_no_boundary_bypass(&typo_only);
 }
@@ -233,10 +245,22 @@ fn package_prefix_isolates_packages_apps_services_and_src_subprojects() {
             "packages/auth/src/storage.ts",
             "export function save(p: string, d: string) { return fs.writeFile(p, d); }",
         ),
-        SourceFile::new("packages/billing/src/a.ts", "export function a() { return fs.writeFile('a', '{}'); }"),
-        SourceFile::new("packages/billing/src/b.ts", "export function b() { return fs.writeFile('b', '{}'); }"),
-        SourceFile::new("packages/billing/src/c.ts", "export function c() { return fs.writeFile('c', '{}'); }"),
-        SourceFile::new("packages/billing/src/d.ts", "export function d() { return fs.writeFile('d', '{}'); }"),
+        SourceFile::new(
+            "packages/billing/src/a.ts",
+            "export function a() { return fs.writeFile('a', '{}'); }",
+        ),
+        SourceFile::new(
+            "packages/billing/src/b.ts",
+            "export function b() { return fs.writeFile('b', '{}'); }",
+        ),
+        SourceFile::new(
+            "packages/billing/src/c.ts",
+            "export function c() { return fs.writeFile('c', '{}'); }",
+        ),
+        SourceFile::new(
+            "packages/billing/src/d.ts",
+            "export function d() { return fs.writeFile('d', '{}'); }",
+        ),
     ];
     assert_no_boundary_bypass(&files);
 
@@ -358,7 +382,9 @@ pub(crate) fn normalize_invoice_date<T>(value: T) -> T { value }
 
     let detections = scan_concept_drift(&files, &options());
     assert!(
-        detections.iter().any(|d| d.kind == Rule::DuplicateTypeShape),
+        detections
+            .iter()
+            .any(|d| d.kind == Rule::DuplicateTypeShape),
         "pub(crate) generic structs with multi-line where clause must match DuplicateTypeShape: {detections:#?}"
     );
     assert!(

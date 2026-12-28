@@ -180,32 +180,35 @@ fn group_candidates(
     let bucket_list: Vec<&Vec<usize>> = buckets.values().collect();
     let max_threads = available_worker_threads();
 
-    let bucket_results: Vec<(Vec<DetectedEvidence>, SimilarityComparisonStats)> =
-        if bucket_list.len() > 1 && candidates.len() >= PARALLEL_BUCKET_MIN_TOTAL && max_threads > 1
-        {
-            let worker_count = max_threads.min(bucket_list.len());
-            let chunk_size = bucket_list.len().div_ceil(worker_count);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in bucket_list.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .map(|indexes| group_candidate_bucket_indexed(candidates, indexes, options))
-                            .collect::<Vec<_>>()
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .flat_map(|handle| handle.join().expect("similarity bucket worker panicked"))
-                    .collect()
-            })
-        } else {
-            bucket_list
-                .iter()
-                .map(|indexes| group_candidate_bucket_indexed(candidates, indexes, options))
+    let bucket_results: Vec<(Vec<DetectedEvidence>, SimilarityComparisonStats)> = if bucket_list
+        .len()
+        > 1
+        && candidates.len() >= PARALLEL_BUCKET_MIN_TOTAL
+        && max_threads > 1
+    {
+        let worker_count = max_threads.min(bucket_list.len());
+        let chunk_size = bucket_list.len().div_ceil(worker_count);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for chunk in bucket_list.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|indexes| group_candidate_bucket_indexed(candidates, indexes, options))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("similarity bucket worker panicked"))
                 .collect()
-        };
+        })
+    } else {
+        bucket_list
+            .iter()
+            .map(|indexes| group_candidate_bucket_indexed(candidates, indexes, options))
+            .collect()
+    };
 
     let mut detections = Vec::new();
     let mut stats = SimilarityComparisonStats {
@@ -346,9 +349,8 @@ fn assemble_group_positions(
     forward_matches: &[usize],
     used: &[bool],
 ) -> Vec<usize> {
-    let mut group_positions = Vec::with_capacity(
-        1 + prior_matches[representative_pos].len() + forward_matches.len(),
-    );
+    let mut group_positions =
+        Vec::with_capacity(1 + prior_matches[representative_pos].len() + forward_matches.len());
     group_positions.push(representative_pos);
     for &earlier_pos in &prior_matches[representative_pos] {
         if !used[earlier_pos] {

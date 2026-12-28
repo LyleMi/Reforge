@@ -293,9 +293,7 @@ impl<'a> BucketIndex<'a> {
     }
 
     fn length_window_bounds(&self, rep_len: usize) -> (usize, usize) {
-        let min_len = ((rep_len as f64) * self.threshold)
-            .floor()
-            .max(0.0) as usize;
+        let min_len = ((rep_len as f64) * self.threshold).floor().max(0.0) as usize;
         let min_len = min_len.saturating_sub(1);
         let max_len = ((rep_len as f64) / self.threshold).ceil() as usize + 1;
         let lo = self.by_length.partition_point(|&(len, _)| len < min_len);

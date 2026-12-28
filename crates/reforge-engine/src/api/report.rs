@@ -53,15 +53,15 @@ mod tests {
         let mut rules = BTreeMap::new();
         for issue in issues {
             for evidence in &issue.evidence {
-                rules.entry(evidence.rule.clone()).or_insert_with(|| {
-                    RuleExecution {
+                rules
+                    .entry(evidence.rule.clone())
+                    .or_insert_with(|| RuleExecution {
                         status: CoverageStatus::Observed,
                         maturity: reforge_schema::RuleMaturity::Preview,
                         enabled_source: RuleActivation::Enable,
                         observations: Vec::new(),
                         limitations: Vec::new(),
-                    }
-                });
+                    });
             }
         }
         BTreeMap::from([(
@@ -342,7 +342,10 @@ mod tests {
         .unwrap();
         assert_eq!(after.issues.len(), 1);
         assert!(
-            before.issues.iter().any(|issue| issue.id == after.issues[0].id),
+            before
+                .issues
+                .iter()
+                .any(|issue| issue.id == after.issues[0].id),
             "fixing first anonymous arrow must keep second arrow's issue ID stable"
         );
 
@@ -403,10 +406,7 @@ mod tests {
 
     #[test]
     fn c_files_and_mixed_dataflow_workspaces_report_honest_partial_coverage() {
-        let root = std::env::temp_dir().join(format!(
-            "reforge-honest-cov-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("reforge-honest-cov-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("helper.h"), "int helper(void);\n").unwrap();
@@ -541,10 +541,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "reforge-df-parity-{}-{suffix}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("reforge-df-parity-{}-{suffix}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn entry() {}\n").unwrap();
         std::fs::write(

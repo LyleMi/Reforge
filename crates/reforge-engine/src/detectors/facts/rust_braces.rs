@@ -32,7 +32,9 @@ fn strip_inline_mod_visibility(trimmed: &str) -> &str {
     {
         return after.trim_start();
     }
-    trimmed.strip_prefix("pub ").map_or(trimmed, str::trim_start)
+    trimmed
+        .strip_prefix("pub ")
+        .map_or(trimmed, str::trim_start)
 }
 
 #[derive(Default)]
@@ -126,9 +128,7 @@ impl RustBraceScanState {
     }
 
     fn advance_raw_string(&mut self, bytes: &[u8], i: usize, hashes: usize) -> usize {
-        if bytes[i] == b'"'
-            && (0..hashes).all(|offset| bytes.get(i + 1 + offset) == Some(&b'#'))
-        {
+        if bytes[i] == b'"' && (0..hashes).all(|offset| bytes.get(i + 1 + offset) == Some(&b'#')) {
             self.raw_string_hashes = None;
             return i + 1 + hashes;
         }

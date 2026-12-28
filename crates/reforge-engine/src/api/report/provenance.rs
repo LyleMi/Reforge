@@ -412,19 +412,15 @@ mod tests {
             p_base.rules["reforge.codebase.long_function"],
             p_file.rules["reforge.codebase.long_function"]
         );
-        assert_eq!(
-            p_base.analyses["dataflow"],
-            p_file.analyses["dataflow"]
-        );
+        assert_eq!(p_base.analyses["dataflow"], p_file.analyses["dataflow"]);
     }
 
     #[test]
     fn codebase_enforced_rules_do_not_perturb_dataflow_policy_digest() {
         let run = dummy_run();
-        let base = Config::parse_toml(
-            "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n",
-        )
-        .unwrap();
+        let base =
+            Config::parse_toml("version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n")
+                .unwrap();
         let mut with_enforced = base.clone();
         with_enforced
             .rules

@@ -339,7 +339,10 @@ impl LineCommentScanner<'_> {
         };
         let rest = &self.bytes[self.pos..];
         let needle = closer.as_bytes();
-        if let Some(offset) = rest.windows(needle.len()).position(|window| window == needle) {
+        if let Some(offset) = rest
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
             self.segments
                 .push(self.line[self.pos..self.pos + offset].to_string());
             self.pos += offset + needle.len();
@@ -374,7 +377,9 @@ impl LineCommentScanner<'_> {
         }
         let byte = self.bytes[self.pos];
         if matches!(byte, b'"' | b'\'' | b'`')
-            && !(self.style.rust_lifetimes && byte == b'\'' && is_rust_lifetime(self.bytes, self.pos))
+            && !(self.style.rust_lifetimes
+                && byte == b'\''
+                && is_rust_lifetime(self.bytes, self.pos))
         {
             self.quote = Some(byte);
         }

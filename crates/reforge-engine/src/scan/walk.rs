@@ -63,18 +63,20 @@ struct FileScanOptions {
     execution: ExecutionPlan,
 }
 
+struct AnalyzedFileOutcome {
+    file_metric: FileRawMetric,
+    functions: Vec<FunctionRawMetric>,
+    types: Vec<TypeRawMetric>,
+    detections: Vec<DetectedEvidence>,
+    source_file: SourceFile,
+    parsed: Option<ParsedSourceFile>,
+    parse_failure: Option<ParseFailure>,
+}
+
 enum ScannedFileOutcome {
     Skipped,
     SourceFailure(SourceFailure),
-    Analyzed {
-        file_metric: FileRawMetric,
-        functions: Vec<FunctionRawMetric>,
-        types: Vec<TypeRawMetric>,
-        detections: Vec<DetectedEvidence>,
-        source_file: SourceFile,
-        parsed: Option<ParsedSourceFile>,
-        parse_failure: Option<ParseFailure>,
-    },
+    Analyzed(Box<AnalyzedFileOutcome>),
 }
 
 pub(super) fn scan_sources(
@@ -119,27 +121,19 @@ fn record_file_outcome(scan: &mut WorkspaceIndex, outcome: ScannedFileOutcome) {
         ScannedFileOutcome::SourceFailure(failure) => {
             scan.source_failures.push(failure);
         }
-        ScannedFileOutcome::Analyzed {
-            file_metric,
-            functions,
-            types,
-            detections,
-            source_file,
-            parsed,
-            parse_failure,
-        } => {
+        ScannedFileOutcome::Analyzed(analyzed) => {
             scan.stats.source_files_analyzed += 1;
-            scan.raw_metrics.files.push(file_metric);
-            scan.raw_metrics.functions.extend(functions);
-            scan.raw_metrics.types.extend(types);
-            scan.detections.extend(detections);
-            if let Some(parsed) = parsed {
+            scan.raw_metrics.files.push(analyzed.file_metric);
+            scan.raw_metrics.functions.extend(analyzed.functions);
+            scan.raw_metrics.types.extend(analyzed.types);
+            scan.detections.extend(analyzed.detections);
+            if let Some(parsed) = analyzed.parsed {
                 scan.parsed_sources.push(parsed);
             }
-            if let Some(failure) = parse_failure {
+            if let Some(failure) = analyzed.parse_failure {
                 scan.parse_failures.push(failure);
             }
-            scan.codebase_sources.push(source_file);
+            scan.codebase_sources.push(analyzed.source_file);
         }
     }
 }
@@ -234,18 +228,20 @@ fn analyze_loaded_source_file(
 ) -> Result<ScannedFileOutcome> {
     let is_test = is_test_path(&source_file.path);
 
-    let (parsed, parse_failure) = if options.execution.should_parse_path(&source_file.path) {
-        let parsed = parse_source_file(source_file.clone())?;
-        let failure = (parsed.is_none() && is_supported_structure_source(&source_file.path))
-            .then(|| ParseFailure {
-                path: source_file.display_path.clone(),
-                language: detected_language(&source_file.path).unwrap_or_else(|| "unknown".into()),
-                reason: ParseFailureReason::SyntaxError,
-            });
-        (parsed, failure)
-    } else {
-        (None, None)
-    };
+    let (parsed, parse_failure) =
+        if options.execution.should_parse_path(&source_file.path) {
+            let parsed = parse_source_file(source_file.clone())?;
+            let failure = (parsed.is_none() && is_supported_structure_source(&source_file.path))
+                .then(|| ParseFailure {
+                    path: source_file.display_path.clone(),
+                    language: detected_language(&source_file.path)
+                        .unwrap_or_else(|| "unknown".into()),
+                    reason: ParseFailureReason::SyntaxError,
+                });
+            (parsed, failure)
+        } else {
+            (None, None)
+        };
 
     let (file_metric, detections) = collect_file_observations(
         &source_file.display_path,
@@ -261,15 +257,17 @@ fn analyze_loaded_source_file(
         |parsed| extract_lightweight_outline(parsed, is_test, options.execution.codebase),
     );
 
-    Ok(ScannedFileOutcome::Analyzed {
-        file_metric,
-        functions,
-        types,
-        detections,
-        source_file,
-        parsed,
-        parse_failure,
-    })
+    Ok(ScannedFileOutcome::Analyzed(Box::new(
+        AnalyzedFileOutcome {
+            file_metric,
+            functions,
+            types,
+            detections,
+            source_file,
+            parsed,
+            parse_failure,
+        },
+    )))
 }
 
 fn report_file_scan_progress(
@@ -505,11 +503,9 @@ mod walk_tests {
             outcomes
                 .into_iter()
                 .map(|outcome| match outcome {
-                    ScannedFileOutcome::Analyzed {
-                        file_metric,
-                        functions,
-                        ..
-                    } => (file_metric.path, functions.len()),
+                    ScannedFileOutcome::Analyzed(analyzed) => {
+                        (analyzed.file_metric.path, analyzed.functions.len())
+                    }
                     _ => panic!("expected analyzed outcome"),
                 })
                 .collect::<Vec<_>>()
@@ -584,12 +580,10 @@ fn calc(width: usize, todo_count: usize) -> usize {
         )
         .unwrap();
         match outcome {
-            ScannedFileOutcome::Analyzed {
-                parsed, detections, ..
-            } => {
-                assert!(parsed.is_none());
-                assert_eq!(detections.len(), 1);
-                assert_eq!(detections[0].kind, Rule::LargeFile);
+            ScannedFileOutcome::Analyzed(analyzed) => {
+                assert!(analyzed.parsed.is_none());
+                assert_eq!(analyzed.detections.len(), 1);
+                assert_eq!(analyzed.detections[0].kind, Rule::LargeFile);
             }
             _ => panic!("expected analyzed outcome"),
         }

@@ -365,4 +365,3 @@ fn rule_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
     }
     None
 }
-

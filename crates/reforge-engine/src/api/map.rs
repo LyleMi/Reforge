@@ -214,7 +214,9 @@ fn build_map_coverage(snapshot: &crate::scan::MapSnapshot) -> MapCoverage {
     }
 }
 
-fn summarize_dependency_hubs(nodes: &[crate::model::DependencyGraphNode]) -> Vec<DependencyHubEntry> {
+fn summarize_dependency_hubs(
+    nodes: &[crate::model::DependencyGraphNode],
+) -> Vec<DependencyHubEntry> {
     let mut hubs = nodes
         .iter()
         .filter(|node| node.fan_in + node.fan_out >= 3)

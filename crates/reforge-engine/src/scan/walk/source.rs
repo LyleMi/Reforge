@@ -33,13 +33,11 @@ fn decode_utf16(
     bytes: &[u8],
     decode_unit: fn([u8; 2]) -> u16,
 ) -> Result<String, SourceFailureReason> {
-    if bytes.len() % 2 != 0 {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(SourceFailureReason::InvalidEncoding);
     }
-    let units = bytes
-        .chunks_exact(2)
-        .map(|chunk| decode_unit([chunk[0], chunk[1]]))
-        .collect::<Vec<_>>();
+    let units = chunks.iter().copied().map(decode_unit).collect::<Vec<_>>();
     String::from_utf16(&units).map_err(|_| SourceFailureReason::InvalidEncoding)
 }
 

@@ -22,9 +22,9 @@ use tree_sitter::Node;
 use crate::detectors::similarity::parse_source_files;
 use crate::detectors::similarity::{ParsedSourceFile, SourceFile};
 use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::index::is_test_path;
 use crate::lang::{IDENTIFIER_KIND, LanguageFamily, NAME_FIELD, adapter_for_path};
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
-use crate::index::is_test_path;
 
 pub(crate) const RULES: &[Rule] = &[
     Rule::LongFunction,

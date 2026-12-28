@@ -71,8 +71,16 @@ pub(super) fn index_parameters(
         let mut group = Vec::with_capacity(bindings.len());
         for (name, line) in bindings {
             let ordinal = output.nodes.len();
-            let param_node =
-                add_param_node(graph, file, identity, ParamBinding { ordinal, name, line });
+            let param_node = add_param_node(
+                graph,
+                file,
+                identity,
+                ParamBinding {
+                    ordinal,
+                    name,
+                    line,
+                },
+            );
             output.nodes.push(param_node);
             group.push(param_node);
         }

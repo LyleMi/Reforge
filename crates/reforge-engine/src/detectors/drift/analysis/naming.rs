@@ -6,7 +6,10 @@ use crate::model::RelatedLocation;
 
 use super::super::{Occurrence, TypeShape};
 
-pub(in crate::detectors::drift) fn field_overlap(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
+pub(in crate::detectors::drift) fn field_overlap(
+    left: &BTreeSet<String>,
+    right: &BTreeSet<String>,
+) -> f64 {
     let common = left.intersection(right).count();
     if common < 3 {
         return 0.0;
@@ -25,7 +28,11 @@ pub(in crate::detectors::drift) fn shared_fields(group: &[&TypeShape]) -> Vec<St
     fields.into_iter().collect()
 }
 
-pub(in crate::detectors::drift) fn concept_key(words: &[String], stop_words: &[&str], max_words: usize) -> String {
+pub(in crate::detectors::drift) fn concept_key(
+    words: &[String],
+    stop_words: &[&str],
+    max_words: usize,
+) -> String {
     let mut concepts = Vec::new();
     for word in words {
         let normalized = normalize_word(word);
@@ -199,7 +206,14 @@ fn is_non_comment_hash(bytes: &[u8], hash_idx: usize) -> bool {
             .unwrap_or("")
             .trim_start();
         return [
-            "include", "define", "ifdef", "ifndef", "endif", "pragma", "region", "endregion",
+            "include",
+            "define",
+            "ifdef",
+            "ifndef",
+            "endif",
+            "pragma",
+            "region",
+            "endregion",
         ]
         .iter()
         .any(|kw| {
@@ -254,9 +268,7 @@ fn skip_raw_string_inline(bytes: &[u8], start: usize) -> Option<usize> {
     }
     i += 1;
     while i < bytes.len() {
-        if bytes[i] == b'"'
-            && (0..hashes).all(|offset| bytes.get(i + 1 + offset) == Some(&b'#'))
-        {
+        if bytes[i] == b'"' && (0..hashes).all(|offset| bytes.get(i + 1 + offset) == Some(&b'#')) {
             return Some(i + 1 + hashes);
         }
         i += 1;

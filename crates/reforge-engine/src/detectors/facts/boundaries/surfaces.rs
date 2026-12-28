@@ -125,7 +125,8 @@ fn extract_rust_clap_flags(ctx: &FileContext<'_>, out: &mut Vec<CliFlagDecl>) {
             continue;
         }
         if let Some((attr_text, end_idx)) = collect_rust_clap_arg_attribute(lines, index) {
-            if let Some(decl) = parse_rust_clap_derive_flag(ctx.path, lines, index, end_idx, &attr_text)
+            if let Some(decl) =
+                parse_rust_clap_derive_flag(ctx.path, lines, index, end_idx, &attr_text)
             {
                 out.push(decl);
             }
@@ -185,7 +186,8 @@ fn parse_rust_clap_derive_flag(
 
     let explicit_long = extract_clap_long_value(inner);
     let field_name = find_next_rust_struct_field(lines, attr_end + 1);
-    let raw_name = explicit_long.or_else(|| field_name.as_ref().map(|name| name.replace('_', "-")))?;
+    let raw_name =
+        explicit_long.or_else(|| field_name.as_ref().map(|name| name.replace('_', "-")))?;
     let valid_name = validate_flag_name(&raw_name)?;
     let (canonical_ident, declaration_hits) = match field_name {
         Some(field) => (field, 1),
@@ -241,12 +243,14 @@ fn find_next_rust_struct_field(lines: &[&str], start_idx: usize) -> Option<Strin
 
 pub(super) fn strip_rust_visibility(line: &str) -> &str {
     let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("pub(") {
-        if let Some((_, after)) = rest.split_once(')') {
-            return after.trim_start();
-        }
+    if let Some(rest) = trimmed.strip_prefix("pub(")
+        && let Some((_, after)) = rest.split_once(')')
+    {
+        return after.trim_start();
     }
-    trimmed.strip_prefix("pub ").map_or(trimmed, str::trim_start)
+    trimmed
+        .strip_prefix("pub ")
+        .map_or(trimmed, str::trim_start)
 }
 
 fn parse_rust_clap_builder_flag(trimmed: &str, path: &str, line_no: usize) -> Option<CliFlagDecl> {

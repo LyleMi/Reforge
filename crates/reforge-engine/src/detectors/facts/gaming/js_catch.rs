@@ -136,8 +136,7 @@ fn collect_catch_body(lines: &[&str], start_line: usize, first_tail: &str) -> Op
         in_block_comment: false,
         body: String::new(),
     };
-    for chunk in
-        std::iter::once(first_tail).chain(lines[start_line + 1..].iter().take(19).copied())
+    for chunk in std::iter::once(first_tail).chain(lines[start_line + 1..].iter().take(19).copied())
     {
         if state.append_chunk_until_close(chunk) {
             return Some(state.body);

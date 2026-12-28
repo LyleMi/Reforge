@@ -120,7 +120,10 @@ impl OutlineCollector<'_> {
         let kind = node.kind();
         let is_type = match self.family {
             LanguageFamily::Rust => {
-                matches!(kind, "struct_item" | "enum_item" | "trait_item" | "impl_item")
+                matches!(
+                    kind,
+                    "struct_item" | "enum_item" | "trait_item" | "impl_item"
+                )
             }
             LanguageFamily::JavaScriptTypeScript => matches!(
                 kind,
@@ -187,14 +190,23 @@ fn is_standard_function_node(family: LanguageFamily, kind: &str) -> bool {
     matches!(
         (family, kind),
         (LanguageFamily::Rust, FUNCTION_ITEM)
-            | (LanguageFamily::Python | LanguageFamily::Bash, FUNCTION_DEFINITION)
-            | (LanguageFamily::Go, FUNCTION_DECLARATION | METHOD_DECLARATION)
+            | (
+                LanguageFamily::Python | LanguageFamily::Bash,
+                FUNCTION_DEFINITION
+            )
+            | (
+                LanguageFamily::Go,
+                FUNCTION_DECLARATION | METHOD_DECLARATION
+            )
             | (LanguageFamily::Java, METHOD_DECLARATION)
             | (
                 LanguageFamily::CSharp,
                 METHOD_DECLARATION | "constructor_declaration" | "local_function_statement"
             )
-            | (LanguageFamily::Php, FUNCTION_DEFINITION | METHOD_DECLARATION)
+            | (
+                LanguageFamily::Php,
+                FUNCTION_DEFINITION | METHOD_DECLARATION
+            )
             | (LanguageFamily::Ruby, "method" | "singleton_method")
     )
 }

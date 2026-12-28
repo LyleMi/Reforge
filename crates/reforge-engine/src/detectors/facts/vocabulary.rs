@@ -171,10 +171,9 @@ fn walk_collections(node: Node<'_>, source: &str, path: &str, out: &mut Vec<Voca
     let kind = node.kind();
     let tokens = if COLLECTION_NODE_KINDS.contains(&kind) {
         Some(extract_collection_tokens(node, source, kind))
-    } else if let Some(args_node) = collection_factory_args_node(node, source) {
-        Some(extract_collection_tokens(args_node, source, args_node.kind()))
     } else {
-        None
+        collection_factory_args_node(node, source)
+            .map(|args_node| extract_collection_tokens(args_node, source, args_node.kind()))
     };
 
     if let Some(tokens) = tokens
@@ -276,7 +275,10 @@ fn extract_element_string_literal(node: Node<'_>, source: &str) -> Option<String
 }
 
 fn pair_key_literal(node: Node<'_>, source: &str) -> Option<String> {
-    if !matches!(node.kind(), "pair" | "property" | "dict_entry" | "keyed_element") {
+    if !matches!(
+        node.kind(),
+        "pair" | "property" | "dict_entry" | "keyed_element"
+    ) {
         return None;
     }
     let key = node

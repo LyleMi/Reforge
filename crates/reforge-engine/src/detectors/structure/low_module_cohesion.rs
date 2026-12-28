@@ -26,7 +26,9 @@ pub(super) fn scan_low_module_cohesion(
 ) {
     let mut candidates = functions
         .iter()
-        .filter(|function| function.is_module_scope && !function.is_anonymous && !rebound.contains(&function.name))
+        .filter(|function| {
+            function.is_module_scope && !function.is_anonymous && !rebound.contains(&function.name)
+        })
         .collect::<Vec<_>>();
     candidates.sort_by_key(|function| (function.line, function.name.as_str()));
     if candidates.len() < options.min_module_functions {
@@ -43,13 +45,17 @@ pub(super) fn scan_low_module_cohesion(
         return;
     }
 
-    signals.detections.push(low_module_cohesion_evidence(file, options, CohesionEvidenceData {
-        candidates: &candidates,
-        indices_by_name: &indices_by_name,
-        concepts: &concepts,
-        clusters: &clusters,
-        clustered_percent,
-    }));
+    signals.detections.push(low_module_cohesion_evidence(
+        file,
+        options,
+        CohesionEvidenceData {
+            candidates: &candidates,
+            indices_by_name: &indices_by_name,
+            concepts: &concepts,
+            clusters: &clusters,
+            clustered_percent,
+        },
+    ));
 }
 
 fn index_candidate_concepts<'a>(
@@ -187,7 +193,11 @@ fn union_components(parents: &mut [usize], left: usize, right: usize) {
     let left = find_component(parents, left);
     let right = find_component(parents, right);
     if left != right {
-        let (first, second) = if left < right { (left, right) } else { (right, left) };
+        let (first, second) = if left < right {
+            (left, right)
+        } else {
+            (right, left)
+        };
         parents[second] = first;
     }
 }

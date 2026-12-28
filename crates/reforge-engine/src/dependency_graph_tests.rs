@@ -447,7 +447,10 @@ fn resolves_js_ts_multiline_imports_nodenext_extensions_and_ignores_export_const
             "project/src/index.ts",
             "import {\n  alpha,\n  beta,\n} from './utils.js';\nexport {\n  gamma,\n} from './helper.jsx';\nexport const FAKE_PATH = './nonexistent';\nexport type Name = './also-not-an-import';\n",
         ),
-        source("project/src/utils.ts", "export const alpha = 1;\nexport const beta = 2;\n"),
+        source(
+            "project/src/utils.ts",
+            "export const alpha = 1;\nexport const beta = 2;\n",
+        ),
         source("project/src/helper.tsx", "export const gamma = 3;\n"),
     ];
 

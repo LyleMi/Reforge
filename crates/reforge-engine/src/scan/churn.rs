@@ -376,10 +376,7 @@ mod tests {
             normalize_git_numstat_path("{old => new}/lib.rs"),
             "new/lib.rs"
         );
-        assert_eq!(
-            normalize_git_numstat_path("{old => }/lib.rs"),
-            "lib.rs"
-        );
+        assert_eq!(normalize_git_numstat_path("{old => }/lib.rs"), "lib.rs");
         assert_eq!(
             normalize_git_numstat_path("src/{old.rs => new.rs}"),
             "src/new.rs"

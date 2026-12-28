@@ -255,7 +255,9 @@ fn contains_positive_test_predicate(tokens: &[RustToken]) -> bool {
     let mut i = 0;
     while i < tokens.len() {
         match &tokens[i] {
-            RustToken::Ident(name) if name == "not" && tokens.get(i + 1) == Some(&RustToken::Other('(')) => {
+            RustToken::Ident(name)
+                if name == "not" && tokens.get(i + 1) == Some(&RustToken::Other('(')) =>
+            {
                 i = skip_paren_group(tokens, i + 1);
             }
             RustToken::Ident(name) if name == "test" => {

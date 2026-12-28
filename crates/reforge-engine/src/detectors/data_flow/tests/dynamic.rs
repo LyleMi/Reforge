@@ -62,7 +62,11 @@ export function viaCjsDestructured(x) { cjsSend(x); }
         ..DataFlowConfig::default()
     };
     let js_scan = scan_data_flow(Path::new(PROJECT_ROOT), &js_files, &[], &js_policy).unwrap();
-    assert_eq!(js_scan.summary.unresolved_edges, 0, "{:#?}", js_scan.summary);
+    assert_eq!(
+        js_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        js_scan.summary
+    );
     let mut js_fns = js_scan
         .detections
         .iter()
@@ -111,10 +115,18 @@ def via_alias(x):
         Path::new(PROJECT_ROOT),
         &py_files,
         &[],
-        &dynamic_policy("python", "src/transport.py", "python:src/transport.py::send"),
+        &dynamic_policy(
+            "python",
+            "src/transport.py",
+            "python:src/transport.py::send",
+        ),
     )
     .unwrap();
-    assert_eq!(py_scan.summary.unresolved_edges, 0, "{:#?}", py_scan.summary);
+    assert_eq!(
+        py_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        py_scan.summary
+    );
     assert_eq!(py_scan.detections.len(), 3);
 }
 
@@ -153,7 +165,11 @@ export class Handler {
         ),
     )
     .unwrap();
-    assert_eq!(ts_scan.summary.unresolved_edges, 0, "{:#?}", ts_scan.summary);
+    assert_eq!(
+        ts_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        ts_scan.summary
+    );
     assert!(
         ts_scan
             .detections
@@ -187,10 +203,18 @@ class Handler:
         Path::new(PROJECT_ROOT),
         &py_files,
         &[],
-        &dynamic_policy("python", "src/transport.py", "python:src/transport.py::send"),
+        &dynamic_policy(
+            "python",
+            "src/transport.py",
+            "python:src/transport.py::send",
+        ),
     )
     .unwrap();
-    assert_eq!(py_scan.summary.unresolved_edges, 0, "{:#?}", py_scan.summary);
+    assert_eq!(
+        py_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        py_scan.summary
+    );
     assert!(
         py_scan
             .detections
@@ -214,9 +238,14 @@ fn dynamic_does_not_link_unimported_functions_across_modules() {
             "function privateHelper(value) { return value; }",
         ),
     ];
-    let js_scan =
-        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &js_files, &[], &observe_config(), true)
-            .unwrap();
+    let js_scan = scan_data_flow_with_ir(
+        Path::new(PROJECT_ROOT),
+        &js_files,
+        &[],
+        &observe_config(),
+        true,
+    )
+    .unwrap();
     assert!(js_scan.summary.unresolved_edges > 0);
     assert!(
         js_scan
@@ -240,9 +269,14 @@ fn dynamic_does_not_link_unimported_functions_across_modules() {
             "def _private_helper(value):\n    return value\n",
         ),
     ];
-    let py_scan =
-        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &py_files, &[], &observe_config(), true)
-            .unwrap();
+    let py_scan = scan_data_flow_with_ir(
+        Path::new(PROJECT_ROOT),
+        &py_files,
+        &[],
+        &observe_config(),
+        true,
+    )
+    .unwrap();
     assert!(py_scan.summary.unresolved_edges > 0);
     assert!(
         py_scan
@@ -292,7 +326,11 @@ export function route(input: string) {
         ),
     )
     .unwrap();
-    assert_eq!(ts_scan.summary.unresolved_edges, 0, "{:#?}", ts_scan.summary);
+    assert_eq!(
+        ts_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        ts_scan.summary
+    );
     assert!(
         ts_scan
             .detections
@@ -333,7 +371,11 @@ export function route(input) {
         ),
     )
     .unwrap();
-    assert_eq!(js_scan.summary.unresolved_edges, 0, "{:#?}", js_scan.summary);
+    assert_eq!(
+        js_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        js_scan.summary
+    );
     assert!(
         js_scan
             .detections
@@ -366,10 +408,18 @@ def route(input: str):
         Path::new(PROJECT_ROOT),
         &py_files,
         &[],
-        &dynamic_policy("python", "src/transport.py", "python:src/transport.py::send"),
+        &dynamic_policy(
+            "python",
+            "src/transport.py",
+            "python:src/transport.py::send",
+        ),
     )
     .unwrap();
-    assert_eq!(py_scan.summary.unresolved_edges, 0, "{:#?}", py_scan.summary);
+    assert_eq!(
+        py_scan.summary.unresolved_edges, 0,
+        "{:#?}",
+        py_scan.summary
+    );
     assert!(
         py_scan
             .detections
@@ -403,9 +453,14 @@ fn dynamic_await_and_ts_type_assertions_preserve_relay_ratio() {
             "export async function e(x: string) { const consumed = x; }",
         ),
     ];
-    let ts_scan =
-        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &ts_files, &[], &observe_config(), true)
-            .unwrap();
+    let ts_scan = scan_data_flow_with_ir(
+        Path::new(PROJECT_ROOT),
+        &ts_files,
+        &[],
+        &observe_config(),
+        true,
+    )
+    .unwrap();
     let program = ts_scan.summary.program.as_ref().unwrap();
     assert!(
         program
@@ -420,9 +475,12 @@ fn dynamic_await_and_ts_type_assertions_preserve_relay_ratio() {
         .iter()
         .find(|d| d.kind == Rule::ExcessiveRelay)
         .expect("4-hop async TS relay with await/as/! must still trigger ExcessiveRelay");
-    assert!(relay.metrics.iter().any(|m| {
-        m.name == crate::model::MetricId::FlowRelayRatioPercent && m.value == 100
-    }));
+    assert!(
+        relay
+            .metrics
+            .iter()
+            .any(|m| { m.name == crate::model::MetricId::FlowRelayRatioPercent && m.value == 100 })
+    );
 
     let py_files = vec![
         parsed(
@@ -441,14 +499,16 @@ fn dynamic_await_and_ts_type_assertions_preserve_relay_ratio() {
             "/project/src/d.py",
             "from e import e\nasync def d(x):\n    return await e(x)\n",
         ),
-        parsed(
-            "/project/src/e.py",
-            "async def e(x):\n    consumed = x\n",
-        ),
+        parsed("/project/src/e.py", "async def e(x):\n    consumed = x\n"),
     ];
-    let py_scan =
-        scan_data_flow_with_ir(Path::new(PROJECT_ROOT), &py_files, &[], &observe_config(), true)
-            .unwrap();
+    let py_scan = scan_data_flow_with_ir(
+        Path::new(PROJECT_ROOT),
+        &py_files,
+        &[],
+        &observe_config(),
+        true,
+    )
+    .unwrap();
     assert!(
         py_scan
             .summary

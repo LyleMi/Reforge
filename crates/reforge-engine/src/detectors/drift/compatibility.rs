@@ -191,7 +191,8 @@ fn contains_bounded_pattern(haystack: &str, needle: &str) -> bool {
         .last()
         .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
     haystack.match_indices(needle).any(|(idx, _)| {
-        let before_ok = idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        let before_ok =
+            idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
         let after_idx = idx + needle.len();
         let after_ok = !check_end
             || after_idx >= bytes.len()

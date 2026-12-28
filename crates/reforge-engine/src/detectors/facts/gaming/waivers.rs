@@ -335,8 +335,9 @@ fn detect_hash_comment_waiver(trimmed: &str) -> Option<String> {
 
 fn check_hash_waiver_body(body: &str) -> Option<Option<String>> {
     if let Some(after) = strip_keyword_prefix(body, "noqa") {
-        let msg = (!has_noqa_code_or_reason(after))
-            .then(|| "bare `# noqa` suppression lacks a rule code or substantive reason".to_string());
+        let msg = (!has_noqa_code_or_reason(after)).then(|| {
+            "bare `# noqa` suppression lacks a rule code or substantive reason".to_string()
+        });
         return Some(msg);
     }
     if let Some(after) = strip_colon_directive(body, "type", "ignore") {
@@ -410,7 +411,10 @@ fn has_noqa_code_or_reason(after: &str) -> bool {
             .next()
             .unwrap_or("");
         if code_tok.len() >= 2
-            && code_tok.chars().next().is_some_and(|ch| ch.is_ascii_uppercase())
+            && code_tok
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_uppercase())
             && code_tok.chars().any(|ch| ch.is_ascii_digit())
         {
             return true;
@@ -456,7 +460,10 @@ fn is_specific_pylint_code(tok: &str) -> bool {
     }
     tok.contains('-')
         || (tok.len() >= 4
-            && tok.chars().next().is_some_and(|ch| ch.is_ascii_alphabetic())
+            && tok
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphabetic())
             && tok.chars().any(|ch| ch.is_ascii_digit()))
 }
 

@@ -57,7 +57,11 @@ fn detect_unused_cli_flags(facts: &WorkspaceFacts, out: &mut Vec<DetectedEvidenc
                     name: Some(flag.raw_flag.clone()),
                     entity_key: Some(entity_key),
                 }])
-                .with_symbol_subject("cli_flag", &flag.raw_flag, Some(discriminator)),
+                .with_symbol_subject(
+                    "cli_flag",
+                    &flag.raw_flag,
+                    Some(discriminator),
+                ),
             ));
         }
     }

@@ -268,17 +268,25 @@ fn human_output_renders_dynamic_schema_baseline_states_suppressions_and_capabili
         output.contains(&format!("report (schema {REPORT_SCHEMA_VERSION})")),
         "{output}"
     );
-    assert!(output.contains("baseline: unknown (scope_changed)"), "{output}");
+    assert!(
+        output.contains("baseline: unknown (scope_changed)"),
+        "{output}"
+    );
     assert!(
         output.contains(&format!("Absent (1): {absent_id}")),
         "{output}"
     );
     assert!(
-        output.contains(&format!("- {missing_unknown_id}: unknown (coverage_changed)")),
+        output.contains(&format!(
+            "- {missing_unknown_id}: unknown (coverage_changed)"
+        )),
         "{output}"
     );
     assert!(output.contains("Suppressions:"), "{output}");
-    assert!(output.contains("reforge.codebase.large_file: 2"), "{output}");
+    assert!(
+        output.contains("reforge.codebase.large_file: 2"),
+        "{output}"
+    );
     assert!(
         output.contains("unused config suppressions (1):"),
         "{output}"
@@ -440,7 +448,6 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
         .unwrap();
     assert_eq!(code_flows.len(), 1);
 }
-
 
 #[path = "tests/format_tests.rs"]
 mod format_tests;

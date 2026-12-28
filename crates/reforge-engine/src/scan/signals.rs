@@ -195,7 +195,7 @@ fn scan_similarity_signals(ctx: &mut ScanSignalContext<'_>) -> Result<usize> {
         .count())
 }
 
-pub(self) fn build_structure_options(args: &EffectiveConfig) -> StructureOptions {
+fn build_structure_options(args: &EffectiveConfig) -> StructureOptions {
     StructureOptions {
         max_function_lines: args.max_function_lines,
         max_function_complexity: args.max_function_complexity,
@@ -217,7 +217,7 @@ pub(self) fn build_structure_options(args: &EffectiveConfig) -> StructureOptions
     }
 }
 
-pub(self) fn build_drift_options(args: &EffectiveConfig) -> ConceptDriftOptions {
+fn build_drift_options(args: &EffectiveConfig) -> ConceptDriftOptions {
     ConceptDriftOptions {
         min_repeated_occurrences: args.min_repeated_literal_occurrences,
         min_data_shape_occurrences: args.min_data_clump_occurrences,
@@ -226,7 +226,7 @@ pub(self) fn build_drift_options(args: &EffectiveConfig) -> ConceptDriftOptions 
     }
 }
 
-pub(self) fn comment_hygiene_detections(sources: &[ParsedSourceFile]) -> Vec<DetectedEvidence> {
+fn comment_hygiene_detections(sources: &[ParsedSourceFile]) -> Vec<DetectedEvidence> {
     sources
         .iter()
         .filter(|source| crate::lang::comments::supported(&source.file.path))

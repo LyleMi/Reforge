@@ -239,7 +239,11 @@ class Service {
     let detections =
         scan_unused_functions(&[SourceFile::new("src/Service.cs", source)], &options())?;
     assert_eq!(detections.len(), 2, "{detections:#?}");
-    assert!(detections.iter().any(|d| d.message.contains("`DeadHelper`")));
+    assert!(
+        detections
+            .iter()
+            .any(|d| d.message.contains("`DeadHelper`"))
+    );
     assert!(
         detections.iter().any(|d| d.message.contains("`Awake`")),
         "Unity lifecycle methods must no longer be exempted: {detections:#?}"

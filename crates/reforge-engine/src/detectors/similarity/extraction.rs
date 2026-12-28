@@ -171,13 +171,11 @@ fn standard_function_category(node: Node<'_>, family: LanguageFamily) -> Option<
             METHOD_DECLARATION | "constructor_declaration" | "local_function_statement",
         )
         | (LanguageFamily::Ruby, "method" | "singleton_method") => Some(FunctionCategory::Method),
-        (LanguageFamily::Python, FUNCTION_DEFINITION) => Some(
-            if is_python_class_method(node) {
-                FunctionCategory::Method
-            } else {
-                FunctionCategory::Function
-            },
-        ),
+        (LanguageFamily::Python, FUNCTION_DEFINITION) => Some(if is_python_class_method(node) {
+            FunctionCategory::Method
+        } else {
+            FunctionCategory::Function
+        }),
         (
             LanguageFamily::JavaScriptTypeScript,
             FUNCTION_DECLARATION | GENERATOR_FUNCTION_DECLARATION,
@@ -265,11 +263,7 @@ fn normalize_tokens(
     tokens
 }
 
-fn normalize_node(
-    node: Node<'_>,
-    normalizer: &mut AlphaNormalizer<'_>,
-    tokens: &mut Vec<TokenId>,
-) {
+fn normalize_node(node: Node<'_>, normalizer: &mut AlphaNormalizer<'_>, tokens: &mut Vec<TokenId>) {
     let kind = node.kind();
 
     if is_comment_kind(kind) {
@@ -326,12 +320,10 @@ fn is_callee_identifier_node(node: Node<'_>) -> bool {
         return false;
     };
     match parent.kind() {
-        "call_expression" | "call" | "function_call_expression" | "invocation_expression" => {
-            parent
-                .child_by_field_name("function")
-                .or_else(|| parent.child_by_field_name("method"))
-                .is_some_and(|callee| callee.id() == node.id())
-        }
+        "call_expression" | "call" | "function_call_expression" | "invocation_expression" => parent
+            .child_by_field_name("function")
+            .or_else(|| parent.child_by_field_name("method"))
+            .is_some_and(|callee| callee.id() == node.id()),
         "method_invocation" | "member_call_expression" => parent
             .child_by_field_name("name")
             .is_some_and(|name| name.id() == node.id()),

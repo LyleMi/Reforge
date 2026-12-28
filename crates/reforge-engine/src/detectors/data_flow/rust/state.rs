@@ -1,7 +1,7 @@
 use crate::model::{FlowEdgeKind, FlowLocation, FlowNodeKind};
 
-use super::FunctionAnalyzer;
 use super::super::model::NodeId;
+use super::FunctionAnalyzer;
 use super::resolution::ResolveContext;
 
 impl FunctionAnalyzer<'_> {

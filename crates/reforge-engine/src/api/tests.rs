@@ -119,22 +119,21 @@ fn rule_profiles_and_wildcards_expand_cleanly_with_disable_override() {
         .iter()
         .filter(|spec| spec.analysis == ANALYSIS_CODEBASE)
         .count();
-    assert_eq!(wildcard.effective_enabled_rules().len(), expected_codebase - 1);
+    assert_eq!(
+        wildcard.effective_enabled_rules().len(),
+        expected_codebase - 1
+    );
     assert!(
         !wildcard
             .effective_enabled_rules()
             .contains("reforge.codebase.debt_marker")
     );
 
-    let dataflow_wildcard = Config::parse_toml(
-        "version = 2\n[rules]\nenable = [\"reforge.dataflow.*\"]\n",
-    )
-    .unwrap();
+    let dataflow_wildcard =
+        Config::parse_toml("version = 2\n[rules]\nenable = [\"reforge.dataflow.*\"]\n").unwrap();
     assert_eq!(dataflow_wildcard.effective_enabled_rules().len(), 3);
 
-    assert!(
-        Config::parse_toml("version = 2\n[rules]\nprofile = \"unknown\"\n").is_err()
-    );
+    assert!(Config::parse_toml("version = 2\n[rules]\nprofile = \"unknown\"\n").is_err());
     assert!(
         Config::parse_toml("version = 2\n[rules]\nenable = [\"reforge.codebase.large_*\"]\n")
             .is_err()
@@ -164,8 +163,14 @@ fn preset_defaults_and_is_test_path_api_exports_stay_monotonic() {
 #[test]
 fn metrics_output_never_changes_report_function_or_type_counts() {
     let root = TestRoot::new("metrics-parity");
-    root.write("src/lib.rs", "pub struct S { pub a: i32 }\npub fn entry() { helper(); }\nfn helper() {}\n");
-    root.write("scripts/build.sh", "#!/usr/bin/env bash\nrun() { echo ok; }\n");
+    root.write(
+        "src/lib.rs",
+        "pub struct S { pub a: i32 }\npub fn entry() { helper(); }\nfn helper() {}\n",
+    );
+    root.write(
+        "scripts/build.sh",
+        "#!/usr/bin/env bash\nrun() { echo ok; }\n",
+    );
 
     let config = Config::parse_toml(
         "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[rules]\nenable = [\"reforge.codebase.long_function\", \"reforge.dataflow.excessive_relay\"]\n",
