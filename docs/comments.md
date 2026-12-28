@@ -4,14 +4,14 @@
 
 ## Supported grammars
 
-The **12 core analyzer grammars** are compiled in by default. Build or install with `--features extended-comments` to enable the **13 additional cleanup-only grammars** (kept opt-in to keep the default `reforge` binary small and fast):
+The **13 core analyzer grammars** are compiled in by default. Build or install with `--features extended-comments` to enable the **13 additional cleanup-only grammars** (kept opt-in to keep the default `reforge` binary small and fast):
 
 | Bundle | Language | Extensions / filenames |
 | --- | --- | --- |
 | Default (core) | Rust | `.rs` |
 | Default (core) | JS / JSX / TS / TSX | `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts`, `.cts` |
 | Default (core) | Python | `.py`, `.pyi`, `.pyw` |
-| Default (core) | Go / Java / C# / Kotlin | `.go`, `.java`, `.cs`, `.csx`, `.kt`, `.kts` |
+| Default (core) | Go / Java / C# / Kotlin / Lean 4 | `.go`, `.java`, `.cs`, `.csx`, `.kt`, `.kts`, `.lean` |
 | Default (core) | PHP / Ruby | `.php`, `.phtml`, `.rb`, `.rake`, `.gemspec`, `Gemfile`, `Rakefile`, `Vagrantfile` |
 | Default (core) | Bash / PowerShell | `.sh`, `.bash`, `.ps1`, `.psm1`, `.psd1` |
 | `--features extended-comments` | C / C++ | `.c`, `.h` (C); `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`, `.hxx`, `.C`, `.H` (C++) |

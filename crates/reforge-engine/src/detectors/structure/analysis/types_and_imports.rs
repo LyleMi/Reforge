@@ -1,5 +1,6 @@
 use tree_sitter::Node;
 
+use crate::lang::lean::is_lean_type_kind;
 use crate::lang::{
     ARROW_FUNCTION, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
     GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
@@ -32,6 +33,7 @@ pub(in crate::detectors::structure) fn type_metric(
         LanguageFamily::Java
         | LanguageFamily::CSharp
         | LanguageFamily::Kotlin
+        | LanguageFamily::Lean
         | LanguageFamily::Php
         | LanguageFamily::Ruby => added_language_type_name_node(node, traversal.family),
         _ => None,
@@ -71,6 +73,7 @@ fn added_language_type_name_node<'tree>(
                 | "enum_declaration"
         ),
         LanguageFamily::Kotlin => matches!(kind, "class_declaration" | "object_declaration"),
+        LanguageFamily::Lean => is_lean_type_kind(kind),
         LanguageFamily::Php => matches!(
             kind,
             "class_declaration"
@@ -136,6 +139,7 @@ fn is_nested_type_declaration(node: Node<'_>, family: LanguageFamily) -> bool {
                 | "enum_declaration"
         ),
         LanguageFamily::Kotlin => matches!(kind, "class_declaration" | "object_declaration"),
+        LanguageFamily::Lean => is_lean_type_kind(kind),
         LanguageFamily::Php => matches!(
             kind,
             "class_declaration"
@@ -171,6 +175,7 @@ pub(in crate::detectors::structure) fn is_type_member(
         LanguageFamily::Java
         | LanguageFamily::CSharp
         | LanguageFamily::Kotlin
+        | LanguageFamily::Lean
         | LanguageFamily::Php
         | LanguageFamily::Ruby => added_language_type_member(kind, family),
         LanguageFamily::Bash | LanguageFamily::PowerShell => false,
@@ -194,6 +199,7 @@ fn added_language_type_member(kind: &str, family: LanguageFamily) -> bool {
                 | "property_declaration"
         ),
         LanguageFamily::Kotlin => matches!(kind, FUNCTION_DECLARATION | "property_declaration"),
+        LanguageFamily::Lean => matches!(kind, "field" | "ctor_alt"),
         LanguageFamily::Php => matches!(
             kind,
             METHOD_DECLARATION | "property_declaration" | "const_declaration"
@@ -234,6 +240,7 @@ pub(in crate::detectors::structure) fn count_imports(
             LanguageFamily::Java
             | LanguageFamily::CSharp
             | LanguageFamily::Kotlin
+            | LanguageFamily::Lean
             | LanguageFamily::Php
                 if added_language_import(child.kind(), family) =>
             {
@@ -288,6 +295,7 @@ fn added_language_import(kind: &str, family: LanguageFamily) -> bool {
         (LanguageFamily::Java, "import_declaration")
             | (LanguageFamily::CSharp, "using_directive")
             | (LanguageFamily::Kotlin, "import_header")
+            | (LanguageFamily::Lean, "import")
             | (LanguageFamily::Php, "namespace_use_declaration")
     )
 }

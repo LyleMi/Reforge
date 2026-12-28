@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use tree_sitter::Node;
 
+use crate::lang::lean::{is_lean_callable_kind, lean_callable_body, lean_callable_name};
 use crate::lang::{
     ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
     GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
@@ -99,6 +100,11 @@ fn extract_function_parts<'tree>(
                 child_by_kind(node, "script_block")?,
             ))
         }
+        LanguageFamily::Lean if is_lean_callable_kind(node.kind()) => Some((
+            lean_callable_name(node, source)?,
+            FunctionCategory::Function,
+            lean_callable_body(node)?,
+        )),
         family => {
             let category = standard_function_category(node, family)?;
             Some((
@@ -324,6 +330,9 @@ fn is_callee_identifier_node(node: Node<'_>) -> bool {
             .child_by_field_name("function")
             .or_else(|| parent.child_by_field_name("method"))
             .is_some_and(|callee| callee.id() == node.id()),
+        "app" => parent
+            .child_by_field_name("fn")
+            .is_some_and(|callee| callee.id() == node.id()),
         "method_invocation" | "member_call_expression" => parent
             .child_by_field_name("name")
             .is_some_and(|name| name.id() == node.id()),
@@ -334,7 +343,8 @@ fn is_callee_identifier_node(node: Node<'_>) -> bool {
         | "selector_expression"
         | "scoped_identifier"
         | "member_access_expression"
-        | "navigation_expression" => {
+        | "navigation_expression"
+        | "proj" => {
             let is_member_leaf = parent
                 .child_by_field_name("property")
                 .or_else(|| parent.child_by_field_name("field"))
@@ -360,12 +370,16 @@ fn is_comment_kind(kind: &str) -> bool {
 }
 
 fn is_string_kind(kind: &str) -> bool {
-    kind.contains("string") || matches!(kind, "raw_string_literal" | "interpreted_string_literal")
+    kind.contains("string")
+        || matches!(
+            kind,
+            "raw_string_literal" | "interpreted_string_literal" | "str_lit" | "interpolated_str"
+        )
 }
 
 fn is_number_kind(kind: &str) -> bool {
     kind.contains("number")
         || kind.contains("integer")
         || kind.contains("float")
-        || kind == "imaginary_literal"
+        || matches!(kind, "imaginary_literal" | "num_lit" | "scientific_lit")
 }

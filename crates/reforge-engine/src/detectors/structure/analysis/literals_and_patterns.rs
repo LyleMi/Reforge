@@ -38,7 +38,15 @@ pub(in crate::detectors::structure) fn is_literal_node(node: Node<'_>) -> bool {
         || kind.contains("number")
         || kind.contains("integer")
         || kind.contains("float")
-        || matches!(kind, "raw_string_literal" | "interpreted_string_literal")
+        || matches!(
+            kind,
+            "raw_string_literal"
+                | "interpreted_string_literal"
+                | "str_lit"
+                | "interpolated_str"
+                | "num_lit"
+                | "scientific_lit"
+        )
 }
 
 pub(in crate::detectors::structure) fn has_literal_ancestor(mut node: Node<'_>) -> bool {
@@ -86,6 +94,12 @@ fn is_interpolated_string(node: Node<'_>, family: LanguageFamily) -> bool {
                 "interpolated_expression" | "interpolated_identifier" | "interpolation"
             )
         }),
+        LanguageFamily::Lean => {
+            node.kind() == "interpolated_str"
+                && node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "interpolation")
+        }
         LanguageFamily::Php => {
             node.kind() == "encapsed_string"
                 && node.named_children(&mut cursor).any(|child| {
@@ -140,6 +154,7 @@ fn is_import_or_export_node(kind: &str) -> bool {
             | "export_statement"
             | "export_declaration"
             | "use_declaration"
+            | "import"
     )
 }
 
@@ -152,6 +167,8 @@ fn is_attribute_or_annotation_node(kind: &str) -> bool {
             | "annotation"
             | "marker_annotation"
             | "attribute"
+            | "attributes"
+            | "attribute_cmd"
             | "attribute_list"
     )
 }
@@ -311,8 +328,8 @@ fn is_module_specifier_literal(literal: &str) -> bool {
     let looks_relative = trimmed.starts_with("./") || trimmed.starts_with("../");
     let looks_scoped_package = trimmed.starts_with('@') && trimmed.contains('/');
     let has_source_extension = [
-        ".c", ".cc", ".cpp", ".cs", ".go", ".java", ".js", ".jsx", ".kt", ".py", ".rb", ".rs",
-        ".ts", ".tsx",
+        ".c", ".cc", ".cpp", ".cs", ".go", ".java", ".js", ".jsx", ".kt", ".lean", ".py", ".rb",
+        ".rs", ".ts", ".tsx",
     ]
     .iter()
     .any(|extension| trimmed.ends_with(extension));

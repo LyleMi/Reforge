@@ -93,7 +93,7 @@ See [docs/integrations.md](docs/integrations.md) for per-agent global and projec
 | Architecture drift | Dependency cycles/hubs, generic buckets, parallel implementations, shadowed abstractions, boundary bypasses, split resource ownership, architecture contracts & surface ratchets |
 | Agent & review guards | Config tampering (including deleted `reforge.toml` and gutted contracts), test weakening (including deleted test files, multi-line vacuous assertions, and Rust `#[cfg(test)]`), coverage regressions, line-golf/waiver/wrapper anti-gaming, ignored boundary inputs, deviant entry guards, comment hygiene |
 
-**Codebase languages:** Rust, JS/TS/TSX, Vue, Python, Go, Java, C#, Kotlin, PHP, Ruby, Bash, PowerShell (+ C/C++ dependency graph).
+**Codebase languages:** Rust, JS/TS/TSX, Vue, Python, Go, Java, C#, Kotlin, Lean 4, PHP, Ruby, Bash, PowerShell (+ C/C++ dependency graph).
 
 ```text
 Implementation duplication: 3 related items

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use tree_sitter::Node;
 
+use crate::lang::lean::is_lean_callable_kind;
 use crate::lang::{
     ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
     GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
@@ -55,6 +56,12 @@ pub(super) fn function_parts<'tree>(
             }),
             body: child_by_kind(node, "script_block")?,
         }),
+        LanguageFamily::Lean if is_lean_callable_kind(kind) => named_function_parts(
+            node,
+            source,
+            child_by_kind(node, "binders"),
+            lean_body_node(node)?,
+        ),
         family if is_standard_function_node(family, kind) => named_function_parts(
             node,
             source,
@@ -90,6 +97,14 @@ fn is_standard_function_node(family: LanguageFamily, kind: &str) -> bool {
             )
             | (LanguageFamily::Ruby, "method" | "singleton_method")
     )
+}
+
+fn lean_body_node(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.children_by_field_name(BODY_FIELD, &mut cursor)
+        .find(|child| child.is_named())
+        .or_else(|| child_by_kind(node, "where_struct"))
+        .or_else(|| child_by_kind(node, "match_alt").map(|_| node))
 }
 
 fn function_name(node: Node<'_>, source: &str) -> Option<String> {
@@ -279,18 +294,21 @@ fn is_decision_node(node: Node<'_>, traversal: StructureTraversal<'_>) -> bool {
     if kind == "list" && traversal.family == LanguageFamily::Bash {
         return direct_logical_operator(node, traversal);
     }
-    if kind != "binary_expression" && kind != "boolean_operator" {
+    if kind != "binary_expression" && kind != "boolean_operator" && kind != "binary_op" {
         return false;
     }
     direct_logical_operator(node, traversal)
 }
 
 /// Inspect ONLY the direct operator child of a `binary_expression` /
-/// `boolean_operator` node so nested `&&`/`||` inside sub-expressions or string
-/// literals are never double-counted on enclosing arithmetic/comparison nodes.
+/// `boolean_operator` / `binary_op` node so nested `&&`/`||` inside
+/// sub-expressions or string literals are never double-counted on enclosing
+/// arithmetic/comparison nodes.
 fn direct_logical_operator(node: Node<'_>, traversal: StructureTraversal<'_>) -> bool {
     let bytes = traversal.source.as_bytes();
-    if let Some(op_node) = node.child_by_field_name("operator")
+    if let Some(op_node) = node
+        .child_by_field_name("operator")
+        .or_else(|| node.child_by_field_name("op"))
         && let Ok(text) = op_node.utf8_text(bytes)
     {
         return is_logical_operator_token(text.trim(), traversal.family);
@@ -314,6 +332,7 @@ fn is_logical_operator_token(op: &str, family: LanguageFamily) -> bool {
             family,
             LanguageFamily::Python | LanguageFamily::Ruby | LanguageFamily::Php
         ),
+        "∧" | "∨" | "/\\" | "\\/" => family == LanguageFamily::Lean,
         _ if family == LanguageFamily::PowerShell => {
             op.eq_ignore_ascii_case("-and") || op.eq_ignore_ascii_case("-or")
         }
@@ -350,13 +369,20 @@ fn is_branch_decision_kind(kind: &str) -> bool {
             | "when"
             | "rescue"
             | "case_statement"
+            | "if_then_else"
+            | "match"
+            | "for_loop"
+            | "do_try"
+            | "by_cases"
+            | "induction"
+            | "tactic_case"
     )
 }
 
 /// Only count structural nesting containers — never child branch clauses
 /// (`catch_clause`/`except_clause` inside `try_statement`, `case_clause`/
 /// `case_item`/`when` inside `switch`/`case`, `elif_clause` inside `if_statement`,
-/// or `else if` chains whose parent is `else_clause`).
+/// or `else if` chains whose parent is `else_clause` or Lean `if_then_else` `else` field).
 fn is_nesting_node(node: Node<'_>) -> bool {
     if !node.is_named() {
         return false;
@@ -366,6 +392,16 @@ fn is_nesting_node(node: Node<'_>) -> bool {
         && node
             .parent()
             .is_some_and(|parent| parent.kind() == "else_clause")
+    {
+        return false;
+    }
+    if kind == "if_then_else"
+        && node.parent().is_some_and(|parent| {
+            parent.kind() == "if_then_else"
+                && parent
+                    .child_by_field_name("else")
+                    .is_some_and(|else_branch| else_branch.id() == node.id())
+        })
     {
         return false;
     }
@@ -389,5 +425,10 @@ fn is_nesting_node(node: Node<'_>) -> bool {
             | "while"
             | "case"
             | "case_statement"
+            | "if_then_else"
+            | "match"
+            | "for_loop"
+            | "do_try"
+            | "induction"
     )
 }

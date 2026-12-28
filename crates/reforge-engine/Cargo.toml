@@ -60,6 +60,7 @@ tree-sitter-go.workspace = true
 tree-sitter-java.workspace = true
 tree-sitter-javascript.workspace = true
 tree-sitter-kotlin-ng.workspace = true
+tree-sitter-lean.workspace = true
 tree-sitter-php.workspace = true
 tree-sitter-powershell.workspace = true
 tree-sitter-python.workspace = true

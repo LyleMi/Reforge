@@ -52,6 +52,11 @@ fn core_languages_remove_comments_and_preserve_literal_delimiters() {
         ),
         ("a.kt", "// remove\nval x = \"// literal\"\n", "// literal"),
         (
+            "a.lean",
+            "-- remove\ndef x := \"-- literal\"\n",
+            "-- literal",
+        ),
+        (
             "a.php",
             "<?php\n# remove\n$x = '// literal';\n",
             "// literal",
@@ -115,6 +120,7 @@ fn recognizes_block_bodies_and_exact_selectors_across_languages() {
     let cases: &[(&str, &str)] = &[
         ("a.rb", "=begin\nremove\n=end\nx = 1\n"),
         ("a.ps1", "<# remove #>\n$x = 1\n"),
+        ("a.lean", "/- remove -/\ndef x := 1\n"),
         #[cfg(feature = "extended-comments")]
         ("a.lua", "--[==[remove]==]\nx = 1\n"),
         #[cfg(feature = "extended-comments")]
@@ -259,4 +265,38 @@ fn removes_comment_only_files_across_grammars() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn lean_doc_comments_are_protected_while_plain_comments_clean() {
+    let workspace = TestWorkspace::new();
+    workspace.write(
+        "Demo.lean",
+        "/-! Module doc -/\n/-- Function doc -/\n-- remove\ndef add (a b : Nat) : Nat := a + b\n",
+    );
+    let inventory = workspace.pick();
+    assert!(inventory.skipped.is_empty(), "{:?}", inventory.skipped);
+    assert_eq!(inventory.comments.len(), 3, "{:?}", inventory.comments);
+    assert_eq!(inventory.comments[0].kind, CommentKind::Documentation);
+    assert!(inventory.comments[0].protected);
+    assert_eq!(inventory.comments[1].kind, CommentKind::Documentation);
+    assert!(inventory.comments[1].protected);
+    assert_eq!(inventory.comments[2].kind, CommentKind::Line);
+    assert!(!inventory.comments[2].protected);
+
+    let plan = prepare(
+        &workspace.0,
+        &Config::defaults(),
+        &Selection {
+            text: vec!["remove".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.selected_comments, 1);
+    apply(&plan).unwrap();
+    let cleaned = fs::read_to_string(workspace.0.join("Demo.lean")).unwrap();
+    assert!(cleaned.contains("/-! Module doc -/"), "{cleaned}");
+    assert!(cleaned.contains("/-- Function doc -/"), "{cleaned}");
+    assert!(!cleaned.contains("-- remove"), "{cleaned}");
 }

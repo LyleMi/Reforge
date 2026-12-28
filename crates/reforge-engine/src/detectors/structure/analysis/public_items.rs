@@ -1,5 +1,6 @@
 use tree_sitter::Node;
 
+use crate::lang::lean::lean_public_declaration;
 use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, LanguageFamily, METHOD_DECLARATION,
     child_by_kind,
@@ -49,6 +50,7 @@ fn count_public_items_in_scope(scope: Node<'_>, traversal: StructureTraversal<'_
             LanguageFamily::Java
             | LanguageFamily::CSharp
             | LanguageFamily::Kotlin
+            | LanguageFamily::Lean
             | LanguageFamily::Php
             | LanguageFamily::Ruby
                 if added_language_public_item(child, traversal) =>
@@ -120,6 +122,7 @@ fn added_language_public_item(node: Node<'_>, traversal: StructureTraversal<'_>)
             has_public_modifier(node, traversal.source)
         }
         LanguageFamily::Kotlin => kotlin_public_item(node, traversal.source),
+        LanguageFamily::Lean => lean_public_declaration(node, traversal.source),
         LanguageFamily::Php => php_public_item(node, traversal.source),
         LanguageFamily::Ruby => ruby_public_item(node),
         _ => false,

@@ -46,7 +46,12 @@ pub(crate) fn extract_file_gaming(ctx: &FileContext<'_>, out: &mut Vec<GamingFin
     let family = adapter_for_path(&ctx.source.path).map(|adapter| adapter.family);
     if matches!(
         family,
-        None | Some(LanguageFamily::Ruby | LanguageFamily::Bash | LanguageFamily::PowerShell)
+        None | Some(
+            LanguageFamily::Ruby
+                | LanguageFamily::Bash
+                | LanguageFamily::PowerShell
+                | LanguageFamily::Lean
+        )
     ) {
         return;
     }
@@ -88,7 +93,10 @@ fn scan_gaming_line(
 fn detect_line_golf_for_family(lang: LanguageFamily, path: &str, trimmed: &str) -> Option<String> {
     match lang {
         LanguageFamily::Python => detect_python_line_golf(trimmed),
-        LanguageFamily::Ruby | LanguageFamily::Bash | LanguageFamily::PowerShell => None,
+        LanguageFamily::Ruby
+        | LanguageFamily::Bash
+        | LanguageFamily::PowerShell
+        | LanguageFamily::Lean => None,
         other => multi_lang::detect_code_line_golf(other, path, trimmed),
     }
 }

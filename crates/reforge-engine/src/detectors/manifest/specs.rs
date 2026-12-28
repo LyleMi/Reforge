@@ -2,7 +2,7 @@ use reforge_schema::{ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW};
 
 use super::RuleSpecSeed;
 use super::descriptions::rule_description;
-use crate::lang::{JAVASCRIPT_LANGUAGE, PYTHON_LANGUAGE, TYPESCRIPT_LANGUAGE};
+use crate::lang::{JAVASCRIPT_LANGUAGE, LEAN_LANGUAGE, PYTHON_LANGUAGE, TYPESCRIPT_LANGUAGE};
 use crate::model::{
     IssueFamily as F, MetricId as M, ObservationSource as O, Rule as K, RuleMaturity,
     SubjectKind as S,
@@ -18,12 +18,27 @@ const ALL_PARSED: &[&str] = &[
     "java",
     "csharp",
     "kotlin",
+    LEAN_LANGUAGE,
     "php",
     "ruby",
     "bash",
     "powershell",
 ];
 const TYPED_PARSED: &[&str] = &[
+    "rust",
+    JAVASCRIPT_LANGUAGE,
+    TYPESCRIPT_LANGUAGE,
+    "tsx",
+    PYTHON_LANGUAGE,
+    "go",
+    "java",
+    "csharp",
+    "kotlin",
+    LEAN_LANGUAGE,
+    "php",
+    "ruby",
+];
+const TEST_RISK_LANGS: &[&str] = &[
     "rust",
     JAVASCRIPT_LANGUAGE,
     TYPESCRIPT_LANGUAGE,
@@ -46,6 +61,7 @@ const IMPORT_PARSED: &[&str] = &[
     "java",
     "csharp",
     "kotlin",
+    LEAN_LANGUAGE,
     "php",
     "ruby",
 ];
@@ -65,6 +81,7 @@ const UNUSED: &[&str] = &[
     PYTHON_LANGUAGE,
     "go",
     "csharp",
+    LEAN_LANGUAGE,
 ];
 const GRAPH: &[&str] = &[
     "rust",
@@ -76,6 +93,7 @@ const GRAPH: &[&str] = &[
     "c",
     "cpp",
     "csharp",
+    LEAN_LANGUAGE,
 ];
 const FLOW: &[&str] = &[
     "rust",
@@ -317,7 +335,7 @@ pub(super) const RULE_SPEC_SEEDS: &[RuleSpecSeed] = &[
         K::HappyPathOnlyTests,
         ANALYSIS_CODEBASE,
         (F::TestCoverage, S::Group),
-        (TYPED_PARSED, &[M::GroupSize]),
+        (TEST_RISK_LANGS, &[M::GroupSize]),
     ),
     seed(
         K::FileNamingDrift,

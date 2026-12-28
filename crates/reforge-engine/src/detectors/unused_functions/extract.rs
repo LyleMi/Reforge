@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use tree_sitter::Node;
 
+use crate::lang::lean::{lean_declaration_has_attributes, lean_declaration_has_modifier};
 use crate::lang::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, GENERATOR_FUNCTION_DECLARATION,
     IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION, NAME_FIELD, has_ancestor_kind,
@@ -52,6 +53,20 @@ pub(super) fn collect_unused_function_inputs(
         }
     }
     if let Some(name) = reference_identifier_text(node, context) {
+        if context.family == LanguageFamily::Lean
+            && let Some((_, tail)) = name.rsplit_once('.')
+            && is_reference_name(tail)
+        {
+            references
+                .entry(context.family)
+                .or_default()
+                .entry(tail.to_string())
+                .or_default()
+                .push(IdentifierReference {
+                    file_index: context.file_index,
+                    byte: node.start_byte(),
+                });
+        }
         references
             .entry(context.family)
             .or_default()
@@ -161,6 +176,21 @@ fn is_definition_name_site(node: Node<'_>, parent: Node<'_>) -> bool {
             | "type_spec"
             | "field_declaration"
             | "property_declaration"
+            | "def"
+            | "theorem"
+            | "abbrev"
+            | "opaque"
+            | "instance"
+            | "where_aux_def"
+            | "structure"
+            | "inductive"
+            | "field"
+            | "ctor"
+            | "ctor_alt"
+            | "import"
+            | "namespace"
+            | "section"
+            | "end"
     ) && parent
         .child_by_field_name(NAME_FIELD)
         .is_some_and(|n| n.id() == node.id())
@@ -256,6 +286,22 @@ fn is_binding_declaration_site(node: Node<'_>, parent: Node<'_>, family: Languag
                     .child_by_field_name(NAME_FIELD)
                     .is_some_and(|n| n.id() == node.id())
         }
+        LanguageFamily::Lean => {
+            matches!(pk, "binders" | "tuple_binder" | "anon_ctor_binder")
+                || (matches!(
+                    pk,
+                    "explicit_binder"
+                        | "implicit_binder"
+                        | "strict_implicit_binder"
+                        | "instance_binder"
+                        | "let"
+                        | "have"
+                        | "for_loop"
+                        | "block_assign"
+                ) && parent
+                    .child_by_field_name(NAME_FIELD)
+                    .is_some_and(|n| n.id() == node.id()))
+        }
         _ => false,
     }
 }
@@ -263,7 +309,7 @@ fn is_binding_declaration_site(node: Node<'_>, parent: Node<'_>, family: Languag
 fn is_reference_name(name: &str) -> bool {
     name.chars()
         .next()
-        .is_some_and(|character| character == '_' || character.is_ascii_alphabetic())
+        .is_some_and(|character| character == '_' || character.is_alphabetic())
 }
 
 fn function_definition(
@@ -322,6 +368,13 @@ fn candidate_name_node<'tree>(
         LanguageFamily::CSharp
             if node.kind() == METHOD_DECLARATION
                 && is_csharp_explicit_private_method(node, context.source) =>
+        {
+            node.child_by_field_name(NAME_FIELD)
+        }
+        LanguageFamily::Lean
+            if matches!(node.kind(), "def" | "abbrev")
+                && lean_declaration_has_modifier(node, context.source, "private")
+                && !lean_declaration_has_attributes(node) =>
         {
             node.child_by_field_name(NAME_FIELD)
         }
@@ -384,6 +437,7 @@ fn is_public_or_exported_function(
             .next()
             .is_some_and(|character| character.is_uppercase()),
         LanguageFamily::CSharp => false,
+        LanguageFamily::Lean => !lean_declaration_has_modifier(node, context.source, "private"),
         LanguageFamily::Java
         | LanguageFamily::Kotlin
         | LanguageFamily::Php

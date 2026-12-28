@@ -292,6 +292,7 @@ pub(crate) fn strip_code_line_literals_and_comments_for_family(
 ) -> String {
     let chars = line.chars().collect::<Vec<_>>();
     let hash_comments = has_hash_comments(family);
+    let dash_comments = family == Some(LanguageFamily::Lean);
     let mut out = String::with_capacity(line.len());
     let mut quote: Option<char> = None;
     let mut i = 0;
@@ -300,10 +301,15 @@ pub(crate) fn strip_code_line_literals_and_comments_for_family(
             i += consume_quoted_chars(&chars, i, active, &mut quote, &mut out);
             continue;
         }
-        if is_line_comment_start(&chars, i, hash_comments) {
+        if is_line_comment_start(&chars, i, hash_comments)
+            || (dash_comments && chars[i] == '-' && chars.get(i + 1) == Some(&'-'))
+        {
             break;
         }
-        if is_quote_char(chars[i]) && !is_rust_lifetime_marker(chars[i], family, &chars, i) {
+        if is_quote_char(chars[i])
+            && !is_rust_lifetime_marker(chars[i], family, &chars, i)
+            && !is_lean_non_quote(chars[i], family, &chars, i)
+        {
             quote = Some(chars[i]);
             out.push(' ');
         } else {
@@ -365,6 +371,33 @@ fn is_rust_lifetime_marker(
     index: usize,
 ) -> bool {
     ch == '\'' && family == Some(LanguageFamily::Rust) && rust_lifetime_at(chars, index)
+}
+
+fn is_lean_non_quote(
+    ch: char,
+    family: Option<LanguageFamily>,
+    chars: &[char],
+    index: usize,
+) -> bool {
+    if family != Some(LanguageFamily::Lean) {
+        return false;
+    }
+    if ch == '`' {
+        return true;
+    }
+    if ch != '\'' {
+        return false;
+    }
+    let preceded_by_ident =
+        index > 0 && (chars[index - 1].is_alphanumeric() || matches!(chars[index - 1], '_' | '\''));
+    if preceded_by_ident {
+        return true;
+    }
+    let mut probe = index + 1;
+    if chars.get(probe) == Some(&'\\') {
+        probe += 1;
+    }
+    !(chars.get(probe).is_some_and(|&c| c != '\'') && chars.get(probe + 1) == Some(&'\''))
 }
 
 fn rust_lifetime_at(chars: &[char], index: usize) -> bool {

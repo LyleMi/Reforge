@@ -250,6 +250,7 @@ fn strip_env_trailing_comment(line: &str, family: Option<LanguageFamily>) -> &st
                 | LanguageFamily::Php
         )
     );
+    let dash_comments = family == Some(LanguageFamily::Lean);
     let bytes = line.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0;
@@ -262,6 +263,7 @@ fn strip_env_trailing_comment(line: &str, family: Option<LanguageFamily>) -> &st
             }
             Some(q) if b == q => quote = None,
             None if (hash_comments && b == b'#')
+                || (dash_comments && b == b'-' && bytes.get(i + 1) == Some(&b'-'))
                 || (b == b'/' && bytes.get(i + 1) == Some(&b'/')) =>
             {
                 return &line[..i];

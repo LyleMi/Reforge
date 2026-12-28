@@ -169,6 +169,37 @@ fn detector_language_and_metric_contracts_match_implementations() {
 }
 
 #[test]
+fn lean_language_capabilities_match_implementations() {
+    for kind in [
+        Rule::LongFunction,
+        Rule::LargeType,
+        Rule::LargePublicSurface,
+        Rule::ImportHeavyFile,
+        Rule::UnusedFunction,
+        Rule::DependencyCycle,
+        Rule::DependencyHub,
+        Rule::SimilarFunctions,
+        Rule::ArchitectureContract,
+    ] {
+        assert!(
+            rule_spec(kind).language_capabilities.contains_key("lean"),
+            "lean should be enabled for {kind:?}"
+        );
+    }
+    for kind in [
+        Rule::AntiGaming,
+        Rule::HappyPathOnlyTests,
+        Rule::RepeatedErrorPattern,
+        Rule::ExcessiveRelay,
+    ] {
+        assert!(
+            !rule_spec(kind).language_capabilities.contains_key("lean"),
+            "lean should not claim unsupported {kind:?}"
+        );
+    }
+}
+
+#[test]
 fn deterministic_core_rules_are_stable_and_heuristics_remain_preview() {
     let expected_stable = std::collections::BTreeSet::from([
         Rule::LargeFile,

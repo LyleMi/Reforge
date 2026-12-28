@@ -434,3 +434,84 @@ def b(user):
     );
     Ok(())
 }
+
+#[test]
+fn collects_lean_structure_metrics_types_public_items_imports_and_parameters() {
+    let source = r#"import Init
+import MyPkg.Alpha
+import MyPkg.Beta
+
+structure Config where
+  host : String
+  port : Nat
+  retries : Nat
+
+inductive Mode where
+  | fast
+  | safe
+  | strict
+
+private def internalHelper {α : Type} [Add α] (a b : α) : α :=
+  a + b
+
+def evaluate {α : Type} [Add α] (a b c d : Nat) : Nat :=
+  if a > 0 && b > 0 then
+    match c with
+    | 0 => d
+    | n + 1 =>
+      if n > 2 then
+        a + b
+      else if n > 1 then
+        b + d
+      else
+        a + d
+  else
+    0
+
+theorem evaluate_zero : evaluate 0 0 0 0 = 0 := by
+  simp [evaluate]
+"#;
+
+    let files = vec![SourceFile::new("MyPkg/Core.lean", source)];
+    let parsed = parse_source_files(&files).unwrap();
+    let metrics = collect_raw_structure_metrics(&parsed);
+    assert_eq!(metrics.len(), 1);
+    let file = &metrics[0];
+
+    assert_eq!(file.imports, 3);
+    assert_eq!(file.public_items, 4);
+    assert_eq!(file.types.len(), 2);
+    assert_eq!(
+        file.types
+            .iter()
+            .find(|t| t.name == "Config")
+            .unwrap()
+            .member_count,
+        3
+    );
+    assert_eq!(
+        file.types
+            .iter()
+            .find(|t| t.name == "Mode")
+            .unwrap()
+            .member_count,
+        3
+    );
+
+    let helper = file
+        .functions
+        .iter()
+        .find(|f| f.name == "internalHelper")
+        .unwrap();
+    assert_eq!(helper.parameter_count, 2);
+
+    let eval = file
+        .functions
+        .iter()
+        .find(|f| f.name == "evaluate")
+        .unwrap();
+    assert_eq!(eval.parameter_count, 4);
+    assert!(eval.complexity >= 5, "{eval:?}");
+    assert_eq!(eval.nesting_depth, 3, "{eval:?}");
+    assert!(file.functions.iter().any(|f| f.name == "evaluate_zero"));
+}

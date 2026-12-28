@@ -64,6 +64,7 @@ const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     ".nuxt",
     ".svelte-kit",
     ".vite",
+    ".lake",
     "Library",
     "Temp",
     "Logs",

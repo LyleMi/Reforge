@@ -62,9 +62,10 @@ pub(crate) fn comments_from_tree(
 
 fn raw_comment(node: Node<'_>, path: &str, source: &str, source_hash: &str) -> Comment {
     let text = &source[node.byte_range()];
-    let kind = if ["///", "//!", "/**", "/*!"]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
+    let kind = if matches!(node.kind(), "doc_comment" | "module_doc_comment")
+        || ["///", "//!", "/**", "/*!", "/--", "/-!"]
+            .iter()
+            .any(|prefix| text.starts_with(prefix))
     {
         CommentKind::Documentation
     } else if !is_block(text) {
@@ -154,6 +155,8 @@ fn is_comment(node: Node<'_>) -> bool {
         "comment"
             | "line_comment"
             | "block_comment"
+            | "doc_comment"
+            | "module_doc_comment"
             | "multiline_comment"
             | "documentation_block_comment"
             | "html_comment"
@@ -190,7 +193,13 @@ fn collect<'a>(node: Node<'a>, result: &mut Vec<Node<'a>>) {
 fn symbol(node: Node<'_>, source: &str) -> Option<String> {
     let mut current = node.parent();
     while let Some(parent) = current {
-        if parent.kind().contains("function") || parent.kind().contains("method") {
+        if parent.kind().contains("function")
+            || parent.kind().contains("method")
+            || matches!(
+                parent.kind(),
+                "def" | "theorem" | "abbrev" | "opaque" | "instance" | "structure" | "inductive"
+            )
+        {
             if let Some(name) = parent.child_by_field_name("name") {
                 return Some(source[name.byte_range()].into());
             }
@@ -203,13 +212,24 @@ fn symbol(node: Node<'_>, source: &str) -> Option<String> {
     let mut sibling = node.next_named_sibling();
     while let Some(next) = sibling {
         if !is_comment(next) {
-            return next
-                .child_by_field_name("name")
-                .map(|name| source[name.byte_range()].into());
+            return sibling_symbol_name(next, source);
         }
         sibling = next.next_named_sibling();
     }
     None
+}
+
+fn sibling_symbol_name(node: Node<'_>, source: &str) -> Option<String> {
+    if let Some(name) = node.child_by_field_name("name") {
+        return Some(source[name.byte_range()].into());
+    }
+    if node.kind() != "declaration" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find_map(|child| child.child_by_field_name("name"))
+        .map(|name| source[name.byte_range()].into())
 }
 
 fn block_body(text: &str) -> Option<&str> {
@@ -218,6 +238,9 @@ fn block_body(text: &str) -> Option<&str> {
         ("<#", "#>"),
         ("<!--", "-->"),
         ("=begin", "=end"),
+        ("/--", "-/"),
+        ("/-!", "-/"),
+        ("/-", "-/"),
     ] {
         if let Some(body) = text.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
             return Some(body);

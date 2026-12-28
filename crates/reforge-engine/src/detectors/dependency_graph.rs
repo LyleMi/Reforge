@@ -14,6 +14,7 @@ mod algorithms;
 mod resolution;
 mod resolution_csharp;
 mod resolution_js_py;
+mod resolution_lean;
 mod resolution_rust;
 
 use algorithms::*;
@@ -216,7 +217,11 @@ fn is_module_root_node(node: &GraphNode) -> bool {
     if is_rust_composition_root(&node.path) {
         return true;
     }
-    if let Some(stem) = node.path.strip_suffix(".rs") {
+    if let Some(stem) = node
+        .path
+        .strip_suffix(".rs")
+        .or_else(|| node.path.strip_suffix(".lean"))
+    {
         let child_prefix = format!("{stem}/");
         return node
             .edges

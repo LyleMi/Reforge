@@ -27,6 +27,7 @@ pub(super) fn parameter_names(
         ),
         LanguageFamily::CSharp => field_named_parameter_names(parameters, source, &["parameter"]),
         LanguageFamily::Kotlin => field_named_parameter_names(parameters, source, &["parameter"]),
+        LanguageFamily::Lean => lean_parameter_names(parameters, source),
         LanguageFamily::Php => field_named_parameter_names(
             parameters,
             source,
@@ -36,6 +37,40 @@ pub(super) fn parameter_names(
         LanguageFamily::Bash => Vec::new(),
         LanguageFamily::PowerShell => powershell_parameter_names(parameters, source),
     }
+}
+
+fn lean_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cursor = parameters.walk();
+    for binder in parameters.named_children(&mut cursor) {
+        match binder.kind() {
+            // Skip implicit type variables `{α}` / `⦃α⦄` and typeclass constraints `[Add α]`
+            // so polymorphic Lean signatures do not trigger false `many_parameters` findings.
+            "implicit_binder" | "strict_implicit_binder" | "instance_binder" => {}
+            "explicit_binder" => {
+                let mut binder_cursor = binder.walk();
+                let mut found = false;
+                for name in binder.children_by_field_name(NAME_FIELD, &mut binder_cursor) {
+                    let before = names.len();
+                    collect_parameter_name(name, source, &mut names);
+                    found |= names.len() > before;
+                }
+                if !found {
+                    names.push("value".to_string());
+                }
+            }
+            IDENTIFIER_KIND => collect_parameter_name(binder, source, &mut names),
+            "tuple_binder" | "anon_ctor_binder" => {
+                let before = names.len();
+                collect_parameter_name(binder, source, &mut names);
+                if names.len() == before {
+                    names.push("value".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 fn powershell_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {

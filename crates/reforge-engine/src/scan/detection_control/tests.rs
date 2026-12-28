@@ -35,18 +35,28 @@ fn reads_in_memory_sources_ignores_strings_and_matches_comments() {
             "src/python.py",
             "s = '# reforge:ignore-file'\n# reforge:ignore-next-line large_file\nx = 1\n",
         ),
+        SourceFile::new(
+            "src/LeanInline.lean",
+            "def x' := `Nat.add -- reforge:ignore large_file\n",
+        ),
+        SourceFile::new(
+            "src/LeanBlock.lean",
+            "/- reforge:ignore-file large_file -/\ndef ok := 1\n",
+        ),
     ];
 
     let mut detections = vec![
         large_file_detection("src/string_only.rs", 1),
         large_file_detection("src/commented.rs", 1),
         large_file_detection("src/python.py", 3),
+        large_file_detection("src/LeanInline.lean", 1),
+        large_file_detection("src/LeanBlock.lean", 1),
     ];
 
     let telemetry =
         apply_detection_controls(&mut detections, &sources, Path::new("/nonexistent"), &[])
             .unwrap();
-    assert_eq!(telemetry.suppression_summary.suppressed_count, 2);
+    assert_eq!(telemetry.suppression_summary.suppressed_count, 4);
     assert_eq!(detections.len(), 1);
     assert_eq!(detections[0].path, "src/string_only.rs");
 }

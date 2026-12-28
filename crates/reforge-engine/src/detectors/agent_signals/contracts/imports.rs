@@ -50,9 +50,17 @@ pub(super) fn is_comment_line(
     if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
         return true;
     }
+    if family == Some(LanguageFamily::Lean)
+        && (trimmed.starts_with("--") || trimmed.starts_with("/-"))
+    {
+        return true;
+    }
     if trimmed.starts_with('#') {
         return !(is_c_like
-            || matches!(family, Some(LanguageFamily::Rust | LanguageFamily::CSharp)));
+            || matches!(
+                family,
+                Some(LanguageFamily::Rust | LanguageFamily::CSharp | LanguageFamily::Lean)
+            ));
     }
     false
 }
@@ -123,6 +131,7 @@ fn try_parse_language_import(
         Some(LanguageFamily::Rust) => try_parse_rust_import(acc),
         Some(LanguageFamily::CSharp) => try_parse_csharp_using(acc),
         Some(LanguageFamily::Python) => try_parse_python_import(acc),
+        Some(LanguageFamily::Lean) => try_parse_lean_import(acc),
         None | Some(LanguageFamily::JavaScriptTypeScript) => try_parse_js_multiline_import(acc),
         _ => None,
     }
@@ -216,6 +225,27 @@ fn try_parse_python_import(acc: &mut ImportAcc<'_>) -> Option<usize> {
     }
     acc.stmts
         .push((line_no, strip_import_comment(acc.trimmed, true)));
+    acc.import_lines.insert(line_no);
+    Some(acc.idx + 1)
+}
+
+fn try_parse_lean_import(acc: &mut ImportAcc<'_>) -> Option<usize> {
+    let rest = acc
+        .trimmed
+        .strip_prefix("public ")
+        .unwrap_or(acc.trimmed)
+        .trim_start();
+    let rest = rest.strip_prefix("meta ").unwrap_or(rest).trim_start();
+    if !rest.starts_with("import ") {
+        return None;
+    }
+    let line_no = acc.idx + 1;
+    let stripped = acc
+        .trimmed
+        .split_once("--")
+        .map_or(acc.trimmed, |(before, _)| before)
+        .trim();
+    acc.stmts.push((line_no, stripped.to_string()));
     acc.import_lines.insert(line_no);
     Some(acc.idx + 1)
 }

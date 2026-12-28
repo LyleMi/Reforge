@@ -288,3 +288,37 @@ class Runner:
     assert!(py_detections[0].message.contains("`_orphan`"));
     Ok(())
 }
+
+#[test]
+fn detects_only_unreferenced_private_lean_helpers() -> Result<()> {
+    let source = r#"namespace MyPkg
+
+private def unusedHelper (x : Nat) : Nat :=
+  x + 1
+
+private def usedDirectly (x : Nat) : Nat :=
+  x + 2
+
+private def usedQualified (x : Nat) : Nat :=
+  x + 3
+
+@[simp]
+private def attrTagged (x : Nat) : Nat :=
+  x + 4
+
+def publicEntry (n : Nat) : Nat :=
+  usedDirectly n + MyPkg.usedQualified n
+
+end MyPkg
+"#;
+    let detections =
+        scan_unused_functions(&[SourceFile::new("MyPkg/Helpers.lean", source)], &options())?;
+    assert_eq!(detections.len(), 1, "{detections:?}");
+    assert_eq!(detections[0].kind, Rule::UnusedFunction);
+    assert!(
+        detections[0].message.contains("unusedHelper"),
+        "{:?}",
+        detections[0]
+    );
+    Ok(())
+}

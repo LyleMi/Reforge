@@ -1,6 +1,9 @@
 use tree_sitter::Node;
 
 use crate::index::ParsedSourceFile;
+use crate::lang::lean::{
+    is_lean_callable_kind, is_lean_type_kind, lean_callable_body, lean_callable_name,
+};
 use crate::lang::{
     ARROW_FUNCTION, BODY_FIELD, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
     GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND, LanguageFamily, METHOD_DECLARATION,
@@ -105,6 +108,10 @@ impl OutlineCollector<'_> {
                     .ok()
                     .map(str::to_string)
             }
+            LanguageFamily::Lean if is_lean_callable_kind(kind) => {
+                lean_callable_body(node)?;
+                lean_callable_name(node, self.source)
+            }
             _ if is_standard_function_node(self.family, kind) => {
                 node.child_by_field_name(BODY_FIELD)?;
                 node.child_by_field_name(NAME_FIELD)?
@@ -147,6 +154,7 @@ impl OutlineCollector<'_> {
                     | ENUM_DECLARATION
             ),
             LanguageFamily::Kotlin => matches!(kind, CLASS_DECLARATION | "object_declaration"),
+            LanguageFamily::Lean => is_lean_type_kind(kind),
             LanguageFamily::Php => matches!(
                 kind,
                 CLASS_DECLARATION | INTERFACE_DECLARATION | "trait_declaration" | ENUM_DECLARATION

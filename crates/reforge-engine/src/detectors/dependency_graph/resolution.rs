@@ -11,6 +11,7 @@ use super::resolution_js_py::{
     python_import_statements, python_local_search_roots, resolve_ts_nodenext_extension,
     ruby_import_specifier,
 };
+use super::resolution_lean::resolve_lean_dependencies;
 use super::resolution_rust::{
     RustModuleSpecifier, rust_crate_root, rust_include_specifiers, rust_module_contexts,
     rust_module_directory, rust_module_specifiers, rust_use_paths,
@@ -71,6 +72,14 @@ fn add_source_dependencies(
         }
         Language::Python => add_python_dependencies(source, ctx.root, ctx.index, graph),
         Language::JavaScript => add_javascript_dependencies(source, ctx.index, graph),
+        Language::Lean => {
+            for target in
+                resolve_lean_dependencies(source, ctx.root, ctx.index, normalize_index_path)
+            {
+                graph.add_edge(source.display_path.clone(), target);
+            }
+            0
+        }
         Language::Ruby | Language::CLike => {
             add_line_import_dependencies(source, ctx, language, graph)
         }
@@ -262,7 +271,7 @@ fn is_local_specifier(specifier: &str, language: Language) -> bool {
     match language {
         Language::JavaScript | Language::Python => specifier.starts_with('.'),
         Language::Ruby | Language::Rust | Language::CLike => true,
-        Language::CSharp | Language::Other => false,
+        Language::CSharp | Language::Lean | Language::Other => false,
     }
 }
 
@@ -286,6 +295,7 @@ enum Language {
     Ruby,
     CLike,
     CSharp,
+    Lean,
     Other,
 }
 
@@ -300,6 +310,7 @@ impl Language {
             Some("rb") => Self::Ruby,
             Some("c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx") => Self::CLike,
             Some("cs" | "csx") => Self::CSharp,
+            Some("lean") => Self::Lean,
             _ => Self::Other,
         }
     }
@@ -557,6 +568,7 @@ fn language_extensions(language: Language) -> &'static [&'static str] {
         Language::Ruby => &["rb"],
         Language::CLike => &["c", "h", "cc", "cpp", "cxx", "hh", "hpp", "hxx"],
         Language::CSharp => &["cs", "csx"],
+        Language::Lean => &["lean"],
         Language::Other => &[],
     }
 }

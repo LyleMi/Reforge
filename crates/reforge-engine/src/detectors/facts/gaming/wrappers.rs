@@ -45,7 +45,10 @@ pub(crate) fn extract_trivial_wrappers(
         if is_test_path(&parsed.file.path)
             || matches!(
                 parsed.family,
-                LanguageFamily::Ruby | LanguageFamily::Bash | LanguageFamily::PowerShell
+                LanguageFamily::Ruby
+                    | LanguageFamily::Bash
+                    | LanguageFamily::PowerShell
+                    | LanguageFamily::Lean
             )
         {
             continue;

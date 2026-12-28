@@ -5,9 +5,11 @@ use std::path::Path;
 use tree_sitter::{Language, Node};
 
 pub(crate) mod comments;
+pub(crate) mod lean;
 mod rust_attrs;
 mod vue;
 
+pub(crate) use lean::LEAN_LANGUAGE;
 pub(crate) use rust_attrs::{has_rust_cfg_test_attribute, rust_attributes_before};
 pub(crate) use vue::vue_script_source;
 
@@ -41,6 +43,7 @@ pub(crate) enum LanguageFamily {
     Java,
     CSharp,
     Kotlin,
+    Lean,
     Php,
     Ruby,
     Bash,
@@ -70,6 +73,7 @@ pub(crate) fn language_name_for_path(path: &Path) -> Option<&'static str> {
         "java" => Some("java"),
         "cs" | "csx" => Some("csharp"),
         "kt" => Some("kotlin"),
+        "lean" => Some(LEAN_LANGUAGE),
         "php" => Some("php"),
         "rb" => Some("ruby"),
         "sh" | "bash" => Some("bash"),
@@ -119,6 +123,10 @@ pub(crate) fn adapter_for_path(path: &Path) -> Option<LanguageAdapter> {
         "kt" => Some(LanguageAdapter {
             family: LanguageFamily::Kotlin,
             language: || tree_sitter_kotlin_ng::LANGUAGE.into(),
+        }),
+        "lean" => Some(LanguageAdapter {
+            family: LanguageFamily::Lean,
+            language: || tree_sitter_lean::LANGUAGE.into(),
         }),
         "php" => Some(LanguageAdapter {
             family: LanguageFamily::Php,
@@ -268,6 +276,54 @@ mod tests {
                 tree.root_node().to_sexp()
             );
         }
+    }
+
+    #[test]
+    fn recognizes_lean_extension_and_parses_lean4_syntax() {
+        assert_eq!(language_name_for_path(Path::new("Main.lean")), Some("lean"));
+        let adapter = adapter_for_path(Path::new("Main.lean")).unwrap();
+        assert_eq!(adapter.family, LanguageFamily::Lean);
+
+        let source = r#"/-! Module overview -/
+import Init
+import MyPkg.Core
+
+namespace MyPkg
+
+/-- A point in 2D space. -/
+structure Point (α : Type) where
+  x : α
+  y : α
+
+inductive Color where
+  | red
+  | green
+  | blue
+
+private def helper {α : Type} [Add α] (a b : α) : α :=
+  a + b
+
+def compute (x' : Nat) (flag : Bool) : Nat :=
+  if flag && x' > 0 then
+    match x' with
+    | 0 => 0
+    | n + 1 => helper n 1
+  else
+    0
+
+theorem compute_zero : compute 0 false = 0 := by
+  simp [compute]
+
+end MyPkg
+"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&adapter.language()).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        assert!(
+            !tree.root_node().has_error(),
+            "Lean parse error: {}",
+            tree.root_node().to_sexp()
+        );
     }
 
     #[test]

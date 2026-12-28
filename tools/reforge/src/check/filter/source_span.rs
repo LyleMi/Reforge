@@ -23,6 +23,7 @@ pub(super) fn infer_source_symbol_span(
     let end_line = match ext.as_str() {
         "py" => infer_python_block_end(&lines, start_line),
         "rb" => infer_ruby_block_end(&lines, start_line),
+        "lean" => infer_lean_block_end(&lines, start_line),
         _ => infer_brace_block_end(&lines, start_line, ext == "rs"),
     }?;
     Some(end_line.saturating_sub(start_line) + 1)
@@ -172,6 +173,23 @@ fn step_quote(
         }
     }
     false
+}
+
+fn infer_lean_block_end(lines: &[&str], start_line: usize) -> Option<usize> {
+    let header_idx = start_line - 1;
+    let base_indent = leading_indent(lines[header_idx]);
+    let mut last_body_line = start_line;
+    for (idx, line) in lines.iter().enumerate().skip(start_line) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("--") {
+            continue;
+        }
+        if leading_indent(line) <= base_indent {
+            break;
+        }
+        last_body_line = idx + 1;
+    }
+    Some(last_body_line)
 }
 
 fn infer_ruby_block_end(lines: &[&str], start_line: usize) -> Option<usize> {

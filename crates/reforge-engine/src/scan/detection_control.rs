@@ -198,66 +198,60 @@ impl SuppressionRule {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct CommentStyle {
     slash_slash: bool,
+    dash_dash: bool,
     hash: bool,
     c_block: bool,
+    lean_block: bool,
     ps_block: bool,
     html_block: bool,
     rust_lifetimes: bool,
+    lean_primes: bool,
 }
 
 impl CommentStyle {
     pub(super) fn for_path(path: &str) -> Self {
         match crate::lang::language_name_for_path(Path::new(path)) {
             Some("python" | "ruby" | "bash") => Self {
-                slash_slash: false,
                 hash: true,
-                c_block: false,
-                ps_block: false,
-                html_block: false,
-                rust_lifetimes: false,
+                ..Self::default()
             },
             Some("powershell") => Self {
-                slash_slash: false,
                 hash: true,
-                c_block: false,
                 ps_block: true,
-                html_block: false,
-                rust_lifetimes: false,
+                ..Self::default()
+            },
+            Some("lean") => Self {
+                dash_dash: true,
+                lean_block: true,
+                lean_primes: true,
+                ..Self::default()
             },
             Some("php") => Self {
                 slash_slash: true,
                 hash: true,
                 c_block: true,
-                ps_block: false,
                 html_block: true,
-                rust_lifetimes: false,
+                ..Self::default()
             },
             Some("rust") => Self {
                 slash_slash: true,
-                hash: false,
                 c_block: true,
-                ps_block: false,
-                html_block: false,
                 rust_lifetimes: true,
+                ..Self::default()
             },
             Some("tsx") if path.ends_with(".vue") => Self {
                 slash_slash: true,
-                hash: false,
                 c_block: true,
-                ps_block: false,
                 html_block: true,
-                rust_lifetimes: false,
+                ..Self::default()
             },
             _ => Self {
                 slash_slash: true,
-                hash: false,
                 c_block: true,
-                ps_block: false,
-                html_block: false,
-                rust_lifetimes: false,
+                ..Self::default()
             },
         }
     }
@@ -380,6 +374,9 @@ impl LineCommentScanner<'_> {
             && !(self.style.rust_lifetimes
                 && byte == b'\''
                 && is_rust_lifetime(self.bytes, self.pos))
+            && !(self.style.lean_primes
+                && matches!(byte, b'\'' | b'`')
+                && (byte == b'`' || !is_lean_char_literal(self.bytes, self.pos)))
         {
             self.quote = Some(byte);
         }
@@ -390,6 +387,10 @@ impl LineCommentScanner<'_> {
     fn try_start_line_comment(&mut self) -> bool {
         let rest = &self.bytes[self.pos..];
         if self.style.slash_slash && rest.starts_with(b"//") {
+            self.segments.push(self.line[self.pos + 2..].to_string());
+            return true;
+        }
+        if self.style.dash_dash && rest.starts_with(b"--") {
             self.segments.push(self.line[self.pos + 2..].to_string());
             return true;
         }
@@ -405,6 +406,8 @@ impl LineCommentScanner<'_> {
         let starter: Option<(&[u8], &'static str)> =
             if self.style.c_block && rest.starts_with(b"/*") {
                 Some((b"/*", "*/"))
+            } else if self.style.lean_block && rest.starts_with(b"/-") {
+                Some((b"/-", "-/"))
             } else if self.style.ps_block && rest.starts_with(b"<#") {
                 Some((b"<#", "#>"))
             } else if self.style.html_block && rest.starts_with(b"<!--") {
@@ -430,6 +433,19 @@ fn is_rust_lifetime(bytes: &[u8], pos: usize) -> bool {
         return false;
     }
     bytes.get(probe + 1) != Some(&b'\'')
+}
+
+fn is_lean_char_literal(bytes: &[u8], pos: usize) -> bool {
+    let preceded_by_ident = pos > 0
+        && (bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'_' | b'\''));
+    if preceded_by_ident {
+        return false;
+    }
+    let mut probe = pos + 1;
+    if bytes.get(probe) == Some(&b'\\') {
+        probe += 1;
+    }
+    bytes.get(probe).is_some_and(|&b| b != b'\'') && bytes.get(probe + 1) == Some(&b'\'')
 }
 
 #[derive(Debug)]

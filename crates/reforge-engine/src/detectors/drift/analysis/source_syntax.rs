@@ -10,7 +10,11 @@ pub(in crate::detectors::drift) fn function_or_class_name(line: &str) -> Option<
         return identifier_before_any(go_function_name_start(rest), &['(', '[', ' ']);
     }
     for (prefix, delimiters) in [
-        ("def ", &['(', ' '][..]),
+        ("def ", &['(', '{', '[', ':', ' '][..]),
+        ("theorem ", &['(', '{', '[', ':', ' '][..]),
+        ("lemma ", &['(', '{', '[', ':', ' '][..]),
+        ("abbrev ", &['(', '{', '[', ':', ' '][..]),
+        ("opaque ", &['(', '{', '[', ':', ' '][..]),
         ("class ", &['(', ':', '{', '<', ' '][..]),
         ("fn ", &['(', '<', ' '][..]),
         ("function ", &['(', '<', ' '][..]),
@@ -48,6 +52,11 @@ fn strip_declaration_modifiers(mut line: &str) -> &str {
             "protected ",
             "internal ",
             "data ",
+            "noncomputable ",
+            "partial ",
+            "nonrec ",
+            "scoped ",
+            "local ",
         ]
         .iter()
         .find_map(|prefix| trimmed.strip_prefix(prefix))
@@ -108,6 +117,9 @@ pub(in crate::detectors::drift) fn type_start(line: &str) -> Option<(String, boo
         if rest.contains("= {") || rest.contains("={") {
             return identifier_before_any(rest, &['=', '<', ' ']).map(|name| (name, true));
         }
+    }
+    if let Some(rest) = trimmed.strip_prefix("structure ") {
+        return identifier_before_any(rest, &['(', '{', '[', ':', ' ']).map(|name| (name, false));
     }
     if let Some(rest) = trimmed.strip_prefix("class ") {
         return identifier_before_any(rest, &['(', ':', '{', '<', ' ']).map(|name| {
@@ -233,6 +245,11 @@ fn is_non_field_segment(segment: &str) -> bool {
     segment.is_empty()
         || segment.starts_with("fn ")
         || segment.starts_with("def ")
+        || segment.starts_with("theorem ")
+        || segment.starts_with("lemma ")
+        || segment.starts_with("abbrev ")
+        || segment.starts_with("structure ")
+        || segment.starts_with("inductive ")
         || segment.starts_with("async def ")
         || segment.starts_with("func ")
         || segment.starts_with("constructor")
