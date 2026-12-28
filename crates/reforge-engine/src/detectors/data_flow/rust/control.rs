@@ -3,12 +3,59 @@ use std::collections::BTreeMap;
 use tree_sitter::Node;
 
 use super::super::model::NodeId;
-use super::{FunctionAnalyzer, ScopeMap, TypeScopeMap, dedup};
+use super::{ClosureScopeMap, FunctionAnalyzer, ScopeMap, TypeScopeMap, dedup};
 
 struct LetBinding<'tree> {
     pattern: Node<'tree>,
     sources: Vec<NodeId>,
     value_type: Option<String>,
+}
+
+struct BranchJoin {
+    before_scopes: Vec<ScopeMap>,
+    before_types: Vec<TypeScopeMap>,
+    before_closures: Vec<ClosureScopeMap>,
+    scope_branches: Vec<Vec<ScopeMap>>,
+    type_branches: Vec<Vec<TypeScopeMap>>,
+}
+
+impl BranchJoin {
+    fn capture(analyzer: &FunctionAnalyzer<'_>) -> Self {
+        Self {
+            before_scopes: analyzer.scopes.clone(),
+            before_types: analyzer.binding_types.clone(),
+            before_closures: analyzer.local_closures.clone(),
+            scope_branches: Vec::new(),
+            type_branches: Vec::new(),
+        }
+    }
+
+    fn reset(&self, analyzer: &mut FunctionAnalyzer<'_>) {
+        analyzer.scopes = self.before_scopes.clone();
+        analyzer.binding_types = self.before_types.clone();
+        analyzer.local_closures = self.before_closures.clone();
+    }
+
+    fn record(&mut self, analyzer: &FunctionAnalyzer<'_>) {
+        self.scope_branches.push(analyzer.scopes.clone());
+        self.type_branches.push(analyzer.binding_types.clone());
+    }
+
+    fn include_unchanged(&mut self) {
+        self.scope_branches.push(self.before_scopes.clone());
+        self.type_branches.push(self.before_types.clone());
+    }
+
+    fn finish(self, analyzer: &mut FunctionAnalyzer<'_>) {
+        if self.scope_branches.is_empty() {
+            analyzer.scopes = self.before_scopes;
+            analyzer.binding_types = self.before_types;
+        } else {
+            analyzer.scopes = merge_scopes(self.scope_branches);
+            analyzer.binding_types = merge_types(self.type_branches);
+        }
+        analyzer.local_closures = self.before_closures;
+    }
 }
 
 impl FunctionAnalyzer<'_> {
@@ -95,41 +142,28 @@ impl FunctionAnalyzer<'_> {
 
     pub(super) fn process_if(&mut self, expression: Node<'_>) -> Vec<NodeId> {
         let let_binding = self.eval_condition(expression);
-        let before_scopes = self.scopes.clone();
-        let before_types = self.binding_types.clone();
-        let before_closures = self.local_closures.clone();
-        let mut scope_branches = Vec::new();
-        let mut type_branches = Vec::new();
+        let mut join = BranchJoin::capture(self);
         let mut value_sources = Vec::new();
         let mut has_else = false;
 
         if let Some(consequence) = expression.child_by_field_name("consequence") {
-            self.scopes = before_scopes.clone();
-            self.binding_types = before_types.clone();
-            self.local_closures = before_closures.clone();
+            join.reset(self);
             value_sources.extend(self.run_block_with_let(consequence, let_binding));
-            scope_branches.push(self.scopes.clone());
-            type_branches.push(self.binding_types.clone());
+            join.record(self);
         }
 
         if let Some(alternative) = expression.child_by_field_name("alternative") {
             has_else = true;
-            self.scopes = before_scopes.clone();
-            self.binding_types = before_types.clone();
-            self.local_closures = before_closures.clone();
+            join.reset(self);
             value_sources.extend(self.eval_control_child(alternative));
-            scope_branches.push(self.scopes.clone());
-            type_branches.push(self.binding_types.clone());
+            join.record(self);
         }
 
         if !has_else {
-            scope_branches.push(before_scopes);
-            type_branches.push(before_types);
+            join.include_unchanged();
         }
 
-        self.scopes = merge_scopes(scope_branches);
-        self.binding_types = merge_types(type_branches);
-        self.local_closures = before_closures;
+        join.finish(self);
         dedup(value_sources)
     }
 
@@ -140,11 +174,7 @@ impl FunctionAnalyzer<'_> {
             .unwrap_or_default();
         let scrutinee_type = scrutinee_node.and_then(|value| self.infer_expr_type(value));
 
-        let before_scopes = self.scopes.clone();
-        let before_types = self.binding_types.clone();
-        let before_closures = self.local_closures.clone();
-        let mut scope_branches = Vec::new();
-        let mut type_branches = Vec::new();
+        let mut join = BranchJoin::capture(self);
         let mut value_sources = Vec::new();
 
         if let Some(body) = expression.child_by_field_name("body") {
@@ -153,27 +183,17 @@ impl FunctionAnalyzer<'_> {
                 if arm.kind() != "match_arm" {
                     continue;
                 }
-                self.scopes = before_scopes.clone();
-                self.binding_types = before_types.clone();
-                self.local_closures = before_closures.clone();
+                join.reset(self);
                 value_sources.extend(self.process_match_arm(
                     arm,
                     &scrutinee_sources,
                     scrutinee_type.as_deref(),
                 ));
-                scope_branches.push(self.scopes.clone());
-                type_branches.push(self.binding_types.clone());
+                join.record(self);
             }
         }
 
-        if scope_branches.is_empty() {
-            self.scopes = before_scopes;
-            self.binding_types = before_types;
-        } else {
-            self.scopes = merge_scopes(scope_branches);
-            self.binding_types = merge_types(type_branches);
-        }
-        self.local_closures = before_closures;
+        join.finish(self);
         dedup(value_sources)
     }
 
@@ -203,22 +223,14 @@ impl FunctionAnalyzer<'_> {
     }
 
     fn run_optional_loop_branch(&mut self, body: Option<Node<'_>>, bindings: Vec<LetBinding<'_>>) {
-        let before_scopes = self.scopes.clone();
-        let before_types = self.binding_types.clone();
-        let before_closures = self.local_closures.clone();
-        let mut scope_branches = vec![before_scopes.clone()];
-        let mut type_branches = vec![before_types.clone()];
+        let mut join = BranchJoin::capture(self);
+        join.include_unchanged();
         if let Some(body) = body {
-            self.scopes = before_scopes;
-            self.binding_types = before_types;
-            self.local_closures = before_closures.clone();
+            join.reset(self);
             self.run_block_with_let(body, bindings);
-            scope_branches.push(self.scopes.clone());
-            type_branches.push(self.binding_types.clone());
+            join.record(self);
         }
-        self.scopes = merge_scopes(scope_branches);
-        self.binding_types = merge_types(type_branches);
-        self.local_closures = before_closures;
+        join.finish(self);
     }
 
     fn process_while(&mut self, expression: Node<'_>) {

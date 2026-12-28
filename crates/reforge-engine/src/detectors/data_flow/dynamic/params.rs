@@ -6,6 +6,7 @@ pub(super) struct ParameterIdentity<'a> {
     pub id_prefix: &'a str,
 }
 
+#[derive(Default)]
 pub(super) struct IndexedDynamicParams {
     pub nodes: Vec<NodeId>,
     pub groups: Vec<Vec<NodeId>>,
@@ -14,36 +15,69 @@ pub(super) struct IndexedDynamicParams {
     pub variadic: bool,
 }
 
+struct ParameterSlot {
+    bindings: Vec<(String, usize)>,
+    is_exact: bool,
+    is_optional: bool,
+    is_variadic: bool,
+}
+
+impl IndexedDynamicParams {
+    fn push_slot(
+        &mut self,
+        graph: &mut FlowGraph,
+        file: &ParsedSourceFile,
+        identity: &ParameterIdentity<'_>,
+        slot: ParameterSlot,
+    ) {
+        let mut group = Vec::with_capacity(slot.bindings.len());
+        for (name, line) in slot.bindings {
+            let ordinal = self.nodes.len();
+            let param_node = add_param_node(
+                graph,
+                file,
+                identity,
+                ParamBinding {
+                    ordinal,
+                    name,
+                    line,
+                },
+            );
+            self.nodes.push(param_node);
+            group.push(param_node);
+        }
+        if slot.is_variadic {
+            self.variadic = true;
+        }
+        if !slot.is_optional && !slot.is_variadic {
+            self.min_arity += 1;
+        }
+        self.groups.push(group);
+        self.groups_exact.push(slot.is_exact);
+    }
+}
+
 pub(super) fn index_parameters(
     file: &ParsedSourceFile,
     parameters: Node<'_>,
     identity: &ParameterIdentity<'_>,
     graph: &mut FlowGraph,
 ) -> IndexedDynamicParams {
-    let mut output = IndexedDynamicParams {
-        nodes: Vec::new(),
-        groups: Vec::new(),
-        groups_exact: Vec::new(),
-        min_arity: 0,
-        variadic: false,
-    };
+    let mut output = IndexedDynamicParams::default();
 
     if parameters.kind() == NODE_IDENTIFIER {
         if let Some(name) = node_text(parameters, file) {
-            let param_node = add_param_node(
+            output.push_slot(
                 graph,
                 file,
                 identity,
-                ParamBinding {
-                    ordinal: 0,
-                    name,
-                    line: parameters.start_position().row + 1,
+                ParameterSlot {
+                    bindings: vec![(name, parameters.start_position().row + 1)],
+                    is_exact: true,
+                    is_optional: false,
+                    is_variadic: false,
                 },
             );
-            output.nodes.push(param_node);
-            output.groups.push(vec![param_node]);
-            output.groups_exact.push(true);
-            output.min_arity = 1;
         }
         return output;
     }
@@ -68,30 +102,17 @@ pub(super) fn index_parameters(
             continue;
         }
         let is_exact = bindings.len() == 1 && pattern.kind() == NODE_IDENTIFIER;
-        let mut group = Vec::with_capacity(bindings.len());
-        for (name, line) in bindings {
-            let ordinal = output.nodes.len();
-            let param_node = add_param_node(
-                graph,
-                file,
-                identity,
-                ParamBinding {
-                    ordinal,
-                    name,
-                    line,
-                },
-            );
-            output.nodes.push(param_node);
-            group.push(param_node);
-        }
-        if is_variadic {
-            output.variadic = true;
-        }
-        if !is_optional && !is_variadic {
-            output.min_arity += 1;
-        }
-        output.groups.push(group);
-        output.groups_exact.push(is_exact);
+        output.push_slot(
+            graph,
+            file,
+            identity,
+            ParameterSlot {
+                bindings,
+                is_exact,
+                is_optional,
+                is_variadic,
+            },
+        );
     }
     output
 }
