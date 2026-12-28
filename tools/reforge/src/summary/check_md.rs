@@ -45,11 +45,16 @@ struct CheckFindingJson {
     changed_locations: Vec<LocationJson>,
 }
 
-pub(super) fn render_check_summary(raw_json: &str, cmd: &SummaryCommand) -> Result<(usize, String)> {
-    let report: CheckReportJson =
-        serde_json::from_str(raw_json).context("input JSON is not a valid `reforge check` report")?;
+pub(super) fn render_check_summary(
+    raw_json: &str,
+    cmd: &SummaryCommand,
+) -> Result<(usize, String)> {
+    let report: CheckReportJson = serde_json::from_str(raw_json)
+        .context("input JSON is not a valid `reforge check` report")?;
     let exit_code = cmd.exit_code.unwrap_or_else(|| {
-        if report.status == "pass" && report.finding_count == 0 && report.unknown_baseline.is_empty()
+        if report.status == "pass"
+            && report.finding_count == 0
+            && report.unknown_baseline.is_empty()
         {
             0
         } else {

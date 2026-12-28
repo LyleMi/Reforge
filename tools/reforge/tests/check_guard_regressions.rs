@@ -38,13 +38,11 @@ fn check_baseline_without_reforge_toml_preserves_default_check_rules() {
         !out.status.success(),
         "check --baseline without reforge.toml must NOT drop non-starter default check rules: {parsed}"
     );
-    let has_redefined = parsed["findings"]
-        .as_array()
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|f| f["rule"] == "reforge.codebase.redefined_name")
-        });
+    let has_redefined = parsed["findings"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|f| f["rule"] == "reforge.codebase.redefined_name")
+    });
     let has_unknown = parsed["unknown_baseline"]
         .as_array()
         .is_some_and(|items| !items.is_empty());
@@ -217,10 +215,7 @@ reason = "preexisting suppression"
         "newly added CLI flag via --files in git repo must still be caught"
     );
     assert_eq!(added_json["finding_count"], 1);
-    assert_eq!(
-        added_json["findings"][0]["changed_locations"][0]["line"],
-        4
-    );
+    assert_eq!(added_json["findings"][0]["changed_locations"][0]["line"], 4);
 
     // Outside git: --files must not treat every preexisting line as newly added.
     let nogit_ws = TestWorkspace::new("files-no-fp-nogit");

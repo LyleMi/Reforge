@@ -70,7 +70,9 @@ pub(super) fn is_rust_inline_test_attr(trimmed: &str) -> bool {
 }
 
 pub(super) fn line_in_spans(line: usize, spans: &[(usize, usize)]) -> bool {
-    spans.iter().any(|&(start, end)| line >= start && line <= end)
+    spans
+        .iter()
+        .any(|&(start, end)| line >= start && line <= end)
 }
 
 pub(super) fn line_near_spans(line: usize, spans: &[(usize, usize)]) -> bool {

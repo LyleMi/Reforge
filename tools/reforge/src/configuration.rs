@@ -129,12 +129,8 @@ pub(super) fn init_config(profile: InitProfile) -> String {
     let mut value: toml::Value =
         toml::from_str(Config::DEFAULT_TOML).expect("engine defaults must be valid TOML");
     let selected = profile_rules_for(profile_name).expect("built-in init profile must exist");
-    value["rules"]["enable"] = toml::Value::Array(
-        selected
-            .into_iter()
-            .map(toml::Value::String)
-            .collect(),
-    );
+    value["rules"]["enable"] =
+        toml::Value::Array(selected.into_iter().map(toml::Value::String).collect());
     if matches!(profile, InitProfile::Full) {
         value["analysis"]["enabled"] = toml::Value::Array(vec![
             toml::Value::String(ANALYSIS_CODEBASE.into()),
@@ -148,12 +144,8 @@ static CLI_DEFAULT_CONFIG: LazyLock<String> = LazyLock::new(|| {
     let mut value: toml::Value =
         toml::from_str(Config::DEFAULT_TOML).expect("engine defaults must be valid TOML");
     let starter = api::profile_rules("starter").expect("starter profile must exist");
-    value["rules"]["enable"] = toml::Value::Array(
-        starter
-            .into_iter()
-            .map(toml::Value::String)
-            .collect(),
-    );
+    value["rules"]["enable"] =
+        toml::Value::Array(starter.into_iter().map(toml::Value::String).collect());
     toml::to_string_pretty(&value).expect("CLI defaults must serialize as TOML")
 });
 

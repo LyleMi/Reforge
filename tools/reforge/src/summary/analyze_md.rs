@@ -88,8 +88,16 @@ pub(super) fn render_analyze_summary(
         .as_ref()
         .map(|s| s.issue_count)
         .unwrap_or(report.issues.len());
-    let scanned_files = report.summary.as_ref().map(|s| s.scanned_files).unwrap_or(0);
-    let advisory_cnt = report.issues.iter().filter(|i| i.kind == "advisory").count();
+    let scanned_files = report
+        .summary
+        .as_ref()
+        .map(|s| s.scanned_files)
+        .unwrap_or(0);
+    let advisory_cnt = report
+        .issues
+        .iter()
+        .filter(|i| i.kind == "advisory")
+        .count();
     let policy_cnt = report.issues.iter().filter(|i| i.kind == "policy").count();
     let exit_code = cmd.exit_code.unwrap_or(0);
     let analysis_label = resolve_analysis_label(cmd, &report.coverage);
@@ -195,10 +203,7 @@ fn append_analyze_coverage_table(
     lines.push(String::new());
 }
 
-fn merge_json_limitations(
-    value: Option<&serde_json::Value>,
-    lims: &mut BTreeMap<String, usize>,
-) {
+fn merge_json_limitations(value: Option<&serde_json::Value>, lims: &mut BTreeMap<String, usize>) {
     if let Some(arr) = value
         && let Ok(parsed) = serde_json::from_value::<Vec<LimitationJson>>(arr.clone())
     {
@@ -286,10 +291,16 @@ fn append_generated_reports(lines: &mut Vec<String>, cmd: &SummaryCommand) {
         format!("- JSON: `{}`", md_cell(&cmd.input.display().to_string())),
     ]);
     if let Some(sarif) = &cmd.sarif_file {
-        lines.push(format!("- SARIF: `{}`", md_cell(&sarif.display().to_string())));
+        lines.push(format!(
+            "- SARIF: `{}`",
+            md_cell(&sarif.display().to_string())
+        ));
     }
     if let Some(html) = &cmd.html_file {
-        lines.push(format!("- HTML: `{}`", md_cell(&html.display().to_string())));
+        lines.push(format!(
+            "- HTML: `{}`",
+            md_cell(&html.display().to_string())
+        ));
     }
     lines.push(String::new());
 }

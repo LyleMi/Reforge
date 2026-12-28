@@ -116,7 +116,7 @@ pub(super) fn unquote_git_path(raw: &str) -> String {
     if !(trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2) {
         return trimmed.to_string();
     }
-    let inner = trimmed[1..trimmed.len() - 1].as_bytes();
+    let inner = &trimmed.as_bytes()[1..trimmed.len() - 1];
     let mut out = Vec::with_capacity(inner.len());
     let mut idx = 0;
     while idx < inner.len() {

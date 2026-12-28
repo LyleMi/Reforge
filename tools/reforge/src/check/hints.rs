@@ -3,14 +3,14 @@ use std::collections::BTreeMap;
 use reforge_schema::{Evidence, Issue, Location, Measurement, Subject, SuppressionSummary};
 use serde::Serialize;
 
-use super::rules::SHARED_REUSE_RULES;
 use super::git_diff::{DiffScope, normalize_rel_path};
+use super::rules::SHARED_REUSE_RULES;
 
 mod actions;
 mod render;
 use actions::{build_action_hint, rank_reuse_candidates};
-pub(crate) use render::{CheckCoverageSummary, CheckProvenanceSummary, render_human};
 pub(super) use render::summarize_report_metadata;
+pub(crate) use render::{CheckCoverageSummary, CheckProvenanceSummary, render_human};
 
 const EXTRA_REUSE_HINT_RULES: &[&str] = &[
     "reforge.codebase.repeated_error_pattern",

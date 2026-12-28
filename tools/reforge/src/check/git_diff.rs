@@ -11,8 +11,8 @@ pub(crate) use git::{
 };
 use git::{git_has_head, git_object_exists, resolve_git_root, run_git_scoped, run_git_with_paths};
 use parser::parse_unified_diff;
-pub(crate) use paths::{canonicalize_clean, resolve_best_effort, strip_verbatim_prefix};
 use paths::normalize_explicit_path;
+pub(crate) use paths::{canonicalize_clean, resolve_best_effort, strip_verbatim_prefix};
 
 pub(super) fn normalize_rel_path(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
@@ -173,9 +173,7 @@ fn validate_diff_ref(reference: &str) -> Result<()> {
         bail!("--diff reference must not be empty");
     }
     if trimmed.starts_with('-') {
-        bail!(
-            "invalid --diff reference `{reference}`: revision references cannot start with `-`"
-        );
+        bail!("invalid --diff reference `{reference}`: revision references cannot start with `-`");
     }
     Ok(())
 }
@@ -419,13 +417,8 @@ fn collect_explicit_files_with_git(
 
     let mut files = BTreeMap::new();
     for (rel, git_rel) in rels.iter().zip(&git_rels) {
-        let entry = resolve_explicit_git_entry(
-            git_root,
-            canonical_root,
-            rel,
-            git_rel,
-            &mut diff_files,
-        )?;
+        let entry =
+            resolve_explicit_git_entry(git_root, canonical_root, rel, git_rel, &mut diff_files)?;
         files.insert(rel.clone(), entry);
     }
     Ok(files)

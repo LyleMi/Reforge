@@ -112,7 +112,11 @@ fn git_merge_base(git_root: &Path, left: &str, right: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub(super) fn run_git_scoped(git_root: &Path, args: &[&str], scan_relative: &str) -> Result<String> {
+pub(super) fn run_git_scoped(
+    git_root: &Path,
+    args: &[&str],
+    scan_relative: &str,
+) -> Result<String> {
     let paths: Vec<&str> = if scan_relative.is_empty() {
         Vec::new()
     } else {
@@ -121,11 +125,7 @@ pub(super) fn run_git_scoped(git_root: &Path, args: &[&str], scan_relative: &str
     run_git_with_paths(git_root, args, &paths)
 }
 
-pub(super) fn run_git_with_paths(
-    git_root: &Path,
-    args: &[&str],
-    paths: &[&str],
-) -> Result<String> {
+pub(super) fn run_git_with_paths(git_root: &Path, args: &[&str], paths: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     command
         .arg("-c")
@@ -154,11 +154,9 @@ pub(crate) fn read_config_revisions(
 ) -> Option<ConfigRevisions> {
     let git_root = strip_verbatim_prefix(source.git_root()?.to_path_buf());
     let resolved_cfg = resolve_best_effort(config_path);
-    let git_rel =
-        normalize_rel_path(&resolved_cfg.strip_prefix(&git_root).ok()?.to_string_lossy());
+    let git_rel = normalize_rel_path(&resolved_cfg.strip_prefix(&git_root).ok()?.to_string_lossy());
     let (old_text, new_text) = match source {
-        DiffSource::WorkingTree { has_head, .. }
-        | DiffSource::ExplicitFiles { has_head, .. } => (
+        DiffSource::WorkingTree { has_head, .. } | DiffSource::ExplicitFiles { has_head, .. } => (
             has_head
                 .then(|| git_show(&git_root, &format!("HEAD:{git_rel}")))
                 .flatten(),

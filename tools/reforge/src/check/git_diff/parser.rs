@@ -185,7 +185,7 @@ fn parse_diff_git_b_path(rest: &str) -> Option<String> {
         if after_a.is_char_boundary(half)
             && after_a.is_char_boundary(half + 3)
             && &after_a[half..half + 3] == " b/"
-            && &after_a[..half] == &after_a[half + 3..]
+            && after_a[..half] == after_a[half + 3..]
         {
             return Some(unquote_git_path(&after_a[half + 3..]));
         }

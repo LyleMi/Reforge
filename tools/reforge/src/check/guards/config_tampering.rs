@@ -21,16 +21,16 @@ use thresholds::check_threshold_relaxations;
 
 const CONFIG_ACTION: &str = "Do not weaken reforge.toml (suppressions, ignore-paths, thresholds, contracts, or rules) to silence findings; fix the code or re-run with --allow-config-changes after human review.";
 
-pub(self) struct ConfigDiffView<'a> {
-    pub(self) display_path: &'a str,
-    pub(self) new_text: &'a str,
-    pub(self) added_lines: &'a [(usize, String)],
+struct ConfigDiffView<'a> {
+    display_path: &'a str,
+    new_text: &'a str,
+    added_lines: &'a [(usize, String)],
 }
 
-pub(self) struct ConfigDiff<'a> {
-    pub(self) view: ConfigDiffView<'a>,
-    pub(self) old_toml: &'a toml::Value,
-    pub(self) new_toml: &'a toml::Value,
+struct ConfigDiff<'a> {
+    view: ConfigDiffView<'a>,
+    old_toml: &'a toml::Value,
+    new_toml: &'a toml::Value,
 }
 
 pub(super) fn evaluate_config_tampering(ctx: &GuardContext<'_>, out: &mut Vec<CheckFinding>) {
@@ -283,7 +283,9 @@ impl ConfigDiff<'_> {
                 action: "Do not remove or demote enforced rules in reforge.toml to clear findings; pass --allow-config-changes after human review.",
             }));
         }
-        for analysis in analysis_enabled_set(self.old_toml).difference(&analysis_enabled_set(self.new_toml)) {
+        for analysis in
+            analysis_enabled_set(self.old_toml).difference(&analysis_enabled_set(self.new_toml))
+        {
             let line = find_line_number(&self.view, &["enabled", "[analysis]"]);
             out.push(guard_finding(GuardAlert {
                 rule: CONFIG_TAMPERING_RULE,
@@ -477,7 +479,7 @@ fn check_suppression_additions(
     }
 }
 
-pub(self) fn preset_strictness_rank(preset: &str) -> u8 {
+fn preset_strictness_rank(preset: &str) -> u8 {
     match preset {
         "strict" => 2,
         "relaxed" => 0,
@@ -489,11 +491,11 @@ fn bool_at(config: &toml::Value, path: &str) -> Option<bool> {
     value_at(config, path).and_then(toml::Value::as_bool)
 }
 
-pub(self) fn str_at<'a>(config: &'a toml::Value, path: &str) -> Option<&'a str> {
+fn str_at<'a>(config: &'a toml::Value, path: &str) -> Option<&'a str> {
     value_at(config, path).and_then(toml::Value::as_str)
 }
 
-pub(self) fn string_set(config: &toml::Value, path: &str) -> BTreeSet<String> {
+fn string_set(config: &toml::Value, path: &str) -> BTreeSet<String> {
     value_at(config, path)
         .and_then(toml::Value::as_array)
         .map(|items| {
@@ -515,7 +517,7 @@ fn analysis_enabled_set(config: &toml::Value) -> BTreeSet<String> {
     }
 }
 
-pub(self) fn find_line_number(view: &ConfigDiffView<'_>, needles: &[&str]) -> usize {
+fn find_line_number(view: &ConfigDiffView<'_>, needles: &[&str]) -> usize {
     for needle in needles {
         if needle.is_empty() {
             continue;

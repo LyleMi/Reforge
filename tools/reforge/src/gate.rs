@@ -113,13 +113,9 @@ fn check_rule_coverage(report: &Report, rule: &str, failures: &mut BTreeSet<Stri
     }
 }
 
-fn rule_coverage_complete_for_supported_languages(
-    receipt: &reforge_schema::RuleExecution,
-) -> bool {
+fn rule_coverage_complete_for_supported_languages(receipt: &reforge_schema::RuleExecution) -> bool {
     match receipt.status {
-        CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-            receipt.limitations.is_empty()
-        }
+        CoverageStatus::Observed | CoverageStatus::NotApplicable => receipt.limitations.is_empty(),
         CoverageStatus::Partial => {
             !receipt.limitations.is_empty()
                 && receipt

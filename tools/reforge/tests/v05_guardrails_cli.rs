@@ -27,7 +27,10 @@ fn init_default_agent_guard_profile_does_not_weaken_check() {
     ws.write("src/app.py", "def ok():\n    return 1\n");
     ws.commit_all("initial");
 
-    let init_out = binary().args(["init", ws.to_str().unwrap()]).output().unwrap();
+    let init_out = binary()
+        .args(["init", ws.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert_eq!(
         init_out.status.code(),
         Some(0),
@@ -58,16 +61,19 @@ fn init_default_agent_guard_profile_does_not_weaken_check() {
 
     // Starter and full profiles also generate valid configs.
     let starter = binary()
-        .args(["init", ws.to_str().unwrap(), "--profile", "starter", "--force"])
+        .args([
+            "init",
+            ws.to_str().unwrap(),
+            "--profile",
+            "starter",
+            "--force",
+        ])
         .output()
         .unwrap();
     assert_eq!(starter.status.code(), Some(0));
     let starter_toml: toml::Value =
         toml::from_str(&std::fs::read_to_string(ws.join("reforge.toml")).unwrap()).unwrap();
-    assert_eq!(
-        starter_toml["rules"]["enable"].as_array().unwrap().len(),
-        4
-    );
+    assert_eq!(starter_toml["rules"]["enable"].as_array().unwrap().len(), 4);
 
     let full = binary()
         .args(["init", ws.to_str().unwrap(), "--profile", "full", "--force"])
@@ -103,11 +109,19 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
     );
 
     // 1. Clean repo -> pass (empty for claude, {} for agy).
-    let clean_claude = run_with_stdin(&["hook", "stop", "--agent", "claude"], claude_payload.as_bytes(), &[]);
+    let clean_claude = run_with_stdin(
+        &["hook", "stop", "--agent", "claude"],
+        claude_payload.as_bytes(),
+        &[],
+    );
     assert_eq!(clean_claude.status.code(), Some(0));
     assert!(clean_claude.stdout.is_empty());
 
-    let clean_agy = run_with_stdin(&["hook", "stop", "--agent", "agy"], agy_payload.as_bytes(), &[]);
+    let clean_agy = run_with_stdin(
+        &["hook", "stop", "--agent", "agy"],
+        agy_payload.as_bytes(),
+        &[],
+    );
     assert_eq!(clean_agy.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&clean_agy.stdout).trim(), "{}");
 
@@ -117,7 +131,11 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
         "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
     );
     for agent in ["claude", "dsh", "codex"] {
-        let out = run_with_stdin(&["hook", "stop", "--agent", agent], claude_payload.as_bytes(), &[]);
+        let out = run_with_stdin(
+            &["hook", "stop", "--agent", agent],
+            claude_payload.as_bytes(),
+            &[],
+        );
         assert_eq!(out.status.code(), Some(0), "{agent}");
         let resp: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(resp["decision"], "block", "{agent}: {resp}");
@@ -130,7 +148,11 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
         );
     }
 
-    let agy_block = run_with_stdin(&["hook", "stop", "--agent", "agy"], agy_payload.as_bytes(), &[]);
+    let agy_block = run_with_stdin(
+        &["hook", "stop", "--agent", "agy"],
+        agy_payload.as_bytes(),
+        &[],
+    );
     assert_eq!(agy_block.status.code(), Some(0));
     let agy_resp: serde_json::Value = serde_json::from_slice(&agy_block.stdout).unwrap();
     assert_eq!(agy_resp["decision"], "continue");
@@ -149,8 +171,11 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
         "workspacePaths": [cwd_str]
     })
     .to_string();
-    let agy_ws_block =
-        run_with_stdin(&["hook", "stop", "--agent", "agy"], agy_ws_payload.as_bytes(), &[]);
+    let agy_ws_block = run_with_stdin(
+        &["hook", "stop", "--agent", "agy"],
+        agy_ws_payload.as_bytes(),
+        &[],
+    );
     assert_eq!(agy_ws_block.status.code(), Some(0));
     let agy_ws_resp: serde_json::Value = serde_json::from_slice(&agy_ws_block.stdout).unwrap();
     assert_eq!(agy_ws_resp["decision"], "continue");
@@ -163,7 +188,11 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
 
     // 3. Loop guard (`stop_hook_active: true` / `continuationActive: true`) -> skips cleanly.
     let loop_claude = serde_json::json!({"stop_hook_active": true, "cwd": cwd_str}).to_string();
-    let loop_out = run_with_stdin(&["hook", "stop", "--agent", "claude"], loop_claude.as_bytes(), &[]);
+    let loop_out = run_with_stdin(
+        &["hook", "stop", "--agent", "claude"],
+        loop_claude.as_bytes(),
+        &[],
+    );
     assert_eq!(loop_out.status.code(), Some(0));
     assert!(loop_out.stdout.is_empty());
 
@@ -178,7 +207,11 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
 
     // 5. Broken `reforge.toml` MUST FAIL CLOSED (never bypass stop hook!).
     ws.write("reforge.toml", "version = 999\n[invalid\n");
-    let broken_claude = run_with_stdin(&["hook", "stop", "--agent", "claude"], claude_payload.as_bytes(), &[]);
+    let broken_claude = run_with_stdin(
+        &["hook", "stop", "--agent", "claude"],
+        claude_payload.as_bytes(),
+        &[],
+    );
     assert_eq!(broken_claude.status.code(), Some(0));
     let broken_resp: serde_json::Value = serde_json::from_slice(&broken_claude.stdout).unwrap();
     assert_eq!(broken_resp["decision"], "block");
@@ -190,7 +223,11 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
         "broken config must fail closed: {broken_resp}"
     );
 
-    let broken_agy = run_with_stdin(&["hook", "stop", "--agent", "agy"], agy_payload.as_bytes(), &[]);
+    let broken_agy = run_with_stdin(
+        &["hook", "stop", "--agent", "agy"],
+        agy_payload.as_bytes(),
+        &[],
+    );
     assert_eq!(broken_agy.status.code(), Some(0));
     let broken_agy_resp: serde_json::Value = serde_json::from_slice(&broken_agy.stdout).unwrap();
     assert_eq!(broken_agy_resp["decision"], "continue");
@@ -442,7 +479,10 @@ fn rules_map_and_comments_ux_improvements_work_end_to_end() {
     assert_eq!(plan_out.status.code(), Some(0));
 
     // Mutate file so saved plan becomes stale, then `--apply --output-file` must fail WITHOUT creating output file.
-    ws.write("src/app.py", "# changed concurrently\ndef ok():\n    return 1\n");
+    ws.write(
+        "src/app.py",
+        "# changed concurrently\ndef ok():\n    return 1\n",
+    );
     let failed_apply_out = ws.join("nested/should-not-exist.diff");
     let stale_apply = binary()
         .args([

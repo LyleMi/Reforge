@@ -221,7 +221,10 @@ fn distributed_agent_contracts_use_current_schema_versions() {
     );
 
     let schema_phrase = format!("report schema `{schema_version}`");
-    for rel in ["skills/SKILL.template.md", "skills/reforge-analyze/SKILL.md"] {
+    for rel in [
+        "skills/SKILL.template.md",
+        "skills/reforge-analyze/SKILL.md",
+    ] {
         let contract = read_workspace_file(&root, rel);
         assert!(contract.contains(&schema_phrase), "{rel}");
         if rel != "skills/SKILL.template.md" {

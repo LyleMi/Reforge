@@ -64,12 +64,7 @@ fn check_contract_entry_weakening(
         return;
     };
     let Some(new_table) = new_entry.as_table() else {
-        push_contract_weakened(
-            diff,
-            target,
-            "replaced contract entry with non-table",
-            out,
-        );
+        push_contract_weakened(diff, target, "replaced contract entry with non-table", out);
         return;
     };
     let reasons = match target.section {

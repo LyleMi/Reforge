@@ -15,7 +15,12 @@ fn deleted_reforge_toml_is_blocked_across_working_tree_staged_diff_and_files_mod
     // 1. Working-tree deletion (`rm reforge.toml`) must fail closed with exit code 1.
     std::fs::remove_file(ws.join("reforge.toml")).unwrap();
     let (wt_out, wt_json) = ws.check_json(&[]);
-    assert_eq!(wt_out.status.code(), Some(1), "stderr={}", String::from_utf8_lossy(&wt_out.stderr));
+    assert_eq!(
+        wt_out.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
     let wt_msgs = finding_messages(&wt_json);
     assert!(
         wt_msgs.iter().any(|m| m.contains("deletes `reforge.toml`")),
@@ -287,11 +292,7 @@ fn diff_flag_injection_is_rejected_with_exit_code_two_and_writes_no_file() {
     let evil = ws.join("pwned.txt");
     let evil_arg = format!("--output={}", evil.display());
     let output = binary()
-        .args([
-            "check",
-            ws.to_str().unwrap(),
-            &format!("--diff={evil_arg}"),
-        ])
+        .args(["check", ws.to_str().unwrap(), &format!("--diff={evil_arg}")])
         .output()
         .unwrap();
 
@@ -363,7 +364,11 @@ fn unborn_repo_unstaged_edits_are_checked() {
         "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
     );
     let (out, json) = ws.check_json(&["--rule", "reforge.codebase.redefined_name"]);
-    assert_eq!(out.status.code(), Some(1), "unborn unstaged edit must fail: {json}");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "unborn unstaged edit must fail: {json}"
+    );
     assert_eq!(json["finding_count"], 1);
 }
 
@@ -441,6 +446,9 @@ fn exit_codes_distinguish_findings_one_from_config_io_usage_two() {
 
     // Broken reforge.toml -> exit 2.
     ws.write("reforge.toml", "version = 2\n[broken\n");
-    let broken_cfg = binary().args(["check", ws.to_str().unwrap()]).output().unwrap();
+    let broken_cfg = binary()
+        .args(["check", ws.to_str().unwrap()])
+        .output()
+        .unwrap();
     assert_eq!(broken_cfg.status.code(), Some(2));
 }

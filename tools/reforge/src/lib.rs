@@ -373,7 +373,8 @@ fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
         command.output.map(Into::into),
         command.output_file.as_deref(),
     );
-    write_destination(command.output_file.as_deref(), &report, format).map_err(CliError::Runtime)?;
+    write_destination(command.output_file.as_deref(), &report, format)
+        .map_err(CliError::Runtime)?;
     write_sidecar_outputs(&command, &report).map_err(CliError::Runtime)?;
     if !selected_failures.is_empty() {
         return Err(CliError::GateFailure(anyhow!(
@@ -450,10 +451,7 @@ pub(crate) fn compare_reports(
     report.compare_to(baseline)
 }
 
-fn attach_loaded_baseline(
-    report: &mut Report,
-    baseline: Option<Report>,
-) -> Result<Option<Report>> {
+fn attach_loaded_baseline(report: &mut Report, baseline: Option<Report>) -> Result<Option<Report>> {
     if let Some(baseline) = baseline {
         report.baseline_comparison = Some(compare_reports(report, &baseline)?);
         return Ok(Some(baseline));

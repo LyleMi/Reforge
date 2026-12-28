@@ -13,8 +13,8 @@ mod analyze_md;
 mod check_md;
 
 const MAX_CELL_LEN: usize = 180;
-pub(self) const MAX_TABLE_ITEMS: usize = 20;
-pub(self) const MAX_LIST_ITEMS: usize = 10;
+const MAX_TABLE_ITEMS: usize = 20;
+const MAX_LIST_ITEMS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum SummaryMode {
@@ -57,27 +57,27 @@ pub(super) struct SummaryCommand {
 }
 
 #[derive(Debug, Deserialize)]
-pub(self) struct LocationJson {
-    pub(self) path: String,
+struct LocationJson {
+    path: String,
     #[serde(default)]
-    pub(self) line: Option<usize>,
+    line: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(self) struct LimitationJson {
-    pub(self) code: String,
+struct LimitationJson {
+    code: String,
     #[serde(default)]
-    pub(self) count: usize,
+    count: usize,
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(self) struct SuppressionJson {
+struct SuppressionJson {
     #[serde(default)]
-    pub(self) evidence_count: usize,
+    evidence_count: usize,
     #[serde(default)]
-    pub(self) by_rule: BTreeMap<String, usize>,
+    by_rule: BTreeMap<String, usize>,
     #[serde(default)]
-    pub(self) unused_config_suppressions: Vec<String>,
+    unused_config_suppressions: Vec<String>,
 }
 
 pub(super) fn run(command: SummaryCommand) -> Result<()> {
@@ -91,8 +91,9 @@ pub(super) fn run(command: SummaryCommand) -> Result<()> {
 
     if let Some(meta_path) = command.findings_count_file.as_deref() {
         ensure_parent_dir(meta_path)?;
-        std::fs::write(meta_path, format!("{findings_count}\n"))
-            .with_context(|| format!("failed to write findings count to {}", meta_path.display()))?;
+        std::fs::write(meta_path, format!("{findings_count}\n")).with_context(|| {
+            format!("failed to write findings count to {}", meta_path.display())
+        })?;
     }
 
     write_summary_markdown(command.output_file.as_deref(), command.append, &markdown)
@@ -118,7 +119,7 @@ fn write_summary_markdown(path: Option<&Path>, append: bool, markdown: &str) -> 
     Ok(())
 }
 
-pub(self) fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&SuppressionJson>) {
+fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&SuppressionJson>) {
     let Some(supp) = supp else {
         lines.push("- **Suppressions:** `0` evidence item(s)".to_string());
         return;
@@ -146,10 +147,7 @@ pub(self) fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&S
     }
 }
 
-pub(self) fn append_stale_suppressions_section(
-    lines: &mut Vec<String>,
-    supp: Option<&SuppressionJson>,
-) {
+fn append_stale_suppressions_section(lines: &mut Vec<String>, supp: Option<&SuppressionJson>) {
     let Some(supp) = supp.filter(|s| !s.unused_config_suppressions.is_empty()) else {
         return;
     };
@@ -166,7 +164,7 @@ pub(self) fn append_stale_suppressions_section(
     lines.push(String::new());
 }
 
-pub(self) fn status_label(exit_code: i32, advisory: bool) -> &'static str {
+fn status_label(exit_code: i32, advisory: bool) -> &'static str {
     if exit_code == 0 {
         "PASS"
     } else if advisory {
@@ -176,10 +174,7 @@ pub(self) fn status_label(exit_code: i32, advisory: bool) -> &'static str {
     }
 }
 
-pub(self) fn merge_limitation_counts(
-    totals: &mut BTreeMap<String, usize>,
-    items: &[LimitationJson],
-) {
+fn merge_limitation_counts(totals: &mut BTreeMap<String, usize>, items: &[LimitationJson]) {
     for lim in items {
         if lim.code.is_empty() {
             continue;
@@ -196,7 +191,7 @@ pub(self) fn merge_limitation_counts(
     }
 }
 
-pub(self) fn format_limitation_map(lims: &BTreeMap<String, usize>) -> String {
+fn format_limitation_map(lims: &BTreeMap<String, usize>) -> String {
     if lims.is_empty() {
         "none".to_string()
     } else {
@@ -207,14 +202,14 @@ pub(self) fn format_limitation_map(lims: &BTreeMap<String, usize>) -> String {
     }
 }
 
-pub(self) fn fmt_location(loc: &LocationJson) -> String {
+fn fmt_location(loc: &LocationJson) -> String {
     match loc.line {
         Some(line) => format!("{}:{line}", loc.path),
         None => loc.path.clone(),
     }
 }
 
-pub(self) fn md_cell(text: &str) -> String {
+fn md_cell(text: &str) -> String {
     let cleaned = text
         .replace("\r\n", " ")
         .replace(['\n', '\r'], " ")

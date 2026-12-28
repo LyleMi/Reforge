@@ -205,12 +205,7 @@ fn all_four_report_formats_are_emitted_from_the_same_command() {
     }
     // Removed YAML output format must be rejected with exit code 2.
     let yaml_rejected = binary()
-        .args([
-            "analyze",
-            root.to_str().unwrap(),
-            "--output",
-            "yaml",
-        ])
+        .args(["analyze", root.to_str().unwrap(), "--output", "yaml"])
         .output()
         .unwrap();
     assert_eq!(yaml_rejected.status.code(), Some(2));

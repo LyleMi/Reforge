@@ -181,7 +181,9 @@ fn is_vacuous_rust_macro(code: &str) -> bool {
     for prefix in ["assert!", "debug_assert!"] {
         if let Some(inner) = strip_macro_args(code, prefix, true) {
             let args = split_top_level_args(inner, true);
-            return args.first().is_some_and(|expr| is_tautological_bool(expr, true));
+            return args
+                .first()
+                .is_some_and(|expr| is_tautological_bool(expr, true));
         }
     }
     for prefix in ["assert_eq!", "debug_assert_eq!"] {

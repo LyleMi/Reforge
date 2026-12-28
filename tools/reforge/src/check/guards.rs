@@ -281,7 +281,8 @@ mod tests {
 
         // Even when no baseline issue disappeared, unresolved_* growth is flagged as coverage regression.
         let mut regressed = make_report(5, 0, true);
-        regressed.baseline_comparison = Some(crate::compare_reports(&regressed, &baseline).unwrap());
+        regressed.baseline_comparison =
+            Some(crate::compare_reports(&regressed, &baseline).unwrap());
         let regressed_findings = evaluate_baseline_guards(&regressed, &baseline, &[]);
         assert!(
             regressed_findings.iter().any(|f| {

@@ -110,10 +110,7 @@ fn handles_skip_markers_rust_lifetimes_and_skipif_non_fp() {
         "@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX')",
         false
     ));
-    assert!(!is_test_skip_line(
-        "@unittest.skipIf(True, 'env')",
-        false
-    ));
+    assert!(!is_test_skip_line("@unittest.skipIf(True, 'env')", false));
     assert!(!is_test_skip_line("@DisabledOnOs(OS.WINDOWS)", false));
 
     for skip in [

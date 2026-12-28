@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use reforge_schema::Issue;
 
 use super::CheckLocation;
-use crate::check::rules::FILE_GROWTH_RULES;
 use crate::check::git_diff::DiffScope;
+use crate::check::rules::FILE_GROWTH_RULES;
 
 const SHARED_PATH_TOKENS: &[&str] = &[
     "shared", "common", "core", "lib", "domain", "service", "services", "adapter", "adapters",

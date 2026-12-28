@@ -147,9 +147,9 @@ max-path-steps = 4
         "expected ratchet_disabled finding: {findings:?}"
     );
     assert!(
-        findings
-            .iter()
-            .any(|f| f.message.contains("relaxes threshold `max-path-steps` from 24 to 4")),
+        findings.iter().any(|f| f
+            .message
+            .contains("relaxes threshold `max-path-steps` from 24 to 4")),
         "expected dataflow search relaxation finding: {findings:?}"
     );
 }

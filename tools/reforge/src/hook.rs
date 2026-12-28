@@ -72,7 +72,9 @@ fn run_stop(command: HookStopCommand) -> Result<()> {
         Err(err) => {
             return emit_block(
                 command.agent,
-                &format!("Reforge diff check failed to inspect git repository (fail-closed): {err:#}"),
+                &format!(
+                    "Reforge diff check failed to inspect git repository (fail-closed): {err:#}"
+                ),
             );
         }
     };
@@ -131,7 +133,10 @@ fn resolve_hook_target(
     explicit_path: Option<&Path>,
     raw_stdin: &str,
 ) -> HookDecision {
-    let trimmed = raw_stdin.strip_prefix('\u{feff}').unwrap_or(raw_stdin).trim();
+    let trimmed = raw_stdin
+        .strip_prefix('\u{feff}')
+        .unwrap_or(raw_stdin)
+        .trim();
     let parsed: Option<serde_json::Map<String, Value>> = (!trimmed.is_empty())
         .then(|| {
             serde_json::from_str::<Value>(trimmed)
@@ -140,7 +145,10 @@ fn resolve_hook_target(
         })
         .flatten();
 
-    if parsed.as_ref().is_some_and(|obj| should_skip_loop(agent, obj)) {
+    if parsed
+        .as_ref()
+        .is_some_and(|obj| should_skip_loop(agent, obj))
+    {
         return HookDecision::Skip;
     }
     if let Some(explicit) = explicit_path {
@@ -272,7 +280,8 @@ mod tests {
             HookDecision::Skip
         ));
 
-        let canceled_agy = "{\"continuationActive\":false,\"terminationReason\":\"USER_CANCELED\",\"cwd\":\".\"}";
+        let canceled_agy =
+            "{\"continuationActive\":false,\"terminationReason\":\"USER_CANCELED\",\"cwd\":\".\"}";
         assert!(matches!(
             resolve_hook_target(HookAgent::Agy, None, canceled_agy),
             HookDecision::Skip

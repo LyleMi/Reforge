@@ -462,7 +462,9 @@ mod tests {
         for i in 0..30 {
             rs_body.push_str(&format!("    let v{i} = x + {i};\n"));
         }
-        rs_body.push_str("    if x > 0 { return 1; }\n    0\n}\n\npub fn other() -> i32 {\n    1\n}\n");
+        rs_body.push_str(
+            "    if x > 0 { return 1; }\n    0\n}\n\npub fn other() -> i32 {\n    1\n}\n",
+        );
         std::fs::write(root.join("src/lib.rs"), rs_body).unwrap();
 
         let mut ev = Evidence::new(

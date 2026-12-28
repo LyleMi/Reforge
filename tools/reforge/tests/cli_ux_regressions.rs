@@ -17,7 +17,13 @@ fn custom_config_filename_is_accepted_without_basename_restriction() {
     let cfg_str = cfg.to_str().unwrap();
 
     let validated = binary()
-        .args(["config", "validate", ws.to_str().unwrap(), "--config", cfg_str])
+        .args([
+            "config",
+            "validate",
+            ws.to_str().unwrap(),
+            "--config",
+            cfg_str,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -81,8 +87,14 @@ fn custom_config_filename_is_accepted_without_basename_restriction() {
         .unwrap();
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(!stderr.contains("Reforge 0.2"), "stale error text: {stderr}");
-    assert!(stderr.contains("version = 2"), "expected schema error: {stderr}");
+    assert!(
+        !stderr.contains("Reforge 0.2"),
+        "stale error text: {stderr}"
+    );
+    assert!(
+        stderr.contains("version = 2"),
+        "expected schema error: {stderr}"
+    );
 }
 
 #[test]
@@ -139,7 +151,10 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
     let sarif_b = ws.join("out-b/report.sarif");
     let html_b = ws.join("out-b/report.html");
 
-    let run = |json: &std::path::Path, sarif: &std::path::Path, html: &std::path::Path, extra: &[&str]| {
+    let run = |json: &std::path::Path,
+               sarif: &std::path::Path,
+               html: &std::path::Path,
+               extra: &[&str]| {
         binary()
             .args([
                 "analyze",

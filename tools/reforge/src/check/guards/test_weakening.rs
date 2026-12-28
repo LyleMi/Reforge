@@ -158,7 +158,10 @@ fn check_test_hunk_weakening(
         prev_line = Some(*line_no);
         let code = strip_comments_with_state(raw_line, is_rust, &mut in_block_comment);
         let trimmed = code.trim();
-        if !trimmed.is_empty() && !is_comment_only_line(trimmed) && is_test_skip_line(trimmed, is_rust) {
+        if !trimmed.is_empty()
+            && !is_comment_only_line(trimmed)
+            && is_test_skip_line(trimmed, is_rust)
+        {
             out.push(guard_finding(GuardAlert {
                 rule: TEST_WEAKENING_RULE,
                 kind: "test_skip_added",
@@ -227,7 +230,9 @@ fn check_deleted_assertions(
     let net_loss = removed_real.saturating_sub(added.real);
     if net_loss >= 2 {
         let message = if added.real == 0 {
-            format!("Diff removes {removed_real} test assertions in {path} without adding replacements")
+            format!(
+                "Diff removes {removed_real} test assertions in {path} without adding replacements"
+            )
         } else {
             format!(
                 "Diff removes {removed_real} test assertions while adding only {} real replacement(s) in {path} (net loss: {net_loss})",
