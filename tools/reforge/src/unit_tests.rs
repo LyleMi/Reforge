@@ -150,8 +150,32 @@ fn repository_guide_uses_current_cli_vocabulary() {
     let guide = read_workspace_file(&root, "AGENTS.md");
     assert!(guide.contains("--analysis codebase"));
     assert!(guide.contains("`rules`"));
-    assert!(!guide.contains("--analysis structure"));
-    assert!(!guide.contains("`catalog`"));
+    for removed in [
+        "--analysis structure",
+        "`catalog`",
+        "`map`",
+        "`comments`",
+        "extended-comments",
+        "web/report-app",
+    ] {
+        assert!(
+            !guide.contains(removed),
+            "AGENTS.md must not reference removed feature `{removed}`"
+        );
+    }
+    for rel in [
+        "skills/reforge-analyze/SKILL.md",
+        ".codex-plugin/plugin.json",
+        "scripts/install-agent-workflow.sh",
+    ] {
+        let content = read_workspace_file(&root, rel);
+        for removed in ["reforge map", "reforge comments", "--output html"] {
+            assert!(
+                !content.contains(removed),
+                "{rel} must not reference removed command `{removed}`"
+            );
+        }
+    }
 }
 
 #[test]
@@ -336,22 +360,81 @@ fn config_uses_analysis_enabled_and_rejects_removed_lenses() {
 #[test]
 fn cli_defaults_enable_a_deterministic_stable_starter_set() {
     let defaults: toml::Value = toml::from_str(default_config()).unwrap();
-    let enabled = value_at(&defaults, "rules.enable")
-        .and_then(toml::Value::as_array)
+    assert_eq!(
+        value_at(&defaults, "rules.profile").and_then(toml::Value::as_str),
+        Some("starter")
+    );
+    let enabled = Config::from_toml_value(&defaults)
         .unwrap()
-        .iter()
-        .filter_map(toml::Value::as_str)
-        .collect::<Vec<_>>();
+        .effective_enabled_rules();
 
     assert_eq!(
         enabled,
-        vec![
-            "reforge.codebase.large_file",
-            "reforge.codebase.long_function",
-            "reforge.codebase.dependency_cycle",
-            "reforge.codebase.duplicate_file",
-        ]
+        BTreeSet::from([
+            "reforge.codebase.large_file".to_owned(),
+            "reforge.codebase.long_function".to_owned(),
+            "reforge.codebase.dependency_cycle".to_owned(),
+            "reforge.codebase.duplicate_file".to_owned(),
+        ])
     );
+}
+
+#[test]
+fn load_config_allows_profile_disable_and_enforce_without_default_enable_conflict() {
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "reforge-cfg-merge-{}-{suffix}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+
+    for (name, toml_text, expected_enabled, expected_enforced) in [
+        (
+            "profile_plus_disable",
+            "version = 2\n[rules]\nprofile = \"starter\"\ndisable = [\"reforge.codebase.large_file\"]\n",
+            3usize,
+            0usize,
+        ),
+        (
+            "enforce_starter_rule",
+            "version = 2\n[rules]\nenforce = [\"reforge.codebase.large_file\"]\n",
+            4usize,
+            1usize,
+        ),
+        (
+            "disable_starter_rule",
+            "version = 2\n[rules]\ndisable = [\"reforge.codebase.duplicate_file\"]\n",
+            3usize,
+            0usize,
+        ),
+        (
+            "explicit_enable_replaces_starter",
+            "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
+            1usize,
+            0usize,
+        ),
+    ] {
+        std::fs::write(dir.join("reforge.toml"), toml_text).unwrap();
+        let (_, merged) = load_config(None, &dir).unwrap();
+        let cfg = Config::from_toml_value(&merged)
+            .unwrap_or_else(|err| panic!("{name} must load cleanly: {err}"));
+        assert_eq!(cfg.effective_enabled_rules().len(), expected_enabled, "{name}");
+        assert_eq!(cfg.enforced_rules().len(), expected_enforced, "{name}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gate_failures_fails_closed_when_policy_issue_missing_from_comparison() {
+    let mut policy = gate_report(reforge_schema::IssueKind::Policy);
+    policy.baseline_comparison = Some(reforge_schema::BaselineComparison {
+        issues: BTreeMap::new(),
+    });
+    assert_eq!(gate_failures(&policy, Some(GateArg::New)).unwrap(), 1);
 }
 
 #[test]

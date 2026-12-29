@@ -1,11 +1,11 @@
 # GitHub Action
 
-Use `LyleMi/Reforge@v0.5.0` to run Reforge in GitHub Actions on Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `arm64`), and Windows (`x86_64`) runners.
+Use `LyleMi/Reforge@v0.5.0` to run Reforge in GitHub Actions on Linux (`x86_64`, `aarch64`) and macOS (`x86_64`, `arm64`) runners.
 
 The action supports two modes:
 
 - **`check` (default):** diff-scoped structural review (`reforge check`) plus anti-gaming guards (`config_tampering`, `test_weakening`, `coverage_regression`).
-- **`analyze`:** full workspace Codebase analysis (`reforge analyze`) with JSON, SARIF 2.1.0, standalone HTML reports, baselines, and explicit acceptance gates.
+- **`analyze`:** full workspace Codebase analysis (`reforge analyze`) with JSON and SARIF 2.1.0 reports, baselines, and explicit acceptance gates.
 
 ## Quick start: pull request check
 
@@ -72,43 +72,6 @@ jobs:
           sarif_file: ${{ steps.reforge.outputs.sarif-file }}
 ```
 
-## Standalone HTML report artifact
-
-Generate a self-contained interactive HTML report and attach it as a workflow artifact.
-
-```yaml
-name: Reforge HTML report
-
-on:
-  workflow_dispatch:
-  pull_request:
-
-permissions:
-  contents: read
-
-jobs:
-  reforge-html:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Generate HTML report
-        id: reforge
-        uses: LyleMi/Reforge@v0.5.0
-        with:
-          mode: analyze
-          analysis: codebase
-          html-file: target/reforge-report.html
-
-      - name: Upload HTML report
-        if: always() && steps.reforge.outputs.html-file != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: reforge-report
-          path: ${{ steps.reforge.outputs.html-file }}
-          retention-days: 14
-```
-
 ## Baseline and acceptance gating
 
 Fail CI only on `new`, `updated`, or `unknown` policy Issues (plus any explicitly selected `--gate-rule` acceptance rules) relative to a checked-in schema 28 baseline. Store baselines outside the scanned tree or exclude them via `reforge.toml`.
@@ -137,15 +100,14 @@ jobs:
           baseline: .ci/reforge-baseline.json
           gate: new
           gate-rules: |
-            reforge.codebase.similar_functions
-            reforge.codebase.shadowed_abstraction
+            reforge.codebase.dependency_cycle
+            reforge.codebase.artificial_fragmentation
           sarif-file: target/reforge.sarif
-          html-file: target/reforge.html
 ```
 
 - `gate: new` requires `baseline` and fails closed on `new`, `updated`, or `unknown` policy Issues as well as coverage regressions on selected `gate-rules`.
 - `gate: all` fails on every current policy Issue and every current finding for selected `gate-rules`.
-- Setting `advisory: 'true'` keeps the step green on finding or gate failures (exit code `1`) while preserving the raw CLI status in `outputs.exit-code` and writing JSON, SARIF, HTML, and the step summary. Operational errors (exit code `2`: invalid configuration, missing binary, invalid flags, shallow-clone PR checkout) always fail closed.
+- Setting `advisory: 'true'` keeps the step green on finding or gate failures (exit code `1`) while preserving the raw CLI status in `outputs.exit-code` and writing JSON, SARIF, and the step summary. Operational errors (exit code `2`: invalid configuration, missing binary, invalid flags, shallow-clone PR checkout) always fail closed.
 
 ## Step summary and coverage receipts
 
@@ -173,7 +135,6 @@ When `step-summary` is `'true'` (default), the action calls `reforge summary` na
 | `advisory` | `'false'` | When `'true'`, report findings and write outputs without failing the step on exit code `1` findings/gate failures (exit code `2` errors still fail). |
 | `allow-config-changes` | `'false'` | When `'true'`, pass `--allow-config-changes` in `check` mode to permit reviewed weakening edits to `reforge.toml`. |
 | `sarif-file` | `''` | Optional file path to write a SARIF 2.1.0 report (`analyze` mode only). |
-| `html-file` | `''` | Optional file path to write a standalone HTML report (`analyze` mode only). |
 | `json-file` | `''` | Optional file path to write the JSON report (defaults to a runner temp path when omitted). |
 | `extra-args` | `''` | Optional extra CLI arguments passed to `reforge` (quote-aware whitespace splitting without shell evaluation; conflicting flags with first-class inputs fail cleanly). |
 | `binary-path` | `''` | Optional path to an already-built `reforge` binary (skips release download and checksum verification). |
@@ -189,11 +150,10 @@ When `step-summary` is `'true'` (default), the action calls `reforge summary` na
 | `findings-count` | Number of findings (`check` mode) or Issues (`analyze` mode) extracted by `reforge summary`. |
 | `json-file` | Path to the generated JSON report. |
 | `sarif-file` | Path to the generated SARIF report (empty if not requested). |
-| `html-file` | Path to the generated standalone HTML report (empty if not requested). |
 | `binary-path` | Resolved path to the `reforge` binary used for execution. |
 
 ## Verification and security
 
-- **Verified release downloads:** When `binary-path` is not provided, the action downloads the platform archive (`reforge-linux-x86_64.tar.gz`, `reforge-linux-aarch64.tar.gz`, `reforge-macos-x86_64.tar.gz`, `reforge-macos-aarch64.tar.gz`, or `reforge-windows-x86_64.zip`) alongside `SHA256SUMS`, verifies the SHA-256 digest before extracting, and validates `reforge --version` against the requested release tag. `GITHUB_TOKEN` headers are strictly restricted to `https://github.com` and loopback hosts.
-- **Injection-safe input handling:** `action.yml` passes every input strictly through environment variables (`INPUT_*`) rather than interpolating `${{ inputs.* }}` into shell scripts. `extra-args` is tokenized directly into argument arrays without `eval` or `Invoke-Expression`, and collisions with action-managed flags fail cleanly.
+- **Verified release downloads:** When `binary-path` is not provided, the action downloads the platform archive (`reforge-linux-x86_64.tar.gz`, `reforge-linux-aarch64.tar.gz`, `reforge-macos-x86_64.tar.gz`, or `reforge-macos-aarch64.tar.gz`) alongside `SHA256SUMS`, verifies the SHA-256 digest before extracting, and validates `reforge --version` against the requested release tag. `GITHUB_TOKEN` headers are strictly restricted to `https://github.com` and loopback hosts.
+- **Injection-safe input handling:** `action.yml` passes every input strictly through environment variables (`INPUT_*`) rather than interpolating `${{ inputs.* }}` into shell scripts. `extra-args` is tokenized directly into argument arrays without `eval`, and collisions with action-managed flags fail cleanly.
 - **Self-hosted and offline environments:** Pass `binary-path` to use a pre-installed `reforge` binary, or `release-base-url` to pull verified release archives and `SHA256SUMS` from an internal mirror.

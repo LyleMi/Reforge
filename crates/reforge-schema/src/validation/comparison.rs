@@ -51,9 +51,17 @@ fn language_is_downgraded(current: &LanguageCoverage, previous: &LanguageCoverag
 fn limitation_counts(limitations: &[CoverageLimitation]) -> BTreeMap<&str, usize> {
     let mut counts = BTreeMap::new();
     for limitation in limitations {
-        *counts.entry(limitation.code.as_str()).or_insert(0) += limitation.count;
+        let entry = counts.entry(limitation.code.as_str()).or_insert(0usize);
+        *entry = entry.saturating_add(limitation.count);
     }
     counts
+}
+
+fn same_limitation_counts(
+    current: &[CoverageLimitation],
+    baseline: &[CoverageLimitation],
+) -> bool {
+    limitation_counts(current) == limitation_counts(baseline)
 }
 
 fn limitations_increased(current: &[CoverageLimitation], previous: &[CoverageLimitation]) -> bool {
@@ -75,17 +83,21 @@ pub(crate) fn comparison_entry(
     current: &Report,
     baseline: &Report,
     issue: &Issue,
+    previous_issue: Option<&Issue>,
     comparable_state: BaselineState,
 ) -> BaselineEntry {
     let comparison = IssueComparison {
         current,
         baseline,
         issue,
+        previous_issue,
     };
+    let is_policy = issue.kind == IssueKind::Policy
+        || previous_issue.is_some_and(|prev| prev.kind == IssueKind::Policy);
     match comparison.unknown_reason() {
         Some(reason) => BaselineEntry {
             state: BaselineState::Unknown,
-            reason: Some(if issue.kind == IssueKind::Policy {
+            reason: Some(if is_policy {
                 format!("policy_issue:{reason}")
             } else {
                 reason
@@ -102,9 +114,23 @@ struct IssueComparison<'a> {
     current: &'a Report,
     baseline: &'a Report,
     issue: &'a Issue,
+    previous_issue: Option<&'a Issue>,
 }
 
 impl IssueComparison<'_> {
+    fn relevant_rules(&self) -> BTreeSet<&str> {
+        self.issue
+            .evidence
+            .iter()
+            .chain(
+                self.previous_issue
+                    .into_iter()
+                    .flat_map(|prev| prev.evidence.iter()),
+            )
+            .map(|evidence| evidence.rule.as_str())
+            .collect()
+    }
+
     fn unknown_reason(&self) -> Option<String> {
         if self.current.provenance.scope_digest != self.baseline.provenance.scope_digest {
             return Some("scope_changed".into());
@@ -140,12 +166,10 @@ impl IssueComparison<'_> {
         if !comparable_analysis_coverage(current, baseline) {
             return Some("coverage_changed".into());
         }
-        if !self.issue.evidence.is_empty()
-            && self.issue.evidence.iter().all(|evidence| {
-                match (
-                    current.rules.get(&evidence.rule),
-                    baseline.rules.get(&evidence.rule),
-                ) {
+        let rules = self.relevant_rules();
+        if !rules.is_empty()
+            && rules.iter().all(|rule| {
+                match (current.rules.get(*rule), baseline.rules.get(*rule)) {
                     (Some(now), Some(before)) => comparable_rule_coverage(now, before),
                     _ => false,
                 }
@@ -153,27 +177,11 @@ impl IssueComparison<'_> {
         {
             return None;
         }
-        if fully_observed(current)
-            && fully_observed(baseline)
-            && current.rules.keys().eq(baseline.rules.keys())
-            && current
-                .rules
-                .iter()
-                .all(|(rule, now)| comparable_rule_coverage(now, &baseline.rules[rule]))
-        {
-            return None;
-        }
         Some("coverage_changed".into())
     }
 
     fn rule_unknown_reason(&self) -> Option<String> {
-        for rule in self
-            .issue
-            .evidence
-            .iter()
-            .map(|evidence| evidence.rule.as_str())
-            .collect::<BTreeSet<_>>()
-        {
+        for rule in self.relevant_rules() {
             let (Some(current_rule), Some(baseline_rule)) = (
                 self.current.provenance.rules.get(rule),
                 self.baseline.provenance.rules.get(rule),
@@ -205,7 +213,7 @@ fn comparable_analysis_status_and_limitations(
             CoverageStatus::Partial => {
                 only_analysis_level_partial_limitations(current_limitations)
                     && only_analysis_level_partial_limitations(baseline_limitations)
-                    && current_limitations == baseline_limitations
+                    && same_limitation_counts(current_limitations, baseline_limitations)
             }
             CoverageStatus::Unsupported => false,
         }
@@ -225,7 +233,7 @@ fn comparable_status_and_limitations(
             CoverageStatus::Partial => {
                 only_unsupported_language_limitations(current_limitations)
                     && only_unsupported_language_limitations(baseline_limitations)
-                    && current_limitations == baseline_limitations
+                    && same_limitation_counts(current_limitations, baseline_limitations)
             }
             CoverageStatus::Unsupported => false,
         }
@@ -243,9 +251,11 @@ fn comparable_capability_coverage(
             CoverageStatus::Partial => {
                 only_unsupported_language_limitations(&current.limitations)
                     && only_unsupported_language_limitations(&baseline.limitations)
-                    && current.limitations == baseline.limitations
+                    && same_limitation_counts(&current.limitations, &baseline.limitations)
             }
-            CoverageStatus::Unsupported => current.limitations == baseline.limitations,
+            CoverageStatus::Unsupported => {
+                same_limitation_counts(&current.limitations, &baseline.limitations)
+            }
         }
 }
 
@@ -275,13 +285,13 @@ fn comparable_language_coverage(current: &LanguageCoverage, baseline: &LanguageC
                     && has_static_unsupported_capability)
                     || (only_analysis_level_partial_limitations(&current.limitations)
                         && only_analysis_level_partial_limitations(&baseline.limitations)
-                        && current.limitations == baseline.limitations)
+                        && same_limitation_counts(&current.limitations, &baseline.limitations))
             }
             CoverageStatus::Unsupported => {
                 (current.limitations.is_empty() && baseline.limitations.is_empty())
                     || (only_unsupported_language_limitations(&current.limitations)
                         && only_unsupported_language_limitations(&baseline.limitations)
-                        && current.limitations == baseline.limitations)
+                        && same_limitation_counts(&current.limitations, &baseline.limitations))
             }
         }
 }
@@ -337,20 +347,6 @@ fn only_analysis_level_partial_limitations(limitations: &[CoverageLimitation]) -
                 limitation.code.as_str(),
                 "unsupported_language" | "parse_failure"
             )
-        })
-}
-
-// Inventory and observation counts naturally change when code is added or
-// removed. They are measurements, not changes in the configured scan scope.
-fn fully_observed(coverage: &AnalysisCoverage) -> bool {
-    coverage.status == CoverageStatus::Observed
-        && coverage.limitations.is_empty()
-        && coverage.languages.values().all(fully_observed_language)
-        && coverage.rules.values().all(|rule| {
-            matches!(
-                rule.status,
-                CoverageStatus::Observed | CoverageStatus::NotApplicable
-            ) && rule.limitations.is_empty()
         })
 }
 

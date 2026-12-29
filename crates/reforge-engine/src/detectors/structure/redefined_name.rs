@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use tree_sitter::Node;
 
@@ -11,25 +11,42 @@ use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocat
 /// Only direct lexical children are compared. Conditional definitions and
 /// decorated names are deliberately excluded: their binding semantics differ.
 pub(super) fn scan(file: &ParsedSourceFile, detections: &mut Vec<DetectedEvidence>) {
-    let mut scopes = vec![file.tree.root_node()];
-    while let Some(scope) = scopes.pop() {
+    let mut scopes = VecDeque::from([file.tree.root_node()]);
+    while let Some(scope) = scopes.pop_front() {
         let definitions = scope_definitions(scope, &file.file.source, &mut scopes);
         for (name, lines) in definitions {
             if lines.len() < 2 {
                 continue;
             }
-            detections.push(DetectedEvidenceInput::new(
-                Rule::RedefinedName,
-                &file.file.display_path,
-                Some(lines[0]),
-                format!("name `{name}` is defined {} times in the same direct Python scope; review whether later bindings intentionally replace earlier definitions", lines.len()),
-                vec![DetectedMeasurement::measurement(MetricId::GroupSize, lines.len(), "definitions")],
-            ).with_group_subject().with_related_locations(lines.into_iter().map(|line| RelatedLocation {
-                path: file.file.display_path.clone(),
-                line,
-                name: Some(name.into()),
-                entity_key: None,
-            }).collect()).into());
+            detections.push(
+                DetectedEvidenceInput::new(
+                    Rule::RedefinedName,
+                    &file.file.display_path,
+                    Some(lines[0]),
+                    format!(
+                        "name `{name}` is defined {} times in the same direct Python scope; review whether later bindings intentionally replace earlier definitions",
+                        lines.len()
+                    ),
+                    vec![DetectedMeasurement::measurement(
+                        MetricId::GroupSize,
+                        lines.len(),
+                        "definitions",
+                    )],
+                )
+                .with_group_subject()
+                .with_related_locations(
+                    lines
+                        .into_iter()
+                        .map(|line| RelatedLocation {
+                            path: file.file.display_path.clone(),
+                            line,
+                            name: Some(name.into()),
+                            entity_key: None,
+                        })
+                        .collect(),
+                )
+                .into(),
+            );
         }
     }
 }
@@ -37,7 +54,7 @@ pub(super) fn scan(file: &ParsedSourceFile, detections: &mut Vec<DetectedEvidenc
 fn scope_definitions<'tree, 'source>(
     scope: Node<'tree>,
     source: &'source str,
-    scopes: &mut Vec<Node<'tree>>,
+    scopes: &mut VecDeque<Node<'tree>>,
 ) -> BTreeMap<&'source str, Vec<usize>> {
     let mut definitions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut cursor = scope.walk();
@@ -51,10 +68,11 @@ fn scope_definitions<'tree, 'source>(
         let Some(definition) = definition
             .filter(|node| matches!(node.kind(), "function_definition" | "class_definition"))
         else {
+            enqueue_nested_definition_bodies(child, scopes);
             continue;
         };
         if let Some(body) = definition.child_by_field_name("body") {
-            scopes.push(body);
+            scopes.push_back(body);
         }
         let Some(name) = definition
             .child_by_field_name("name")
@@ -70,6 +88,28 @@ fn scope_definitions<'tree, 'source>(
         }
     }
     definitions
+}
+
+fn enqueue_nested_definition_bodies<'tree>(node: Node<'tree>, scopes: &mut VecDeque<Node<'tree>>) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(child.kind(), "function_definition" | "class_definition") {
+            if let Some(body) = child.child_by_field_name("body") {
+                scopes.push_back(body);
+            }
+            continue;
+        }
+        if child.kind() == "decorated_definition" {
+            if let Some(body) = child
+                .child_by_field_name("definition")
+                .and_then(|def| def.child_by_field_name("body"))
+            {
+                scopes.push_back(body);
+            }
+            continue;
+        }
+        enqueue_nested_definition_bodies(child, scopes);
+    }
 }
 
 #[cfg(test)]

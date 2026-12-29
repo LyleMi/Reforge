@@ -97,11 +97,18 @@ impl LanguageAdapter {
     }
 }
 
+fn entry_matches_ext(entry: &LanguageEntry, ext: &str) -> bool {
+    entry
+        .extensions
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+}
+
 pub(crate) fn spec_for_path(path: &Path) -> Option<&'static LanguageSpec> {
     let ext = path.extension()?.to_str()?;
     LANGUAGE_ENTRIES
         .iter()
-        .find(|entry| entry.extensions.contains(&ext))
+        .find(|entry| entry_matches_ext(entry, ext))
         .and_then(|entry| entry.family)
         .map(LanguageFamily::spec)
 }
@@ -118,7 +125,7 @@ pub(crate) fn language_name_for_path(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     LANGUAGE_ENTRIES
         .iter()
-        .find(|entry| entry.extensions.contains(&ext))
+        .find(|entry| entry_matches_ext(entry, ext))
         .map(|entry| entry.name)
 }
 
@@ -126,7 +133,7 @@ pub(crate) fn adapter_for_path(path: &Path) -> Option<LanguageAdapter> {
     let ext = path.extension()?.to_str()?;
     let entry = LANGUAGE_ENTRIES
         .iter()
-        .find(|entry| entry.extensions.contains(&ext))?;
+        .find(|entry| entry_matches_ext(entry, ext))?;
     Some(LanguageAdapter {
         family: entry.family?,
         language: entry.grammar?,
@@ -134,7 +141,11 @@ pub(crate) fn adapter_for_path(path: &Path) -> Option<LanguageAdapter> {
 }
 
 pub(crate) fn adapter_for_source(path: &Path, source: &str) -> Option<LanguageAdapter> {
-    if path.extension().and_then(|extension| extension.to_str()) != Some("vue") {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
+    {
         return adapter_for_path(path);
     }
 

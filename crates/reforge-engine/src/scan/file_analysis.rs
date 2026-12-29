@@ -39,7 +39,7 @@ pub(super) fn analyze_loaded_source_file(
     source_file: SourceFile,
     execution: ExecutionPlan,
 ) -> Result<ScannedFileOutcome> {
-    let is_test = is_test_path(&source_file.path);
+    let is_test = is_test_path(Path::new(&source_file.display_path));
 
     let (parsed, parse_failure) = if execution.should_parse_path(&source_file.path) {
         let parsed = parse_source_file(source_file.clone())?;

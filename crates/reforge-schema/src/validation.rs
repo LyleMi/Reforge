@@ -25,7 +25,7 @@ pub(crate) fn validate_provenance(
     if provenance.scope_digest.trim().is_empty() {
         bail!("report provenance scope digest must not be empty");
     }
-    for analysis in coverage.keys() {
+    for (analysis, analysis_coverage) in coverage {
         let entry = provenance
             .analyses
             .get(analysis)
@@ -33,14 +33,14 @@ pub(crate) fn validate_provenance(
         if entry.config_digest.trim().is_empty() || entry.policy_digest.trim().is_empty() {
             bail!("analysis provenance digests must not be empty for `{analysis}`");
         }
-        for rule in coverage[analysis].rules.keys() {
+        for rule in analysis_coverage.rules.keys() {
             validate_rule_provenance(provenance, rule)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str) -> Result<()> {
+fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str) -> Result<()> {
     let entry = provenance
         .rules
         .get(rule)
@@ -218,10 +218,10 @@ pub(crate) fn validate_issues(
     Ok(())
 }
 
-fn validate_issue(
-    issue: &Issue,
+fn validate_issue<'a>(
+    issue: &'a Issue,
     analysis_coverage: &AnalysisCoverage,
-    evidence_ids: &mut BTreeSet<String>,
+    evidence_ids: &mut BTreeSet<&'a str>,
 ) -> Result<()> {
     validate_analysis_name("issue analysis", &issue.analysis)?;
     validate_namespace("issue family", &issue.family)?;
@@ -273,6 +273,9 @@ fn validate_entity(entity: &EntityRef, symbol_required: bool) -> Result<()> {
         bail!("subject entity key must not be empty");
     }
     validate_path("subject entity path", &entity.path)?;
+    if entity.symbol.as_deref() == Some("") {
+        bail!("subject entity symbol must be omitted rather than empty");
+    }
     if symbol_required
         && entity
             .symbol
@@ -297,11 +300,11 @@ fn validate_path(label: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_issue_evidence(
+fn validate_issue_evidence<'a>(
     issue: &Issue,
     analysis_coverage: &AnalysisCoverage,
-    evidence: &Evidence,
-    evidence_ids: &mut BTreeSet<String>,
+    evidence: &'a Evidence,
+    evidence_ids: &mut BTreeSet<&'a str>,
 ) -> Result<()> {
     validate_namespace("evidence rule", &evidence.rule)?;
     if !is_valid_prefixed_hex_id(&evidence.id, "re7") {
@@ -334,7 +337,15 @@ fn validate_issue_evidence(
             issue.analysis
         );
     }
-    if !evidence_ids.insert(evidence.id.clone()) {
+    if rule_execution.status == CoverageStatus::NotApplicable {
+        bail!(
+            "evidence {} names rule `{}` which has not_applicable coverage in analysis `{}`",
+            evidence.id,
+            evidence.rule,
+            issue.analysis
+        );
+    }
+    if !evidence_ids.insert(evidence.id.as_str()) {
         bail!("duplicate evidence ID {}", evidence.id);
     }
     for location in &evidence.locations {
@@ -406,11 +417,14 @@ pub(crate) fn validate_namespace(label: &str, value: &str) -> Result<()> {
 }
 
 fn validate_code(label: &str, value: &str) -> Result<()> {
-    if value.is_empty()
-        || value.chars().any(|character| {
-            !(character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_')
-        })
-    {
+    let valid_segments = !value.is_empty()
+        && value.split('_').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        });
+    if !valid_segments {
         bail!("{label} `{value}` must use lowercase snake_case");
     }
     Ok(())

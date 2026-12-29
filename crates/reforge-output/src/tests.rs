@@ -71,6 +71,14 @@ fn infers_extensions_without_yaml() {
         OutputFormat::Sarif
     );
     assert_eq!(
+        OutputFormat::infer(None, Some(Path::new("report.sarif.json"))),
+        OutputFormat::Sarif
+    );
+    assert_eq!(
+        OutputFormat::infer(None, Some(Path::new("REPORT.SARIF.JSON"))),
+        OutputFormat::Sarif
+    );
+    assert_eq!(
         OutputFormat::infer(None, Some(Path::new("report.json"))),
         OutputFormat::Json
     );
@@ -206,15 +214,56 @@ fn sarif_emits_only_standard_baseline_state_values() {
         (BaselineState::New, "new"),
         (BaselineState::Unchanged, "unchanged"),
         (BaselineState::Updated, "updated"),
-        (BaselineState::Absent, "absent"),
     ] {
         let mut report = report_with_issue();
         set_single_baseline(&mut report, state, None);
-        assert_eq!(
-            sarif(&report)["runs"][0]["results"][0]["baselineState"],
-            expected
-        );
+        let mut rendered = Vec::new();
+        write_report(&mut rendered, &report, OutputFormat::Sarif).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&rendered).unwrap();
+        assert_eq!(parsed["runs"][0]["results"][0]["baselineState"], expected);
     }
+}
+
+#[test]
+fn sarif_uses_subject_location_omits_file_region_and_excludes_orphan_provenance_rules() {
+    let mut report = report_with_issue();
+    report.provenance.rules.insert(
+        "reforge.codebase.orphan_rule".into(),
+        RuleProvenance {
+            semantic_version: "1.0.0".into(),
+            evaluation_digest: "eval-orphan".into(),
+        },
+    );
+    let mut rendered = Vec::new();
+    write_report(&mut rendered, &report, OutputFormat::Sarif).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&rendered).unwrap();
+    let result = &parsed["runs"][0]["results"][0];
+    let locs = result["locations"].as_array().unwrap();
+    assert_eq!(locs.len(), 1);
+    assert_eq!(
+        locs[0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/lib.rs"
+    );
+    assert!(locs[0]["physicalLocation"].get("region").is_none());
+
+    let rule_ids: Vec<&str> = parsed["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(!rule_ids.contains(&"reforge.codebase.orphan_rule"));
+
+    // Write JSON through public API and ensure Human does not end with double newline.
+    let mut json_buf = Vec::new();
+    write_report(&mut json_buf, &report, OutputFormat::Json).unwrap();
+    assert_eq!(load_report_str(std::str::from_utf8(&json_buf).unwrap()).unwrap(), report);
+
+    let mut human_buf = Vec::new();
+    write_report(&mut human_buf, &report, OutputFormat::Human).unwrap();
+    let human_text = String::from_utf8(human_buf).unwrap();
+    assert!(human_text.ends_with('\n'));
+    assert!(!human_text.ends_with("\n\n"));
 }
 
 #[test]

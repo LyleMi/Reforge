@@ -27,8 +27,7 @@ pub(crate) fn is_static_string_node_kind(kind: &str) -> bool {
             | "template_string"
             | "interpreted_string_literal"
             | "verbatim_string_literal"
-            | "line_string_literal"
-            | "encapsed_string"
+            | "str_lit"
     )
 }
 
@@ -53,8 +52,7 @@ pub(crate) const LOOP_NODE_KINDS: &[&str] = &[
     "do_statement",
     "enhanced_for_statement",
     "foreach_statement",
-    "for_each_statement",
-    "until",
+    "for_loop",
 ];
 
 pub(crate) const BRANCH_DECISION_KINDS: &[&str] = &[
@@ -63,6 +61,8 @@ pub(crate) const BRANCH_DECISION_KINDS: &[&str] = &[
     "elif_clause",
     "for_expression",
     "for_statement",
+    "for_in_statement",
+    "enhanced_for_statement",
     "foreach_statement",
     "while_expression",
     "while_statement",
@@ -70,20 +70,26 @@ pub(crate) const BRANCH_DECISION_KINDS: &[&str] = &[
     "loop_expression",
     "match_expression",
     "switch_statement",
+    "switch_expression",
     "switch_case",
+    "switch_rule",
+    "switch_expression_arm",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "select_statement",
+    "expression_case",
+    "type_case",
+    "communication_case",
     "case_clause",
     "case_item",
     "catch_clause",
     "except_clause",
     "conditional_expression",
+    "ternary_expression",
     "if",
-    "unless",
     "for",
     "while",
     "case",
-    "when",
-    "rescue",
-    "case_statement",
     "if_then_else",
     "match",
     "for_loop",
@@ -98,6 +104,8 @@ pub(crate) const NESTING_CONTAINER_KINDS: &[&str] = &[
     "if_statement",
     "for_expression",
     "for_statement",
+    "for_in_statement",
+    "enhanced_for_statement",
     "foreach_statement",
     "while_expression",
     "while_statement",
@@ -105,13 +113,15 @@ pub(crate) const NESTING_CONTAINER_KINDS: &[&str] = &[
     "loop_expression",
     "match_expression",
     "switch_statement",
+    "switch_expression",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "select_statement",
     "try_statement",
     "if",
-    "unless",
     "for",
     "while",
     "case",
-    "case_statement",
     "if_then_else",
     "match",
     "for_loop",

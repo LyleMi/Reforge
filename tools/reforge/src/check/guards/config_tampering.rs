@@ -22,7 +22,20 @@ pub(super) fn evaluate_config_tampering(ctx: &GuardContext<'_>, out: &mut Vec<Ch
     let git_root = strip_verbatim_prefix(git_root.to_path_buf());
     let canonical_root =
         canonicalize_clean(ctx.root).unwrap_or_else(|_| resolve_best_effort(ctx.root));
-    let candidates = collect_config_candidates(&canonical_root, &git_root, ctx.config_path);
+    let root_dir = if canonical_root.is_file() {
+        canonical_root
+            .parent()
+            .unwrap_or(&canonical_root)
+            .to_path_buf()
+    } else {
+        canonical_root
+    };
+    let candidates = collect_config_candidates(
+        &root_dir,
+        &git_root,
+        ctx.config_path,
+        &ctx.scope.changed_paths(),
+    );
 
     let mut inspected_rels = BTreeSet::new();
     for candidate in candidates {
@@ -32,7 +45,7 @@ pub(super) fn evaluate_config_tampering(ctx: &GuardContext<'_>, out: &mut Vec<Ch
         if !inspected_rels.insert(revisions.git_rel.clone()) {
             continue;
         }
-        evaluate_candidate_revisions(ctx, &canonical_root, &candidate, revisions, out);
+        evaluate_candidate_revisions(ctx, &root_dir, &candidate, revisions, out);
     }
 }
 
@@ -40,6 +53,7 @@ fn collect_config_candidates(
     canonical_root: &Path,
     git_root: &Path,
     explicit_or_discovered: Option<&Path>,
+    changed_paths: &[String],
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path) = explicit_or_discovered {
@@ -60,6 +74,17 @@ fn collect_config_candidates(
         }
         if dir == git_root || !dir.starts_with(git_root) || !dir.pop() {
             break;
+        }
+    }
+    for rel in changed_paths {
+        if Path::new(rel)
+            .file_name()
+            .is_some_and(|name| name == CONFIG_NAME)
+        {
+            let candidate = resolve_best_effort(&canonical_root.join(rel));
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
         }
     }
     candidates

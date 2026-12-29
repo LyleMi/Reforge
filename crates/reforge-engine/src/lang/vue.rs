@@ -162,7 +162,13 @@ impl<'a> ScriptCloseScanner<'a> {
     fn step_quoted(&mut self, delimiter: u8) {
         let byte = self.bytes[self.pos];
         if byte == b'\\' {
-            self.pos += 2;
+            if self.bytes.get(self.pos + 1) == Some(&b'\r')
+                && self.bytes.get(self.pos + 2) == Some(&b'\n')
+            {
+                self.pos += 3;
+            } else {
+                self.pos = (self.pos + 2).min(self.bytes.len());
+            }
             return;
         }
         if byte == delimiter || byte == b'\n' {
@@ -174,7 +180,7 @@ impl<'a> ScriptCloseScanner<'a> {
     fn step_template(&mut self) {
         let rest = &self.bytes[self.pos..];
         if rest[0] == b'\\' {
-            self.pos += 2;
+            self.pos = (self.pos + 2).min(self.bytes.len());
             return;
         }
         if rest.starts_with(b"${") {
@@ -235,7 +241,8 @@ fn tag_attribute_value<'a>(tag: &'a str, attribute: &str) -> Option<&'a str> {
             .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.')))
             .unwrap_or(remaining.len());
         if name_end == 0 {
-            remaining = &remaining[1..];
+            let advance = remaining.chars().next().map_or(1, char::len_utf8);
+            remaining = &remaining[advance..];
             continue;
         }
         let name = &remaining[..name_end];
@@ -359,5 +366,13 @@ function realHelper(): number { return 42; }
         assert_eq!(extracted.len(), source.len());
         assert!(!extracted.contains("const fake"));
         assert!(extracted.contains("function realHelper"));
+    }
+
+    #[test]
+    fn handles_non_ascii_chars_in_script_tag_without_panicking() {
+        let source = "<script 注释 lang=\"ts\">\nconst value: number = 1;\n</script>\n";
+        assert_eq!(vue_script_language(source), VueScriptLanguage::TypeScript);
+        let extracted = vue_script_source(Path::new("Utf8.vue"), source).unwrap();
+        assert!(extracted.contains("const value: number = 1;"));
     }
 }

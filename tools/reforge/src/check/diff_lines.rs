@@ -19,17 +19,18 @@ pub(super) fn group_contiguous_added(lines: &[(usize, String)]) -> Vec<(usize, S
 
 /// Sanitize added diff lines via `strip_source` (e.g. stripping comments or comments+strings).
 ///
-/// When the full file is readable under `root`, strips the entire source file once so multi-line
-/// comment/string context across hunks is preserved. Otherwise strips each contiguous added chunk.
+/// When the full target revision `source` is available, strips the entire source once so
+/// multi-line comment/string context across hunks is preserved. Otherwise strips each contiguous
+/// added chunk.
 pub(super) fn sanitize_added_lines(
-    root: Option<&Path>,
+    source: Option<&str>,
     rel_path: &str,
     added_lines: &[(usize, String)],
     strip_source: impl Fn(&Path, &str) -> String,
 ) -> Vec<(usize, String)> {
     let path = Path::new(rel_path);
-    if let Some(source) = root.and_then(|base| std::fs::read_to_string(base.join(path)).ok()) {
-        let stripped = strip_source(path, &source);
+    if let Some(source) = source {
+        let stripped = strip_source(path, source);
         let lines: Vec<&str> = stripped.split('\n').collect();
         return added_lines
             .iter()

@@ -68,6 +68,13 @@ pub struct AnalyzeOptions {
 }
 
 pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
+    analyze_with_overrides(options, &BTreeMap::new())
+}
+
+pub fn analyze_with_overrides(
+    options: &AnalyzeOptions,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+) -> Result<Report> {
     let root = crate::pathing::resolve_scan_root(&options.root)?;
     let resolved = options
         .config
@@ -84,7 +91,12 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
                 .rule_enabled(&spec.rule, spec.default_enabled)
         }),
     };
-    let run = crate::scan::run_with_plan(&resolved, &mut progress, scan_plan)?;
+    let run = crate::scan::run_with_plan_and_overrides(
+        &resolved,
+        &mut progress,
+        scan_plan,
+        source_overrides,
+    )?;
     if let Some(path) = &options.diagnostics_output {
         write_debug_output(
             path,

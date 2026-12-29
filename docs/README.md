@@ -6,8 +6,7 @@
   <div class="docs-actions">
     <a class="primary" href="user-guide.html">Get started</a>
     <a class="secondary" href="integrations.html">Agent &amp; CI integrations <span aria-hidden="true">→</span></a>
-    <a class="secondary" href="playground/">Agent-code Playground <span aria-hidden="true">→</span></a>
-    <a class="secondary" href="sample/">Example report <span aria-hidden="true">→</span></a>
+    <a class="secondary" href="rule-cards.html">Rule reference <span aria-hidden="true">→</span></a>
   </div>
 </div>
 
@@ -23,7 +22,7 @@ Reforge replaces black-box scores and noisy heuristics with inspectable observat
   <div class="feature-card findings">
     <span class="feature-number">01</span>
     <h3>Catch cross-file drift &amp; anti-gaming</h3>
-    <p>Detect duplicated abstractions, boundary bypasses, dependency cycles, config tampering, and weakened or deleted tests across the whole repository.</p>
+    <p>Detect duplicated files, boundary violations, dependency cycles, artificial fragmentation, config tampering, and weakened or deleted tests across the whole repository.</p>
   </div>
   <div class="feature-card evidence">
     <span class="feature-number">02</span>
@@ -42,14 +41,14 @@ Reforge replaces black-box scores and noisy heuristics with inspectable observat
 <div class="analysis-grid">
   <div class="analysis-card">
     <div class="analysis-label">Guardrails</div>
-    <h3>Diff checks, hooks &amp; maps</h3>
-    <p>Run <code>reforge check</code> on staged edits or PR diffs, enforce turn checks via native <code>reforge hook stop</code>, and export truth tables with <code>reforge map</code>.</p>
+    <h3>Diff checks &amp; Stop hooks</h3>
+    <p>Run <code>reforge check</code> on staged edits or PR diffs and enforce turn checks via native <code>reforge hook stop</code>.</p>
     <a href="agent-workflows.html">Diff checks &amp; guardrails →</a>
   </div>
   <div class="analysis-card">
     <div class="analysis-label">Codebase</div>
-    <h3>Structure, duplication &amp; drift</h3>
-    <p>Analyze responsibilities, duplicated implementations, dependency tangles, vocabulary drift, and architecture contracts across one shared index.</p>
+    <h3>Structure, topology &amp; contracts</h3>
+    <p>Analyze responsibilities, duplicate files, dependency cycles, artificial fragmentation, anti-gaming signals, and architecture contracts across one shared index.</p>
     <a href="analyses.html">Codebase analysis →</a>
   </div>
   <div class="analysis-card">
@@ -62,10 +61,10 @@ Reforge replaces black-box scores and noisy heuristics with inspectable observat
 
 ## Evidence you can audit, not scores
 
-Findings are evidence-backed review prompts—no health score, severity theater, or unverified defect claims. Reforge runs locally with zero uploads, exports terminal/HTML/JSON/SARIF reports (Schema 28), supports baseline diffing, `rules.enforce` on stable core rules, and `--gate-rule` acceptance gates in CI, and pairs cleanly with AST-based [comment cleanup](comments.md).
+Findings are evidence-backed review prompts—no health score, severity theater, or unverified defect claims. Reforge runs locally with zero uploads, exports terminal, JSON, and SARIF reports (Schema 28), and supports baseline diffing, `rules.enforce` on stable core rules, and `--gate-rule` acceptance gates in CI.
 
 <div class="next-links">
-  <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI setup, check/map/hook/summary/comments, baselines, and gates</span></a>
+  <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI setup, check/analyze/hook/summary, baselines, and gates</span></a>
   <a href="integrations.html"><strong>Agent &amp; CI integrations</strong><span>Antigravity, Claude Code, Codex, DeepSeek Harness, and GitHub Actions</span></a>
-  <a href="rule-cards.html"><strong>Rule reference</strong><span>All 32 Codebase rules plus 4 diff-check guards, stable vs. preview maturity, capabilities, and legitimate exceptions</span></a>
+  <a href="rule-cards.html"><strong>Rule reference</strong><span>All 11 stable Codebase rules plus 4 diff-check guards, capabilities, and legitimate exceptions</span></a>
 </div>

@@ -482,11 +482,16 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
     LanguageSpec {
         capabilities: CAP_JAVA,
         dep_graph: None,
-        callable_kinds: &[METHOD_DECLARATION],
+        callable_kinds: &[
+            METHOD_DECLARATION,
+            "constructor_declaration",
+            "compact_constructor_declaration",
+        ],
         type_kinds: &[
             "class_declaration",
             "interface_declaration",
             "enum_declaration",
+            "record_declaration",
             "annotation_type_declaration",
         ],
         type_alt_name_field: None,
@@ -558,7 +563,7 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         type_kinds: &["structure", "inductive"],
         type_alt_name_field: None,
         type_member_kinds: &["field", "ctor_alt"],
-        import_kinds: &["import"],
+        import_kinds: &["import", "import_cmd"],
         rust_public_extra_kinds: &[],
         logical_op_tokens: LEAN_LOGICAL_OPS,
         interpolated_string_kind: Some("interpolated_str"),

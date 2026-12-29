@@ -3,18 +3,12 @@ set -euo pipefail
 
 repo_root="$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)"
 action_script="${repo_root}/scripts/action-run.sh"
-MODE_CHECK="check"
-MODE_ANALYZE="analyze"
-ANALYSIS_CODEBASE="codebase"
-BOOL_TRUE="true"
-BOOL_FALSE="false"
 
 stub_only=0
 if [ "${1:-}" = "--stub-only" ]; then
     stub_only=1
 fi
 
-RULE_LARGE_FILE="reforge.codebase.large_file"
 # shellcheck source=scripts/test-github-action-helpers.sh
 . "${repo_root}/scripts/test-github-action-helpers.sh"
 
@@ -91,7 +85,7 @@ PY
     out_json="${test_root}/out/report.json"
     out_sarif="${test_root}/out/report.sarif"
     run_analyze_case "analyze-full" \
-        INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+        INPUT_ANALYSIS="codebase" \
         INPUT_JSON_FILE="$out_json" \
         INPUT_SARIF_FILE="$out_sarif" \
         INPUT_EXTRA_ARGS="--ignore-path 'nonexistent dir/*' --ignore-path \"\$(echo_not_eval)\""
@@ -105,26 +99,26 @@ PY
     [ -s "$out_json" ] && [ -s "$out_sarif" ] || fail_assert "analyze-full missing output files"
     grep -q '"schema_version": 28' "$out_json" || fail_assert "JSON report must be schema 28"
     grep -q '"version": "2.1.0"' "$out_sarif" || fail_assert "SARIF report must be 2.1.0"
-    assert_summary_has "$RULE_LARGE_FILE" "Step summary missing large_file finding"
+    assert_summary_has 'reforge.codebase.large_file' "Step summary missing large_file finding"
     printf '%s\n' '[PASS] Case 1: analyze mode with JSON, SARIF, step summary, and safe quoting'
 
     # Case 2: analyze mode with failing gate (blocking vs advisory)
     gate_sarif="${test_root}/out/gate.sarif"
     run_analyze_case "analyze-gate-fail" \
-        INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+        INPUT_ANALYSIS="codebase" \
         INPUT_GATE="all" \
-        INPUT_GATE_RULES="$RULE_LARGE_FILE" \
+        INPUT_GATE_RULES="reforge.codebase.large_file" \
         INPUT_SARIF_FILE="$gate_sarif" \
-        INPUT_ADVISORY="$BOOL_FALSE"
+        INPUT_ADVISORY="false"
 
     assert_exit_nonzero "analyze-gate-fail should exit non-zero"
     assert_raw_exit_nonzero "analyze-gate-fail output exit-code should be non-zero"
     [ -s "$gate_sarif" ] || fail_assert "SARIF should still be emitted on gate failure"
 
     run_analyze_case "analyze-gate-advisory" \
-        INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+        INPUT_ANALYSIS="codebase" \
         INPUT_GATE="all" \
-        INPUT_GATE_RULES="$RULE_LARGE_FILE" \
+        INPUT_GATE_RULES="reforge.codebase.large_file" \
         INPUT_ADVISORY="true"
 
     assert_exit_zero "analyze-gate-advisory should exit 0"
@@ -132,7 +126,7 @@ PY
     printf '%s\n' '[PASS] Case 2: analyze gate failure and advisory mode'
 
     # Case 3: analyze mode with default temp JSON
-    run_analyze_case "analyze-default-json" INPUT_ANALYSIS="$ANALYSIS_CODEBASE"
+    run_analyze_case "analyze-default-json" INPUT_ANALYSIS="codebase"
 
     assert_exit_zero "analyze-default-json should exit 0"
     default_json="$(read_output_key "$LAST_OUTPUT_FILE" "json-file")"
@@ -160,10 +154,10 @@ PY
 
     # Case 5: check mode on dirty working-tree change (blocking + advisory)
     cp "${analyze_repo}/src/big.py" "${git_repo}/src/dirty.py"
-    run_check_case "check-dirty-fail" INPUT_ADVISORY="$BOOL_FALSE"
+    run_check_case "check-dirty-fail" INPUT_ADVISORY="false"
     assert_exit_nonzero "check-dirty-fail should fail on dirty oversized file"
     [ "$(read_output_key "$LAST_OUTPUT_FILE" "findings-count")" -ge 1 ] || fail_assert "check-dirty-fail should report >= 1 finding"
-    assert_summary_has "$RULE_LARGE_FILE" "check-dirty-fail summary missing rule"
+    assert_summary_has 'reforge.codebase.large_file' "check-dirty-fail summary missing rule"
     assert_summary_has 'src/dirty.py' "check-dirty-fail summary missing file location"
 
     run_check_case "check-dirty-advisory" INPUT_ADVISORY="true"
@@ -174,7 +168,7 @@ PY
 
     # Case 6: check mode anti-gaming config_tampering guard + allow-config-changes
     sed 's/max-file-lines = 10/max-file-lines = 999/' "${analyze_repo}/reforge.toml" > "${git_repo}/reforge.toml"
-    run_check_case "check-config-tamper" INPUT_ALLOW_CONFIG_CHANGES="$BOOL_FALSE"
+    run_check_case "check-config-tamper" INPUT_ALLOW_CONFIG_CHANGES="false"
     assert_exit_nonzero "check-config-tamper should block weakening reforge.toml"
     assert_summary_has 'reforge.anti_gaming.config_tampering' "check-config-tamper should report config_tampering"
 
@@ -235,11 +229,11 @@ PY
         printf '%s  %s\n' "$checksum" "$asset" > "${release_dir}/SHA256SUMS"
 
         run_action_case "download-verified" \
-            INPUT_MODE="$MODE_CHECK" \
+            INPUT_MODE="check" \
             INPUT_PATH="$git_repo" \
             INPUT_VERSION="$release_tag" \
             INPUT_RELEASE_BASE_URL="file://${test_root}/releases" \
-            INPUT_STEP_SUMMARY="$BOOL_FALSE"
+            INPUT_STEP_SUMMARY="false"
 
         assert_exit_zero "download-verified should pass"
         dl_bin="$(read_output_key "$LAST_OUTPUT_FILE" "binary-path")"
@@ -247,11 +241,11 @@ PY
 
         printf '%s  %s\n' '0000000000000000000000000000000000000000000000000000000000000000' "$asset" > "${release_dir}/SHA256SUMS"
         run_action_case "download-tampered" \
-            INPUT_MODE="$MODE_CHECK" \
+            INPUT_MODE="check" \
             INPUT_PATH="$git_repo" \
             INPUT_VERSION="$release_tag" \
             INPUT_RELEASE_BASE_URL="file://${test_root}/releases" \
-            INPUT_STEP_SUMMARY="$BOOL_FALSE"
+            INPUT_STEP_SUMMARY="false"
 
         assert_exit_nonzero "download-tampered must fail on SHA-256 mismatch"
         grep -Fq 'SHA-256 verification failed' "$LAST_LOG_FILE" || fail_assert "download-tampered should report SHA-256 verification error"
@@ -384,13 +378,13 @@ stub_json="${test_root}/stub-out/report.json"
 stub_sarif="${test_root}/stub-out/report.sarif"
 : > "$stub_log"
 run_action_case "stub-single-scan" \
-    INPUT_MODE="$MODE_ANALYZE" \
+    INPUT_MODE="analyze" \
     INPUT_PATH="$stub_workspace" \
-    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+    INPUT_ANALYSIS="codebase" \
     INPUT_JSON_FILE="$stub_json" \
     INPUT_SARIF_FILE="$stub_sarif" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
-    INPUT_STEP_SUMMARY="$BOOL_TRUE" \
+    INPUT_STEP_SUMMARY="true" \
     STUB_INVOCATIONS_LOG="$stub_log" \
     STUB_FINDINGS="2"
 
@@ -409,11 +403,11 @@ assert_summary_has '`PASS`' "stub-single-scan summary missing PASS"
 # Check mode must pass --analysis codebase consistently
 : > "$stub_log"
 run_action_case "stub-check-analysis" \
-    INPUT_MODE="$MODE_CHECK" \
+    INPUT_MODE="check" \
     INPUT_PATH="$stub_workspace" \
-    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+    INPUT_ANALYSIS="codebase" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
-    INPUT_STEP_SUMMARY="$BOOL_TRUE" \
+    INPUT_STEP_SUMMARY="true" \
     STUB_INVOCATIONS_LOG="$stub_log" \
     STUB_FINDINGS="0"
 assert_exit_zero "stub-check-analysis should exit 0"
@@ -421,7 +415,7 @@ grep -Fq -- '--analysis codebase' "$stub_log" || fail_assert "check mode must pa
 
 # Shallow-clone PR check must FAIL CLOSED even with stub
 run_action_case "stub-shallow-fail-closed" \
-    INPUT_MODE="$MODE_CHECK" \
+    INPUT_MODE="check" \
     INPUT_PATH="$stub_workspace" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
     GITHUB_EVENT_NAME="pull_request" \
@@ -432,7 +426,7 @@ grep -Fq 'fetch-depth: 0' "$LAST_LOG_FILE" || fail_assert "stub-shallow-fail-clo
 
 # Flag collision guards in extra-args
 run_action_case "stub-collide-analysis" \
-    INPUT_MODE="$MODE_CHECK" \
+    INPUT_MODE="check" \
     INPUT_PATH="$stub_workspace" \
     INPUT_EXTRA_ARGS="--analysis codebase" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
@@ -440,7 +434,7 @@ run_action_case "stub-collide-analysis" \
 assert_exit_nonzero "extra-args --analysis collision must fail"
 
 run_action_case "stub-collide-check-output" \
-    INPUT_MODE="$MODE_CHECK" \
+    INPUT_MODE="check" \
     INPUT_PATH="$stub_workspace" \
     INPUT_EXTRA_ARGS="--output human" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
@@ -453,14 +447,14 @@ stub_json2="${test_root}/stub-out/report2.json"
 stub_sarif2="${test_root}/stub-out/report2.sarif"
 : > "$stub_log"
 run_action_case "stub-custom-output" \
-    INPUT_MODE="$MODE_ANALYZE" \
+    INPUT_MODE="analyze" \
     INPUT_PATH="$stub_workspace" \
-    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+    INPUT_ANALYSIS="codebase" \
     INPUT_JSON_FILE="$stub_json2" \
     INPUT_SARIF_FILE="$stub_sarif2" \
     INPUT_EXTRA_ARGS="--output human --output-file '${stub_human}'" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
-    INPUT_STEP_SUMMARY="$BOOL_TRUE" \
+    INPUT_STEP_SUMMARY="true" \
     STUB_INVOCATIONS_LOG="$stub_log" \
     STUB_FINDINGS="1"
 
@@ -474,14 +468,14 @@ grep -Fq -- "--json-output ${stub_json2}" "$stub_log" || fail_assert "Custom --o
 stub_gate_sarif="${test_root}/stub-out/gate.sarif"
 : > "$stub_log"
 run_action_case "stub-gate-advisory" \
-    INPUT_MODE="$MODE_ANALYZE" \
+    INPUT_MODE="analyze" \
     INPUT_PATH="$stub_workspace" \
-    INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
+    INPUT_ANALYSIS="codebase" \
     INPUT_GATE="all" \
     INPUT_SARIF_FILE="$stub_gate_sarif" \
-    INPUT_ADVISORY="$BOOL_TRUE" \
+    INPUT_ADVISORY="true" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
-    INPUT_STEP_SUMMARY="$BOOL_TRUE" \
+    INPUT_STEP_SUMMARY="true" \
     STUB_INVOCATIONS_LOG="$stub_log" \
     STUB_FINDINGS="3" \
     STUB_EXIT_CODE="1"
@@ -491,11 +485,11 @@ assert_raw_exit_nonzero "stub-gate-advisory should preserve raw non-zero exit co
 assert_summary_has 'FAIL (advisory)' "stub-gate-advisory missing FAIL (advisory)"
 
 run_action_case "stub-exit2-fail-closed" \
-    INPUT_MODE="$MODE_CHECK" \
+    INPUT_MODE="check" \
     INPUT_PATH="$stub_workspace" \
-    INPUT_ADVISORY="$BOOL_TRUE" \
+    INPUT_ADVISORY="true" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
-    INPUT_STEP_SUMMARY="$BOOL_TRUE" \
+    INPUT_STEP_SUMMARY="true" \
     STUB_INVOCATIONS_LOG="$stub_log" \
     STUB_BEHAVIOR="crash"
 assert_exit_nonzero "exit 2 operational error MUST fail closed even when advisory=true"

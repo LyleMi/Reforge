@@ -10,20 +10,15 @@ Reforge ships native plugin manifests, agent skills, native cross-platform Stop 
 | **DeepSeek Harness (`dsh`)** | `integrations/dsh/cordis.patch.yml`, `hooks/dsh-hooks.json` | Native `reforge hook stop --agent dsh` via `@deepseek-ai/dsh-hooks-claude-code` | `--agent dsh` | `--agent dsh` |
 | **GitHub Actions** | `action.yml` (`uses: LyleMi/Reforge@v0.5.0`) | PR `check` / `analyze` + native `reforge summary` | — | See [GitHub Action](github-action.md) |
 
-Additional portable instruction/skill targets supported by `scripts/install-agent-workflow.{sh,ps1}`: `gemini`, `opencode`, `codebuddy`, `cursor`, `generic`, and `all`.
+Additional portable instruction/skill targets supported by `scripts/install-agent-workflow.sh`: `gemini`, `opencode`, `codebuddy`, `cursor`, `generic`, and `all`.
 
 ## Quick install (release binary + skill)
 
-The verified release installers download the platform binary (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, Windows `x86_64`), verify `SHA256SUMS` and `reforge --version`, install `reforge` atomically, and place the `reforge-analyze` skill into your chosen agent (`codex` default, `claude`, `agy`, `dsh`, or `all`):
+The verified Unix release installer downloads the platform binary (Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`), verifies `SHA256SUMS` and `reforge --version`, installs `reforge` atomically, and places the `reforge-analyze` skill into your chosen agent (`codex` default, `claude`, `agy`, `dsh`, or `all`). On Windows, install via `cargo install reforge-cli --version 0.5.0 --locked`.
 
 ```sh
 # Linux / macOS — replace `agy` with `claude`, `codex`, `dsh`, or `all`
 curl -fsSL https://raw.githubusercontent.com/LyleMi/Reforge/v0.5.0/scripts/install.sh | sh -s -- --version v0.5.0 --agent agy
-```
-
-```powershell
-# Windows x86_64 — replace `agy` with `claude`, `codex`, `dsh`, or `all`
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/LyleMi/Reforge/v0.5.0/scripts/install.ps1))) -Version v0.5.0 -Agent agy
 ```
 
 Skill destinations (with environment overrides):
@@ -34,20 +29,20 @@ Skill destinations (with environment overrides):
 - `dsh`: `${DSH_HOME:-~/.dsh}/skills/reforge-analyze/SKILL.md`
 - `all`: installs to all four destinations.
 
-Pass `--skip-skill` / `-SkipSkill` to install only the binary.
+Pass `--skip-skill` to install only the binary.
 
 ## Non-destructive instruction installs
 
-When `scripts/install-agent-workflow.{sh,ps1}` updates `CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, or `CODEBUDDY.md`, it **never overwrites** your existing instructions. Instead, it atomically upserts a fenced managed block (`<!-- reforge:start -->` ... `<!-- reforge:end -->`), preserving all user content before and after the block verbatim across installs and `--force` updates.
+When `scripts/install-agent-workflow.sh` updates `CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, or `CODEBUDDY.md`, it **never overwrites** your existing instructions. Instead, it atomically upserts a fenced managed block (`<!-- reforge:start -->` ... `<!-- reforge:end -->`), preserving all user content before and after the block verbatim across installs and `--force` updates.
 
 ## Antigravity (`agy`)
 
 Reforge ships an Antigravity-native plugin layout at the repository root:
 
 - `.antigravity-plugin/plugin.json`: plugin metadata (`name: "reforge"`, synced with CLI `0.5.0`).
-- `hooks.json`: root hook registry (`"reforge-check"`) wiring `"Stop"` directly to `reforge hook stop --agent agy` — works natively on Windows, macOS, and Linux with no POSIX `sh` or PowerShell wrapper scripts.
+- `hooks.json`: root hook registry (`"reforge-check"`) wiring `"Stop"` directly to `reforge hook stop --agent agy` — works natively on Windows, macOS, and Linux with no shell wrapper scripts.
 
-Install from a Reforge checkout (pass `--skip-cli` / `-SkipCli` if `reforge` is already installed; override global root with `AGY_CONFIG_HOME` or `--root-dir` / `-RootDir`):
+Install from a Reforge checkout (pass `--skip-cli` if `reforge` is already installed; override global root with `AGY_CONFIG_HOME` or `--root-dir`):
 
 ```sh
 # Global plugin (${AGY_CONFIG_HOME:-~/.gemini/config}/plugins/reforge)
@@ -61,11 +56,6 @@ scripts/install-agent-workflow.sh --agent agy --project-dir /path/to/repo --skip
 
 # Project-local skills + AGENTS.md (<DIR>/.agents/skills/reforge-analyze + <DIR>/AGENTS.md)
 scripts/install-agent-workflow.sh --agent agy --project-dir /path/to/repo --skills-only --skip-cli
-```
-
-```powershell
-scripts\install-agent-workflow.ps1 -Agent agy -SkipCli
-scripts\install-agent-workflow.ps1 -Agent agy -ProjectDir C:\path\to\repo -SkipCli
 ```
 
 ## Claude Code (`claude`)
@@ -88,12 +78,6 @@ scripts/install-agent-workflow.sh --agent claude --project-dir /path/to/repo --s
 scripts/install-agent-workflow.sh --agent claude --plugin-dir /path/to/claude-plugin/reforge --skip-cli
 ```
 
-```powershell
-scripts\install-agent-workflow.ps1 -Agent claude -SkipCli
-scripts\install-agent-workflow.ps1 -Agent claude -ProjectDir C:\path\to\repo -SkipCli
-scripts\install-agent-workflow.ps1 -Agent claude -PluginDir C:\path\to\claude-plugin\reforge -SkipCli
-```
-
 ## DeepSeek Harness (`dsh`)
 
 Reforge supports DeepSeek Harness skill discovery (`.dsh/skills`, `~/.dsh/skills`, and cross-agent `.agents/skills`) and ships `hooks/dsh-hooks.json` (`reforge hook stop --agent dsh`) plus `integrations/dsh/cordis.patch.yml` for `@deepseek-ai/dsh-hooks-claude-code`.
@@ -106,11 +90,6 @@ scripts/install-agent-workflow.sh --agent dsh --skip-cli
 
 # Project-local (<DIR>/.dsh/{skills/reforge-analyze, hooks/dsh-hooks.json, cordis.patch.reforge.yml} + <DIR>/AGENTS.md)
 scripts/install-agent-workflow.sh --agent dsh --project-dir /path/to/repo --skip-cli
-```
-
-```powershell
-scripts\install-agent-workflow.ps1 -Agent dsh -SkipCli
-scripts\install-agent-workflow.ps1 -Agent dsh -ProjectDir C:\path\to\repo -SkipCli
 ```
 
 ## OpenAI Codex (`codex`)
@@ -128,14 +107,9 @@ scripts/install-agent-workflow.sh --agent codex --skills-only --skip-cli
 scripts/install-agent-workflow.sh --agent codex --project-dir /path/to/repo --skip-cli
 ```
 
-```powershell
-scripts\install-agent-workflow.ps1 -Agent codex -SkipCli
-scripts\install-agent-workflow.ps1 -Agent codex -ProjectDir C:\path\to\repo -SkipCli
-```
-
 ## GitHub Actions
 
-Use the official composite action `LyleMi/Reforge@v0.5.0` to run diff-scoped structural and anti-gaming checks on pull requests, or full-repository SARIF/HTML/baseline gates:
+Use the official composite action `LyleMi/Reforge@v0.5.0` to run diff-scoped structural and anti-gaming checks on pull requests, or full-repository SARIF/baseline gates:
 
 ```yaml
 name: Reforge Check
@@ -155,10 +129,10 @@ jobs:
           mode: check
 ```
 
-See [GitHub Action](github-action.md) for [SARIF & Code Scanning upload](github-action.md#full-analysis-with-sarif-and-github-code-scanning), [HTML report artifact publishing](github-action.md#standalone-html-report-artifact), [baseline & acceptance gating](github-action.md#baseline-and-acceptance-gating), and the full [inputs](github-action.md#inputs) and [outputs](github-action.md#outputs) reference.
+See [GitHub Action](github-action.md) for [SARIF & Code Scanning upload](github-action.md#full-analysis-with-sarif-and-github-code-scanning), [baseline & acceptance gating](github-action.md#baseline-and-acceptance-gating), and the full [inputs](github-action.md#inputs) and [outputs](github-action.md#outputs) reference.
 
 ## Hook safety & contract guarantees
 
 - **No silent gaming:** Distributed skills and Stop hooks instruct agents never to suppress warnings via bare waivers, threshold weakening, line-golfing, trivial pass-through wrappers, or weakened/deleted tests—and `reforge check` enforces config-tampering, test-weakening, and coverage-regression guards automatically.
-- **Native cross-platform fail-closed Stop hook (`reforge hook stop`):** Parses stdin JSON via `serde_json`, enforces loop guards (`continuationActive` / `stop_hook_active`), passes on clean worktrees with valid config, and **fails closed** on BOTH `check` findings and broken/invalid `reforge.toml`. Set `REFORGE_STOP_HOOK_SKIP=1` only when explicitly bypassing a hook.
+- **Native cross-platform fail-closed Stop hook (`reforge hook stop`):** Parses stdin JSON via `serde_json`, enforces loop guards (`continuationActive` / `stop_hook_active`), passes on clean worktrees with valid config, and **fails closed** on `check` findings, broken/invalid `reforge.toml`, malformed stdin JSON, or nonexistent target directories. Set `REFORGE_STOP_HOOK_SKIP=1` only when explicitly bypassing a hook.
 - **Version-checked skills:** Distributed skills pin CLI `0.5.0` and report schema `28` so agents stop instead of misinterpreting a mismatched CLI.

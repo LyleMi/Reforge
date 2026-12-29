@@ -154,12 +154,20 @@ impl DependencyResolver<'_> {
                 continue;
             }
             let candidate = normalize_lookup_path(&parent.join(&specifier));
-            match resolve_file_candidate(
-                &candidate,
-                Some(dep_spec),
-                dep_spec.extensions,
-                self.index,
-            ) {
+            let resolved = if specifier == "." || specifier.ends_with('/') {
+                resolve_directory_index(&candidate, Some(dep_spec), dep_spec.extensions, self.index)
+                    .or_else(|| {
+                        resolve_file_candidate(
+                            &candidate,
+                            Some(dep_spec),
+                            dep_spec.extensions,
+                            self.index,
+                        )
+                    })
+            } else {
+                resolve_file_candidate(&candidate, Some(dep_spec), dep_spec.extensions, self.index)
+            };
+            match resolved {
                 Some(target) => self
                     .graph
                     .add_edge(parsed.file.display_path.clone(), target),
@@ -382,7 +390,7 @@ fn resolve_python_in_root(
     resolved: &mut BTreeSet<String>,
 ) {
     if import.module.is_empty() {
-        let mut found_named = false;
+        let mut unresolved_named = false;
         for name in &import.names {
             if let Some(target) = resolve_file_candidate(
                 &search_root.join(name),
@@ -391,10 +399,13 @@ fn resolve_python_in_root(
                 index,
             ) {
                 resolved.insert(target);
-                found_named = true;
+            } else {
+                unresolved_named = true;
             }
         }
-        if !found_named && let Some(init) = indexed_path(&search_root.join("__init__.py"), index) {
+        if (import.names.is_empty() || unresolved_named)
+            && let Some(init) = indexed_path(&search_root.join("__init__.py"), index)
+        {
             resolved.insert(init);
         }
         return;
@@ -492,6 +503,21 @@ fn resolve_file_candidate(
     extensionless_file_candidates(&candidate, dep_spec, extensions)
         .into_iter()
         .find_map(|path| indexed_path(&path, index))
+}
+
+fn resolve_directory_index(
+    candidate: &Path,
+    dep_spec: Option<DepGraphSpec>,
+    extensions: &[&str],
+    index: &BTreeMap<PathBuf, String>,
+) -> Option<String> {
+    let candidate = normalize_lookup_path(candidate);
+    match dep_spec.and_then(|spec| spec.directory_index_file) {
+        Some(index_file) => indexed_path(&candidate.join(index_file), index),
+        None => extensions
+            .iter()
+            .find_map(|extension| indexed_path(&candidate.join(format!("index.{extension}")), index)),
+    }
 }
 
 fn indexed_path(candidate: &Path, index: &BTreeMap<PathBuf, String>) -> Option<String> {

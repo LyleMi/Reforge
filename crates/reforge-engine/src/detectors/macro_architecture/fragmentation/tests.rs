@@ -471,3 +471,70 @@ pub fn run(src: &str) -> usize {
     let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
     assert!(detections.is_empty(), "{detections:#?}");
 }
+
+#[test]
+fn excludes_documented_serde_struct_and_keeps_same_name_bags_scoped_by_visibility() {
+    let sources = vec![
+        SourceFile::new(
+            "src/a/mod.rs",
+            r#"
+#[derive(Debug, Serialize)]
+/// Wire representation documented between derive and struct.
+struct DocumentedWire<'a> {
+    a: &'a str,
+    b: &'a str,
+    c: &'a str,
+}
+
+fn use_wire(w: DocumentedWire<'_>) -> usize { w.a.len() }
+
+struct SharedName<'a> {
+    a: &'a str,
+    b: &'a str,
+    c: &'a str,
+}
+
+fn consume_a(s: SharedName<'_>) -> usize { s.a.len() }
+
+pub fn run_a() -> usize {
+    use_wire(DocumentedWire { a: "1", b: "2", c: "3" })
+        + consume_a(SharedName { a: "1", b: "2", c: "3" })
+}
+"#,
+        ),
+        SourceFile::new(
+            "src/b/mod.rs",
+            r#"
+struct SharedName<'a> {
+    a: &'a str,
+    b: &'a str,
+    c: &'a str,
+}
+
+fn consume_b(s: SharedName<'_>) -> usize { s.a.len() }
+
+pub fn run_b() -> usize {
+    consume_b(SharedName { a: "1", b: "2", c: "3" })
+}
+"#,
+        ),
+    ];
+
+    let parsed = parse_source_files(&sources).unwrap();
+    let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
+    let paths_and_names: BTreeSet<(&str, &str)> = detections
+        .iter()
+        .filter_map(|d| match &d.subject {
+            DetectedSubject::Symbol { name, .. } => Some((d.path.as_str(), name.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        paths_and_names,
+        BTreeSet::from([
+            ("src/a/mod.rs", "SharedName"),
+            ("src/b/mod.rs", "SharedName"),
+        ]),
+        "{detections:#?}"
+    );
+}

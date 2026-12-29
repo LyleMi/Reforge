@@ -56,10 +56,11 @@ fn hash_measurements(digest: &mut Sha256, measurements: &[Measurement]) {
             .cmp(&right.name)
             .then(left.unit.cmp(&right.unit))
             .then(left.value.total_cmp(&right.value))
-            .then_with(|| {
-                left.threshold
-                    .unwrap_or(f64::NAN)
-                    .total_cmp(&right.threshold.unwrap_or(f64::NAN))
+            .then_with(|| match (left.threshold, right.threshold) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(a), Some(b)) => a.total_cmp(&b),
             })
             .then(left.comparison.cmp(&right.comparison))
     });
@@ -104,12 +105,40 @@ pub(crate) fn canonical_path(path: &str) -> String {
     if normalized.is_empty() {
         return String::new();
     }
-    let is_abs = normalized.starts_with('/');
+    let (prefix, rest, is_abs) = split_canonical_root(&normalized);
     let mut parts: Vec<&str> = Vec::new();
-    for part in normalized.split('/') {
+    for part in rest.split('/') {
         push_canonical_segment(&mut parts, part, is_abs);
     }
-    format_canonical_parts(&parts, is_abs)
+    format_canonical_parts(prefix, &parts, is_abs)
+}
+
+fn split_canonical_root(normalized: &str) -> (&str, &str, bool) {
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let is_abs = bytes.get(2) == Some(&b'/');
+        let rest = if is_abs {
+            &normalized[3..]
+        } else {
+            &normalized[2..]
+        };
+        return (&normalized[..2], rest, is_abs);
+    }
+    if let Some(after_unc) = normalized.strip_prefix("//") {
+        let mut segments = after_unc.splitn(3, '/');
+        if let (Some(server), Some(share)) = (segments.next(), segments.next())
+            && !server.is_empty()
+            && !share.is_empty()
+        {
+            let prefix_len = 2 + server.len() + 1 + share.len();
+            let rest = segments.next().unwrap_or("");
+            return (&normalized[..prefix_len], rest, true);
+        }
+    }
+    if let Some(rest) = normalized.strip_prefix('/') {
+        return ("/", rest, true);
+    }
+    ("", normalized, false)
 }
 
 fn push_canonical_segment<'a>(parts: &mut Vec<&'a str>, part: &'a str, is_abs: bool) {
@@ -126,11 +155,25 @@ fn push_canonical_segment<'a>(parts: &mut Vec<&'a str>, part: &'a str, is_abs: b
     }
 }
 
-fn format_canonical_parts(parts: &[&str], is_abs: bool) -> String {
-    match (is_abs, parts.is_empty()) {
-        (true, true) => "/".into(),
-        (true, false) => format!("/{}", parts.join("/")),
-        (false, true) => ".".into(),
-        (false, false) => parts.join("/"),
+fn format_canonical_parts(prefix: &str, parts: &[&str], is_abs: bool) -> String {
+    if prefix == "/" {
+        return if parts.is_empty() {
+            "/".into()
+        } else {
+            format!("/{}", parts.join("/"))
+        };
+    }
+    if !prefix.is_empty() {
+        return match (is_abs, parts.is_empty()) {
+            (true, true) => format!("{prefix}/"),
+            (true, false) => format!("{prefix}/{}", parts.join("/")),
+            (false, true) => prefix.to_owned(),
+            (false, false) => format!("{prefix}{}", parts.join("/")),
+        };
+    }
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
     }
 }

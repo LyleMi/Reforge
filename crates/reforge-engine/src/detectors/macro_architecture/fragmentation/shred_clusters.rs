@@ -177,6 +177,9 @@ fn evaluate_directory_cluster(
     for child in children {
         let child_signals = signals_by_path.get(child)?;
         stats.line_counts.push(child_signals.line_count);
+        if child_signals.family != Some(LanguageFamily::Rust) {
+            stats.non_rust_count += 1;
+        }
         let sibling_out_count = outgoing.get(child).map_or(0, |targets| {
             targets
                 .iter()
@@ -288,7 +291,6 @@ fn record_cluster_child(
         return;
     }
 
-    stats.non_rust_count += 1;
     let imports_parent = outgoing
         .get(child_path)
         .is_some_and(|targets| targets.contains(parent_path));
@@ -339,7 +341,7 @@ fn extract_file_signals(path: &str, file: &ParsedSourceFile) -> FileSignals {
     let root = file.tree.root_node();
     let mut signals = FileSignals {
         family: Some(file.family),
-        line_count: root.end_position().row + 1,
+        line_count: file.file.source.lines().count(),
         ..Default::default()
     };
     if file.family != LanguageFamily::Rust {

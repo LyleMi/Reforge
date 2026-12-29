@@ -59,22 +59,22 @@ impl ScanSignalContext<'_> {
 fn merge_structure_raw_metrics(scan: &mut WorkspaceIndex) {
     let structure_metrics = collect_raw_structure_metrics(&scan.parsed_sources);
     let mut file_by_path = BTreeMap::new();
-    let mut fn_by_key = BTreeMap::new();
-    let mut type_by_key = BTreeMap::new();
+    let mut fns_by_path = BTreeMap::<String, std::collections::VecDeque<_>>::new();
+    let mut types_by_path = BTreeMap::<String, std::collections::VecDeque<_>>::new();
 
     for metric in structure_metrics {
+        let fn_queue = fns_by_path.entry(metric.path.clone()).or_default();
         for function in metric.functions {
-            fn_by_key.insert(
-                (function.path.clone(), function.line, function.name.clone()),
-                (
-                    function.complexity,
-                    function.nesting_depth,
-                    function.parameter_count,
-                ),
-            );
+            fn_queue.push_back((
+                function.line,
+                function.complexity,
+                function.nesting_depth,
+                function.parameter_count,
+            ));
         }
+        let type_queue = types_by_path.entry(metric.path.clone()).or_default();
         for ty in metric.types {
-            type_by_key.insert((ty.path.clone(), ty.line, ty.name.clone()), ty.member_count);
+            type_queue.push_back((ty.line, ty.member_count));
         }
         file_by_path.insert(metric.path, (metric.imports, metric.public_items));
     }
@@ -86,8 +86,9 @@ fn merge_structure_raw_metrics(scan: &mut WorkspaceIndex) {
         }
     }
     for function in &mut scan.raw_metrics.functions {
-        if let Some(&(complexity, nesting_depth, parameter_count)) =
-            fn_by_key.get(&(function.path.clone(), function.line, function.name.clone()))
+        if let Some(queue) = fns_by_path.get_mut(&function.path)
+            && let Some(pos) = queue.iter().position(|(line, ..)| *line == function.line)
+            && let Some((_, complexity, nesting_depth, parameter_count)) = queue.remove(pos)
         {
             function.complexity = complexity;
             function.nesting_depth = nesting_depth;
@@ -95,7 +96,10 @@ fn merge_structure_raw_metrics(scan: &mut WorkspaceIndex) {
         }
     }
     for ty in &mut scan.raw_metrics.types {
-        if let Some(&member_count) = type_by_key.get(&(ty.path.clone(), ty.line, ty.name.clone())) {
+        if let Some(queue) = types_by_path.get_mut(&ty.path)
+            && let Some(pos) = queue.iter().position(|(line, _)| *line == ty.line)
+            && let Some((_, member_count)) = queue.remove(pos)
+        {
             ty.member_count = member_count;
         }
     }

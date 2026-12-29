@@ -33,7 +33,7 @@ pub(crate) use progress::{NoopProgress, ProgressSink};
 use signals::ScanSignalContext;
 use walk::scan_sources;
 
-const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
+pub(crate) const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
     "dist",
     "build",
@@ -65,13 +65,13 @@ struct WorkspaceIndex {
     source_failures: Vec<SourceFailure>,
     unresolved_dependency_edges: usize,
     unresolved_dependency_edges_by_file: BTreeMap<String, usize>,
-    emitted_by_kind: BTreeMap<Rule, usize>,
 }
 
 #[derive(Debug, Default)]
 struct WorkspacePlan {
     ignore_policy_digest: String,
     source_files: Vec<PathBuf>,
+    source_failures: Vec<SourceFailure>,
     directory_source_files: BTreeMap<PathBuf, usize>,
     directories_scanned: usize,
 }
@@ -106,13 +106,28 @@ impl ExecutionPlan {
     }
 }
 
-pub(crate) fn run_with_plan(
+pub(crate) fn run_with_plan_and_overrides(
     effective: &ResolvedConfig,
     progress: &mut dyn ProgressSink,
     plan: ExecutionPlan,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
 ) -> Result<RunResult> {
     let root = crate::pathing::resolve_scan_root(&effective.args.path)?;
-    run_with_effective(progress, plan, root, effective)
+    let normalized_overrides = normalize_source_overrides(source_overrides);
+    run_with_effective(progress, plan, root, effective, &normalized_overrides)
+}
+
+fn normalize_source_overrides(
+    raw: &BTreeMap<PathBuf, Option<String>>,
+) -> BTreeMap<PathBuf, Option<String>> {
+    raw.iter()
+        .map(|(path, content)| {
+            let clean = crate::pathing::normalize_lookup_path(
+                &crate::pathing::strip_verbatim_prefix(path),
+            );
+            (clean, content.clone())
+        })
+        .collect()
 }
 
 fn run_with_effective(
@@ -120,10 +135,12 @@ fn run_with_effective(
     plan: ExecutionPlan,
     root: PathBuf,
     effective: &ResolvedConfig,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
 ) -> Result<RunResult> {
     let started_at = Instant::now();
     let source_revision = crate::pathing::git_revision(&root);
-    let (mut scan, churn_summary) = collect_scan_observations(&root, effective, plan, progress)?;
+    let (mut scan, churn_summary) =
+        collect_scan_observations(&root, effective, plan, progress, source_overrides)?;
     scan.detections.retain(|detection| {
         analysis_name(detection.kind) != reforge_schema::ANALYSIS_CODEBASE
             || plan.wants(detection.kind)
@@ -134,7 +151,6 @@ fn run_with_effective(
         &scan.codebase_sources,
         &scan.parsed_sources,
     );
-    scan.emitted_by_kind = counts_by_kind(&scan.detections);
     let suppression_summary =
         apply_post_score_detection_controls(&mut scan, &root, &effective.suppressions)?;
     let manifest = rule_registry();
@@ -182,11 +198,12 @@ fn collect_scan_observations(
     effective: &ResolvedConfig,
     plan: ExecutionPlan,
     progress: &mut dyn ProgressSink,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
 ) -> Result<(WorkspaceIndex, crate::model::ChurnSummary)> {
     let args = &effective.args;
     let architecture = &effective.architecture;
     let mut scan = WorkspaceIndex::default();
-    let source_plan = collect_source_scan_plan(root, args)?;
+    let source_plan = collect_source_scan_plan(root, args, source_overrides)?;
     let total_source_files = progress
         .wants_detailed_progress()
         .then_some(source_plan.source_files.len());
@@ -197,6 +214,7 @@ fn collect_scan_observations(
         plan,
         total_source_files,
         progress,
+        source_overrides,
         &mut scan,
     )?;
     ScanSignalContext {
@@ -248,12 +266,4 @@ fn apply_post_score_detection_controls(
         suppressions,
     )?;
     Ok(telemetry.suppression_summary)
-}
-
-fn counts_by_kind(detections: &[DetectedEvidence]) -> BTreeMap<Rule, usize> {
-    let mut counts = BTreeMap::new();
-    for detection in detections {
-        *counts.entry(detection.kind).or_insert(0) += 1;
-    }
-    counts
 }

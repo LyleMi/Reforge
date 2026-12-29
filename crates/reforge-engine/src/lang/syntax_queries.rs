@@ -118,7 +118,9 @@ pub(crate) fn comment_body(raw: &str) -> String {
             .join(" ");
     }
     if let Some(inner) = trimmed
-        .strip_prefix("/-")
+        .strip_prefix("/--")
+        .or_else(|| trimmed.strip_prefix("/-!"))
+        .or_else(|| trimmed.strip_prefix("/-"))
         .and_then(|rest| rest.strip_suffix("-/"))
     {
         return inner.trim().to_string();
@@ -131,6 +133,30 @@ pub(crate) fn comment_body(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn clean_block_comment_line(line: &str, is_c_block: bool) -> String {
+    let trimmed = line.trim();
+    let stripped = if is_c_block {
+        let without_open = trimmed.strip_prefix("/*").unwrap_or(trimmed).trim_start();
+        let without_close = without_open
+            .strip_suffix("*/")
+            .unwrap_or(without_open)
+            .trim_end();
+        without_close.trim_start_matches('*').trim()
+    } else {
+        let without_open = trimmed
+            .strip_prefix("/--")
+            .or_else(|| trimmed.strip_prefix("/-!"))
+            .or_else(|| trimmed.strip_prefix("/-"))
+            .unwrap_or(trimmed)
+            .trim_start();
+        without_open
+            .strip_suffix("-/")
+            .unwrap_or(without_open)
+            .trim()
+    };
+    stripped.to_string()
+}
+
 /// Extract `(1-based line, comment text)` pairs from a parsed Tree-sitter tree.
 pub(crate) fn extract_comment_lines_in_tree(tree: &Tree, source: &str) -> Vec<(usize, String)> {
     let mut lines = Vec::new();
@@ -139,8 +165,15 @@ pub(crate) fn extract_comment_lines_in_tree(tree: &Tree, source: &str) -> Vec<(u
             continue;
         };
         let start_line = node.start_position().row + 1;
+        let trimmed = raw.trim();
+        let is_c_block = trimmed.starts_with("/*");
+        let is_lean_block = trimmed.starts_with("/-");
         for (offset, line) in raw.lines().enumerate() {
-            let text = comment_body(line);
+            let text = if is_c_block || is_lean_block {
+                clean_block_comment_line(line, is_c_block)
+            } else {
+                comment_body(line)
+            };
             if !text.is_empty() {
                 lines.push((start_line + offset, text));
             }
@@ -161,25 +194,19 @@ pub(crate) fn strip_comments_in_tree(tree: &Tree, source: &str) -> String {
 /// Replace all Tree-sitter comment and string-literal nodes with spaces while
 /// preserving line endings.
 pub(crate) fn strip_comments_and_strings_in_tree(tree: &Tree, source: &str) -> String {
-    let mut ranges: Vec<Range<usize>> = collect_comment_nodes(tree)
-        .into_iter()
-        .map(|node| node.byte_range())
-        .collect();
-    collect_string_ranges(tree.root_node(), &mut ranges);
+    let mut ranges = Vec::new();
+    collect_comment_and_string_ranges(tree.root_node(), &mut ranges);
     blank_byte_ranges(source, &ranges)
 }
 
-fn collect_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>>) {
+fn collect_comment_and_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>>) {
     let kind = node.kind();
-    if is_comment_node_kind(kind) {
-        return;
-    }
-    if is_string_literal_kind(kind) || is_char_literal_kind(kind) {
+    if is_comment_node_kind(kind) || is_string_literal_kind(kind) || is_char_literal_kind(kind) {
         out.push(node.byte_range());
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_string_ranges(child, out);
+        collect_comment_and_string_ranges(child, out);
     }
 }

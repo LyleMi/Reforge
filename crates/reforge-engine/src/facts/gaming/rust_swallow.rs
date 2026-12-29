@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
 
-use crate::facts::context::collect_line_comments;
+use crate::facts::context::{collect_comment_only_lines, collect_line_comments};
 use crate::index::ParsedSourceFile;
 use crate::lang::{FUNCTION_ITEM, LanguageSpec, comment_body, is_comment_node_kind};
 
@@ -63,65 +63,110 @@ pub(super) fn extract_rust_silent_swallows(
 ) {
     let source = parsed.file.source.as_ref();
     let line_comments = collect_line_comments(parsed, spec);
-    walk_rust_swallows(
-        parsed.tree.root_node(),
+    let comment_only_lines = collect_comment_only_lines(parsed, spec);
+    let ctx = RustSwallowContext {
         source,
         spec,
         path,
-        &line_comments,
-        out,
-    );
+        line_comments: &line_comments,
+        comment_only_lines: &comment_only_lines,
+    };
+    ctx.walk(parsed.tree.root_node(), out);
 }
 
-fn walk_rust_swallows(
-    node: Node<'_>,
-    source: &str,
+struct RustSwallowContext<'a> {
+    source: &'a str,
     spec: &'static LanguageSpec,
-    path: &str,
-    line_comments: &BTreeMap<usize, Vec<String>>,
-    out: &mut Vec<GamingFinding>,
-) {
-    if (spec.is_inline_test_module)(node, source) || is_comment_node_kind(node.kind()) {
-        return;
-    }
-    if node.kind() == FUNCTION_ITEM
-        && node
-            .child_by_field_name("name")
-            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-            .map(str::trim)
-            == Some("drop")
-    {
-        return;
-    }
+    path: &'a str,
+    line_comments: &'a BTreeMap<usize, Vec<String>>,
+    comment_only_lines: &'a BTreeSet<usize>,
+}
 
-    let line = node.start_position().row + 1;
-    if !line_has_substantive_comment(line, line_comments) {
-        let finding = match node.kind() {
-            "match_arm" => check_rust_err_arm(node, source),
-            "if_expression" => check_rust_if_let_ok(node, source),
-            "expression_statement" => check_rust_dot_ok_stmt(node, source),
-            "let_declaration" => check_rust_let_underscore(node, source),
-            _ => None,
-        };
-        if let Some(msg) = finding {
-            push_gaming(out, GamingKind::SilentSwallow, path, line, msg);
+impl RustSwallowContext<'_> {
+    fn walk(&self, node: Node<'_>, out: &mut Vec<GamingFinding>) {
+        if (self.spec.is_inline_test_module)(node, self.source) || is_comment_node_kind(node.kind())
+        {
+            return;
+        }
+        if is_rust_drop_trait_method(node, self.source) {
+            return;
+        }
+
+        let line = node.start_position().row + 1;
+        if !self.has_nearby_substantive_comment(line) {
+            let finding = match node.kind() {
+                "match_arm" => check_rust_err_arm(node, self.source),
+                "if_expression" => check_rust_if_let_ok(node, self.source),
+                "expression_statement" => check_rust_dot_ok_stmt(node, self.source),
+                "let_declaration" => check_rust_let_underscore(node, self.source),
+                _ => None,
+            };
+            if let Some(msg) = finding {
+                push_gaming(out, GamingKind::SilentSwallow, self.path, line, msg);
+            }
+        }
+
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.walk(child, out);
         }
     }
 
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_rust_swallows(child, source, spec, path, line_comments, out);
+    fn has_nearby_substantive_comment(&self, line: usize) -> bool {
+        if self
+            .line_comments
+            .get(&line)
+            .is_some_and(|items| items.iter().any(|text| is_substantive_comment(text)))
+        {
+            return true;
+        }
+        let mut prev = line;
+        while prev > 1 {
+            prev -= 1;
+            if !self.comment_only_lines.contains(&prev) {
+                break;
+            }
+            if self
+                .line_comments
+                .get(&prev)
+                .is_some_and(|items| items.iter().any(|text| is_substantive_comment(text)))
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
-fn line_has_substantive_comment(line: usize, line_comments: &BTreeMap<usize, Vec<String>>) -> bool {
-    line_comments
-        .get(&line)
-        .is_some_and(|items| items.iter().any(|text| is_substantive_comment(text)))
+fn is_rust_drop_trait_method(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != FUNCTION_ITEM
+        || node
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            .map(str::trim)
+            != Some("drop")
+    {
+        return false;
+    }
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "impl_item" {
+            return parent
+                .child_by_field_name("trait")
+                .and_then(|tr| tr.utf8_text(source.as_bytes()).ok())
+                .map(str::trim)
+                .is_some_and(|tr| tr == "Drop" || tr.ends_with("::Drop"));
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 fn check_rust_err_arm(arm: Node<'_>, source: &str) -> Option<String> {
     let pattern = arm.child_by_field_name("pattern")?;
+    if pattern.child_by_field_name("condition").is_some() {
+        return None;
+    }
     let pat_binding = find_err_discard_binding(pattern, source)?;
     let value = arm.child_by_field_name("value")?;
     let is_empty = match value.kind() {
@@ -294,17 +339,11 @@ fn unwrap_await(node: Node<'_>) -> Node<'_> {
 
 fn is_benign_rust_discard_expr(callee: &str) -> bool {
     let normalized = callee.trim();
-    let (receiver, leaf_raw) = match normalized.rsplit_once('.') {
-        Some((recv, method)) => (Some(recv.trim()), method.trim()),
-        None => (
-            None,
-            normalized.rsplit("::").next().unwrap_or(normalized).trim(),
-        ),
-    };
-    let leaf = leaf_raw.split("::<").next().unwrap_or(leaf_raw).trim();
+    let leaf = crate::lang::terminal_callee_name(normalized);
     if has_infallible_method_prefix(leaf) || BENIGN_RUST_DISCARD_LEAVES.contains(&leaf) {
         return true;
     }
+    let receiver = normalized.rsplit_once('.').map(|(recv, _)| recv.trim());
     leaf == "send" && receiver.is_some_and(is_channel_send_receiver)
 }
 

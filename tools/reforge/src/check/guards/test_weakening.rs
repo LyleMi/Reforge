@@ -23,9 +23,32 @@ pub(super) fn evaluate_test_weakening(
 ) -> Result<()> {
     for file in unignored_changed_files(ctx.config, ctx.scope)? {
         if is_test_path(Path::new(&file.path)) {
-            check_test_file_weakening(Some(ctx.root), file, out);
-        } else if file.path.ends_with(".rs") {
-            check_rust_inline_test_weakening(ctx.root, file, out);
+            let source = (!file.is_deleted)
+                .then(|| ctx.scope.read_target_file(&file.path))
+                .flatten();
+            check_test_file_weakening(source.as_deref(), file, out);
+        } else {
+            if let Some(old_path) = file.renamed_from.as_deref()
+                && is_test_path(Path::new(old_path))
+            {
+                out.push(guard_finding(
+                    TEST_WEAKENING_RULE,
+                    "test_file_deleted",
+                    &file.path,
+                    1,
+                    format!(
+                        "Diff renames test file `{old_path}` to non-test path `{}`",
+                        file.path
+                    ),
+                    "Do not rename test files out of test scope to bypass test checks; keep tests discoverable and fix the implementation or update assertions honestly.",
+                ));
+            }
+            if file.path.ends_with(".rs") {
+                let source = (!file.is_deleted)
+                    .then(|| ctx.scope.read_target_file(&file.path))
+                    .flatten();
+                check_rust_inline_test_weakening(source.as_deref(), file, out);
+            }
         }
     }
     Ok(())
@@ -37,7 +60,11 @@ struct AddedAssertionCounts {
     vacuous: usize,
 }
 
-fn check_test_file_weakening(root: Option<&Path>, file: &ChangedFile, out: &mut Vec<CheckFinding>) {
+fn check_test_file_weakening(
+    source: Option<&str>,
+    file: &ChangedFile,
+    out: &mut Vec<CheckFinding>,
+) {
     if file.is_deleted {
         let removed_real = count_real_removed_assertions(&file.path, &file.removed_lines);
         let message = if removed_real > 0 {
@@ -62,7 +89,7 @@ fn check_test_file_weakening(root: Option<&Path>, file: &ChangedFile, out: &mut 
         return;
     }
     check_test_hunk_weakening(
-        root,
+        source,
         &file.path,
         file.is_new,
         &file.added_lines,
@@ -71,16 +98,18 @@ fn check_test_file_weakening(root: Option<&Path>, file: &ChangedFile, out: &mut 
     );
 }
 
-fn check_rust_inline_test_weakening(root: &Path, file: &ChangedFile, out: &mut Vec<CheckFinding>) {
+fn check_rust_inline_test_weakening(
+    source: Option<&str>,
+    file: &ChangedFile,
+    out: &mut Vec<CheckFinding>,
+) {
     if !file.has_hunk_data {
         return;
     }
     let test_spans = if file.is_deleted {
         Vec::new()
     } else {
-        std::fs::read_to_string(root.join(&file.path))
-            .map(|src| inline_rust_test_spans(&src))
-            .unwrap_or_default()
+        source.map(inline_rust_test_spans).unwrap_or_default()
     };
 
     let inline_added: Vec<(usize, String)> = file
@@ -90,34 +119,54 @@ fn check_rust_inline_test_weakening(root: &Path, file: &ChangedFile, out: &mut V
         .cloned()
         .collect();
 
-    let mut inline_removed: Vec<(usize, String)> = file
-        .removed_lines
-        .iter()
-        .filter(|(anchor, _)| line_near_spans(*anchor, &test_spans))
-        .cloned()
-        .collect();
-
-    if inline_removed.is_empty()
-        && let Some(first_attr) = file
-            .removed_lines
-            .iter()
-            .position(|(_, text)| is_rust_test_attribute_line(text.trim()))
-    {
-        inline_removed = file.removed_lines[first_attr..].to_vec();
-    }
+    let inline_removed = collect_inline_rust_removed_lines(&file.removed_lines, &test_spans);
 
     if inline_added.is_empty() && inline_removed.is_empty() {
         return;
     }
 
     check_test_hunk_weakening(
-        Some(root),
+        source,
         &file.path,
         file.is_new,
         &inline_added,
         &inline_removed,
         out,
     );
+}
+
+fn collect_inline_rust_removed_lines(
+    removed_lines: &[(usize, String)],
+    test_spans: &[(usize, usize)],
+) -> Vec<(usize, String)> {
+    let mut inline_removed = Vec::new();
+    let mut hunk_start = 0usize;
+    while hunk_start < removed_lines.len() {
+        let mut hunk_end = hunk_start + 1;
+        while hunk_end < removed_lines.len()
+            && removed_lines[hunk_end].0 <= removed_lines[hunk_end - 1].0 + 1
+        {
+            hunk_end += 1;
+        }
+        let hunk = &removed_lines[hunk_start..hunk_end];
+        let near_existing = hunk
+            .iter()
+            .any(|(anchor, _)| line_near_spans(*anchor, test_spans));
+        if near_existing {
+            inline_removed.extend(
+                hunk.iter()
+                    .filter(|(anchor, _)| line_near_spans(*anchor, test_spans))
+                    .cloned(),
+            );
+        } else if let Some(first_attr) = hunk
+            .iter()
+            .position(|(_, text)| is_rust_test_attribute_line(text.trim()))
+        {
+            inline_removed.extend_from_slice(&hunk[first_attr..]);
+        }
+        hunk_start = hunk_end;
+    }
+    inline_removed
 }
 
 fn line_in_spans(line: usize, spans: &[(usize, usize)]) -> bool {
@@ -133,7 +182,7 @@ fn line_near_spans(line: usize, spans: &[(usize, usize)]) -> bool {
 }
 
 fn check_test_hunk_weakening(
-    root: Option<&Path>,
+    source: Option<&str>,
     path: &str,
     is_new: bool,
     added_lines: &[(usize, String)],
@@ -141,7 +190,7 @@ fn check_test_hunk_weakening(
     out: &mut Vec<CheckFinding>,
 ) {
     for (line_no, sanitized) in
-        sanitize_added_lines(root, path, added_lines, strip_comments_and_strings_for_path)
+        sanitize_added_lines(source, path, added_lines, strip_comments_and_strings_for_path)
     {
         let trimmed = sanitized.trim();
         if !trimmed.is_empty() && is_test_skip_directive(trimmed) {
@@ -157,7 +206,7 @@ fn check_test_hunk_weakening(
     }
 
     let mut added = AddedAssertionCounts::default();
-    for hit in collect_added_assertions(root, path, added_lines) {
+    for hit in collect_added_assertions(source, path, added_lines) {
         if hit.is_vacuous {
             added.vacuous += 1;
             out.push(guard_finding(

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
 
-use crate::facts::context::collect_line_comments;
+use crate::facts::context::{collect_comment_only_lines, collect_line_comments};
 use crate::index::ParsedSourceFile;
 use crate::lang::{
     ATTRIBUTE_ANNOTATION_KINDS, LanguageSpec, collect_comment_nodes, comment_body,
@@ -26,6 +26,19 @@ const RUST_BLANKET_LINTS: &[&str] = &[
     "unused",
 ];
 
+const ESLINT_SINGLE_WORD_RULES: &[&str] = &[
+    "camelcase",
+    "complexity",
+    "curly",
+    "eqeqeq",
+    "eval",
+    "indent",
+    "quotes",
+    "radix",
+    "semi",
+    "strict",
+    "yoda",
+];
 const RUST_UNREASONED_ALLOW_LINTS: &[&str] = &[
     "dead_code",
     "unused_variables",
@@ -54,6 +67,7 @@ pub(super) fn extract_ast_waivers(
 ) {
     let source = parsed.file.source.as_ref();
     let line_comments = collect_line_comments(parsed, spec);
+    let comment_only_lines = collect_comment_only_lines(parsed, spec);
     let mut attr_lines = BTreeSet::new();
     collect_attr_lines(parsed.tree.root_node(), source, spec, &mut attr_lines);
 
@@ -81,15 +95,75 @@ pub(super) fn extract_ast_waivers(
         }
     }
 
-    walk_ast_waivers(
-        parsed.tree.root_node(),
+    let ctx = WaiverWalkContext {
         source,
         spec,
         path,
-        &line_comments,
-        &attr_lines,
-        out,
-    );
+        line_comments: &line_comments,
+        comment_only_lines: &comment_only_lines,
+        attr_lines: &attr_lines,
+    };
+    ctx.walk(parsed.tree.root_node(), out);
+}
+
+struct WaiverWalkContext<'a> {
+    source: &'a str,
+    spec: &'static LanguageSpec,
+    path: &'a str,
+    line_comments: &'a BTreeMap<usize, Vec<String>>,
+    comment_only_lines: &'a BTreeSet<usize>,
+    attr_lines: &'a BTreeSet<usize>,
+}
+
+impl WaiverWalkContext<'_> {
+    fn walk(&self, node: Node<'_>, out: &mut Vec<GamingFinding>) {
+        if (self.spec.is_inline_test_module)(node, self.source) || is_comment_node_kind(node.kind())
+        {
+            return;
+        }
+        let kind = node.kind();
+        let msg = if matches!(kind, "attribute_item" | "inner_attribute_item") {
+            check_rust_allow_attr(
+                node,
+                self.source,
+                self.line_comments,
+                self.comment_only_lines,
+                self.attr_lines,
+            )
+        } else if matches!(kind, "annotation" | "marker_annotation") {
+            check_suppress_warnings_annotation(
+                node,
+                self.source,
+                self.line_comments,
+                self.comment_only_lines,
+                self.attr_lines,
+            )
+        } else if kind.contains("pragma") {
+            check_pragma_warning_disable(
+                node,
+                self.source,
+                self.line_comments,
+                self.comment_only_lines,
+            )
+        } else {
+            None
+        };
+
+        if let Some(reason) = msg {
+            push_gaming(
+                out,
+                GamingKind::UnreasonedWaiver,
+                self.path,
+                node.start_position().row + 1,
+                reason,
+            );
+        }
+
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.walk(child, out);
+        }
+    }
 }
 
 fn collect_attr_lines(
@@ -112,49 +186,11 @@ fn collect_attr_lines(
     }
 }
 
-fn walk_ast_waivers(
-    node: Node<'_>,
-    source: &str,
-    spec: &'static LanguageSpec,
-    path: &str,
-    line_comments: &BTreeMap<usize, Vec<String>>,
-    attr_lines: &BTreeSet<usize>,
-    out: &mut Vec<GamingFinding>,
-) {
-    if (spec.is_inline_test_module)(node, source) || is_comment_node_kind(node.kind()) {
-        return;
-    }
-    let kind = node.kind();
-    let msg = if matches!(kind, "attribute_item" | "inner_attribute_item") {
-        check_rust_allow_attr(node, source, line_comments, attr_lines)
-    } else if matches!(kind, "annotation" | "marker_annotation") {
-        check_suppress_warnings_annotation(node, source, line_comments, attr_lines)
-    } else if kind.contains("pragma") {
-        check_pragma_warning_disable(node, source, line_comments)
-    } else {
-        None
-    };
-
-    if let Some(reason) = msg {
-        push_gaming(
-            out,
-            GamingKind::UnreasonedWaiver,
-            path,
-            node.start_position().row + 1,
-            reason,
-        );
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_ast_waivers(child, source, spec, path, line_comments, attr_lines, out);
-    }
-}
-
 fn has_rationale_comment_near(
     start_line: usize,
     end_line: usize,
     line_comments: &BTreeMap<usize, Vec<String>>,
+    comment_only_lines: &BTreeSet<usize>,
     attr_lines: &BTreeSet<usize>,
 ) -> bool {
     for line in start_line..=end_line {
@@ -169,7 +205,9 @@ fn has_rationale_comment_near(
     let mut saw_comment = false;
     while cursor > 1 {
         cursor -= 1;
-        if let Some(items) = line_comments.get(&cursor) {
+        if comment_only_lines.contains(&cursor)
+            && let Some(items) = line_comments.get(&cursor)
+        {
             saw_comment = true;
             if items.iter().any(|c| has_substantive_waiver_reason(c)) {
                 return true;
@@ -188,6 +226,7 @@ fn check_rust_allow_attr(
     node: Node<'_>,
     source: &str,
     line_comments: &BTreeMap<usize, Vec<String>>,
+    comment_only_lines: &BTreeSet<usize>,
     attr_lines: &BTreeSet<usize>,
 ) -> Option<String> {
     let attr = node.named_child(0)?;
@@ -208,6 +247,7 @@ fn check_rust_allow_attr(
             node.start_position().row + 1,
             node.end_position().row + 1,
             line_comments,
+            comment_only_lines,
             attr_lines,
         )
     {
@@ -283,6 +323,7 @@ fn check_suppress_warnings_annotation(
     node: Node<'_>,
     source: &str,
     line_comments: &BTreeMap<usize, Vec<String>>,
+    comment_only_lines: &BTreeSet<usize>,
     attr_lines: &BTreeSet<usize>,
 ) -> Option<String> {
     let name_node = node
@@ -296,6 +337,7 @@ fn check_suppress_warnings_annotation(
         node.start_position().row + 1,
         node.end_position().row + 1,
         line_comments,
+        comment_only_lines,
         attr_lines,
     ) {
         return None;
@@ -335,6 +377,7 @@ fn check_pragma_warning_disable(
     node: Node<'_>,
     source: &str,
     line_comments: &BTreeMap<usize, Vec<String>>,
+    comment_only_lines: &BTreeSet<usize>,
 ) -> Option<String> {
     let text = node.utf8_text(source.as_bytes()).ok()?.trim();
     let after_hash = text.strip_prefix('#').unwrap_or(text).trim_start();
@@ -343,9 +386,9 @@ fn check_pragma_warning_disable(
     let after_disable = strip_keyword_prefix(after_warning.trim_start(), "disable")?;
 
     let line = node.start_position().row + 1;
-    let has_comment_reason = line_comments
-        .get(&line)
-        .is_some_and(|items| items.iter().any(|c| has_substantive_waiver_reason(c)));
+    let empty_attrs = BTreeSet::new();
+    let has_comment_reason =
+        has_rationale_comment_near(line, line, line_comments, comment_only_lines, &empty_attrs);
     if has_pragma_warning_code(after_disable) || has_comment_reason {
         return None;
     }
@@ -531,6 +574,9 @@ fn has_eslint_rule_or_reason(after: &str) -> bool {
     let cleaned = after.trim();
     if let Some(first) = cleaned.split_whitespace().next() {
         let rule = first.trim_end_matches(',');
+        if ESLINT_SINGLE_WORD_RULES.contains(&rule) {
+            return true;
+        }
         if (rule.contains('-') || rule.contains('/'))
             && rule.len() >= 4
             && rule.chars().any(|ch| ch.is_ascii_alphabetic())
@@ -563,8 +609,9 @@ fn has_nolint_scope_or_reason(after: &str) -> bool {
     has_substantive_waiver_reason(after)
 }
 
-/// Requires at least 3 meaningful (non-vacuous) words so bare waivers or
-/// arbitrary 1-2 word excuses (`fix later`, `ok now`, `foo bar`) are rejected.
+/// Requires at least 3 meaningful (non-vacuous) words (or >= 6 non-ASCII
+/// ideographic/script characters for CJK and other non-space-delimited languages)
+/// so bare waivers or arbitrary 1-2 word excuses (`fix later`, `ok now`) are rejected.
 fn has_substantive_waiver_reason(after: &str) -> bool {
     let cleaned = after
         .trim()
@@ -573,11 +620,18 @@ fn has_substantive_waiver_reason(after: &str) -> bool {
     if cleaned.is_empty() {
         return false;
     }
+    let non_ascii_alnum = cleaned
+        .chars()
+        .filter(|ch| !ch.is_ascii() && ch.is_alphanumeric())
+        .count();
+    if non_ascii_alnum >= 6 {
+        return true;
+    }
     let substantive_count = cleaned
-        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '-'))
         .filter(|word| {
-            word.len() >= 2
-                && word.chars().any(|ch| ch.is_ascii_alphabetic())
+            word.chars().count() >= 2
+                && word.chars().any(char::is_alphabetic)
                 && !is_vacuous_word(word)
         })
         .count();

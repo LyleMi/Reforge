@@ -31,6 +31,7 @@ const EQUAL_ASSERT_CALLEES: &[&str] = &[
     "assertequals",
     "assert_equal",
     "assert.equal",
+    "assert.areequal",
     "assert.strictequal",
     "assert.deepequal",
     "assert.deepstrictequal",
@@ -147,11 +148,13 @@ impl AssertionWalker<'_> {
             return Some(check_equal_call_args(&callee, &args, self.source));
         }
         let is_assertion = callee.starts_with("assert")
-            || callee.starts_with("require.")
+            || (callee.starts_with("require.") && !callee.starts_with("require.resolve"))
             || callee.starts_with("expect")
             || callee.starts_with("pytest.raises")
             || callee.contains(".assert")
-            || callee.contains(".should")
+            || callee.ends_with(".should")
+            || callee.contains(".should.")
+            || callee.contains(".should_")
             || callee.contains("::assert")
             || callee.starts_with("t.error")
             || callee.starts_with("t.fatal");
@@ -355,7 +358,7 @@ fn check_bool_call_args(
     if args.first().copied().is_some_and(matches_target) {
         return true;
     }
-    args.len() >= 2 && has_leading_context_arg(callee, args[0]) && matches_target(args[1])
+    args.len() >= 2 && has_leading_context_arg(callee, args[0], source) && matches_target(args[1])
 }
 
 fn check_equal_call_args(callee: &str, args: &[Node<'_>], source: &str) -> bool {
@@ -363,14 +366,19 @@ fn check_equal_call_args(callee: &str, args: &[Node<'_>], source: &str) -> bool 
         return true;
     }
     args.len() >= 3
-        && has_leading_context_arg(callee, args[0])
+        && has_leading_context_arg(callee, args[0], source)
         && same_expr_constant(args[1], args[2], source)
 }
 
-fn has_leading_context_arg(callee: &str, first_arg: Node<'_>) -> bool {
+fn has_leading_context_arg(callee: &str, first_arg: Node<'_>, source: &str) -> bool {
     let arg = unwrap_argument_wrapper(first_arg);
     let is_testify = callee.starts_with("assert.") || callee.starts_with("require.");
-    is_string_literal_kind(arg.kind()) || (is_testify && arg.kind() == IDENTIFIER_KIND)
+    is_string_literal_kind(arg.kind())
+        || (is_testify
+            && (arg.kind() == IDENTIFIER_KIND
+                || (is_call_node_kind(arg.kind())
+                    && extract_callee_text(arg, source)
+                        .is_some_and(|text| text.ends_with(".T") || text == "T"))))
 }
 
 fn is_vacuous_bool_expr(node: Node<'_>, source: &str) -> bool {
@@ -378,7 +386,10 @@ fn is_vacuous_bool_expr(node: Node<'_>, source: &str) -> bool {
     if is_bool_literal(expr, source, true) {
         return true;
     }
-    if matches!(expr.kind(), "not_operator" | "unary_expression") {
+    if matches!(
+        expr.kind(),
+        "not_operator" | "unary_expression" | "prefix_unary_expression"
+    ) {
         let is_neg = expr.kind() == "not_operator"
             || expr
                 .child_by_field_name("operator")
@@ -464,12 +475,14 @@ fn canonical_expr_constant(node: Node<'_>, source: &str) -> Option<String> {
     if is_bool_literal(expr, source, false) {
         return Some("bool:false".to_string());
     }
-    if expr.kind() == "unary_expression"
-        && expr
-            .child_by_field_name("operator")
-            .or_else(|| expr.child(0))
-            .and_then(|o| node_text(o, source))
-            == Some("-")
+    if matches!(
+        expr.kind(),
+        "unary_expression" | "unary_operator" | "prefix_unary_expression"
+    ) && expr
+        .child_by_field_name("operator")
+        .or_else(|| expr.child(0))
+        .and_then(|o| node_text(o, source))
+        == Some("-")
     {
         let mut cursor = expr.walk();
         let inner = expr

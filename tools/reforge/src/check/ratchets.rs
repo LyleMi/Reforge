@@ -3,7 +3,9 @@ use std::path::Path;
 use anyhow::Result;
 use reforge_engine::api::{
     Config, SurfaceRatchets, is_test_path,
-    syntax::{is_branch_or_fn_opener, strip_comments_for_path},
+    syntax::{
+        is_branch_or_fn_opener, strip_comments_and_strings_for_path, strip_comments_for_path,
+    },
 };
 
 use super::diff_lines::sanitize_added_lines;
@@ -55,15 +57,15 @@ const DIRECT_CLI_FLAG_MARKERS: &[&str] = &[
     ".PersistentFlags().Float",
     ".PersistentFlags().Duration",
     ".PersistentFlags().Count",
-    "StringP(",
-    "StringVarP(",
-    "BoolP(",
-    "BoolVarP(",
-    "IntP(",
-    "IntVarP(",
+    ".StringP(",
+    ".StringVarP(",
+    ".BoolP(",
+    ".BoolVarP(",
+    ".IntP(",
+    ".IntVarP(",
 ];
 
-const OPTION_CALL_FLAG_MARKERS: &[&str] = &["\"--", "'--", "long", "describe:", "demandOption"];
+const OPTION_CALL_FLAG_MARKERS: &[&str] = &["\"--", "'--", "describe:", "demandOption"];
 
 const ENV_VAR_PATTERNS: &[&str] = &[
     "os.getenv(",
@@ -77,6 +79,7 @@ const ENV_VAR_PATTERNS: &[&str] = &[
     "os.Getenv(",
     "os.LookupEnv(",
     "System.getenv(",
+    "Environment.GetEnvironmentVariable(",
 ];
 
 pub(super) fn evaluate_surface_ratchets(
@@ -92,10 +95,12 @@ pub(super) fn evaluate_surface_ratchets(
         return Ok(Vec::new());
     }
     let mut findings = Vec::new();
-    let root = scope.scan_root.as_deref();
     for file in unignored_changed_files(config, scope)? {
         if !is_non_code_or_test_path(&file.path) {
-            check_file_surface_ratchets(root, file, flags, &mut findings);
+            let source = (!file.is_deleted)
+                .then(|| scope.read_target_file(&file.path))
+                .flatten();
+            check_file_surface_ratchets(source.as_deref(), file, flags, &mut findings);
         }
     }
     Ok(findings)
@@ -106,8 +111,7 @@ pub(super) fn unignored_changed_files<'a>(
     scope: &'a DiffScope,
 ) -> Result<Vec<&'a ChangedFile>> {
     let changed_paths = scope.changed_paths();
-    let ignored =
-        reforge_engine::api::ignored_relative_paths(config.scope_ignore_paths(), &changed_paths)?;
+    let ignored = config.scope_excluded_relative_paths(&changed_paths)?;
     Ok(scope
         .files
         .values()
@@ -140,7 +144,7 @@ fn is_non_code_or_test_path(rel_path: &str) -> bool {
 }
 
 fn check_file_surface_ratchets(
-    root: Option<&Path>,
+    source: Option<&str>,
     file: &ChangedFile,
     flags: SurfaceRatchets,
     out: &mut Vec<CheckFinding>,
@@ -148,32 +152,48 @@ fn check_file_surface_ratchets(
     if !file.has_hunk_data {
         return;
     }
-    for (line_no, code) in
-        sanitize_added_lines(root, &file.path, &file.added_lines, strip_comments_for_path)
-    {
-        let trimmed = code.trim();
-        if !trimmed.is_empty() {
-            check_ratchet_line(&file.path, line_no, trimmed, flags, out);
+    if flags.forbid_new_cli_flags {
+        for (line_no, code) in sanitize_added_lines(
+            source,
+            &file.path,
+            &file.added_lines,
+            strip_comments_for_path,
+        ) {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() && looks_like_new_cli_flag(trimmed) {
+                out.push(ratchet_finding(
+                    "new_cli_flag",
+                    &file.path,
+                    line_no,
+                    format!("Diff introduces a new CLI flag in {}:{line_no}", file.path),
+                    "Reuse existing CLI surface or explicitly approve surface growth before adding another flag.",
+                ));
+            }
+        }
+    }
+    let needs_code_only = flags.forbid_new_env_vars || flags.forbid_new_compat_branches;
+    if needs_code_only {
+        for (line_no, code) in sanitize_added_lines(
+            source,
+            &file.path,
+            &file.added_lines,
+            strip_comments_and_strings_for_path,
+        ) {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                check_code_only_ratchet_line(&file.path, line_no, trimmed, flags, out);
+            }
         }
     }
 }
 
-fn check_ratchet_line(
+fn check_code_only_ratchet_line(
     path: &str,
     line_no: usize,
     trimmed: &str,
     flags: SurfaceRatchets,
     out: &mut Vec<CheckFinding>,
 ) {
-    if flags.forbid_new_cli_flags && looks_like_new_cli_flag(trimmed) {
-        out.push(ratchet_finding(
-            "new_cli_flag",
-            path,
-            line_no,
-            format!("Diff introduces a new CLI flag in {path}:{line_no}"),
-            "Reuse existing CLI surface or explicitly approve surface growth before adding another flag.",
-        ));
-    }
     if flags.forbid_new_env_vars && looks_like_new_env_var(trimmed) {
         out.push(ratchet_finding(
             "new_env_var",
@@ -183,7 +203,9 @@ fn check_ratchet_line(
             "Centralize configuration in the repository config layer instead of adding ad-hoc environment switches.",
         ));
     }
-    if flags.forbid_new_compat_branches && looks_like_new_fallback_branch(trimmed) {
+    let branch_triggered =
+        flags.forbid_new_compat_branches && looks_like_new_fallback_branch(trimmed);
+    if branch_triggered {
         out.push(ratchet_finding(
             "new_compat_branch",
             path,
@@ -195,8 +217,11 @@ fn check_ratchet_line(
 }
 
 fn looks_like_new_cli_flag(trimmed: &str) -> bool {
-    if trimmed.contains("#[arg(") {
-        return !trimmed.contains("skip");
+    if let Some(attr_start) = trimmed.find("#[arg(") {
+        let attr = &trimmed[attr_start + "#[arg(".len()..];
+        let attr_body = attr.split(')').next().unwrap_or(attr);
+        return !contains_identifier_word(attr_body, &["skip"])
+            && contains_identifier_word(attr_body, &["long", "short"]);
     }
     if DIRECT_CLI_FLAG_MARKERS.iter().any(|m| trimmed.contains(m)) {
         return true;
@@ -204,9 +229,11 @@ fn looks_like_new_cli_flag(trimmed: &str) -> bool {
     let is_yargs = trimmed.contains("yargs")
         && (trimmed.contains(".option(") || trimmed.contains(".options("));
     let is_option = trimmed.contains(".option(")
-        && OPTION_CALL_FLAG_MARKERS.iter().any(|m| trimmed.contains(m));
+        && (OPTION_CALL_FLAG_MARKERS.iter().any(|m| trimmed.contains(m))
+            || contains_identifier_word(trimmed, &["long"]));
     let is_argparse = trimmed.contains("add_argument(")
-        && ["\"--", "'--", "long"].iter().any(|m| trimmed.contains(m));
+        && (["\"--", "'--"].iter().any(|m| trimmed.contains(m))
+            || contains_identifier_word(trimmed, &["long"]));
     is_yargs || is_option || is_argparse
 }
 
@@ -218,8 +245,43 @@ fn looks_like_new_fallback_branch(trimmed: &str) -> bool {
     if !is_branch_or_fn_opener(trimmed) {
         return false;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    FALLBACK_KEYWORDS.iter().any(|word| lower.contains(word))
+    contains_identifier_word(trimmed, FALLBACK_KEYWORDS)
+}
+
+fn contains_identifier_word(text: &str, targets: &[&str]) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() {
+        if !bytes[start].is_ascii_alphanumeric() {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+            let prev = bytes[end - 1];
+            let curr = bytes[end];
+            let camel_boundary = prev.is_ascii_lowercase() && curr.is_ascii_uppercase();
+            let acronym_boundary = prev.is_ascii_uppercase()
+                && curr.is_ascii_uppercase()
+                && bytes
+                    .get(end + 1)
+                    .is_some_and(|next| next.is_ascii_lowercase());
+            if camel_boundary || acronym_boundary {
+                break;
+            }
+            end += 1;
+        }
+        let word = text[start..end].to_ascii_lowercase();
+        let trimmed_digits = word.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if targets
+            .iter()
+            .any(|target| word == *target || trimmed_digits == *target)
+        {
+            return true;
+        }
+        start = end;
+    }
+    false
 }
 
 fn ratchet_finding(
@@ -319,6 +381,7 @@ mod tests {
 
         let file = ChangedFile {
             path: "src/app.rs".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: 4,
@@ -346,5 +409,55 @@ mod tests {
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert_eq!(findings[0].family, "reforge.check.boundary_integrity");
         assert_eq!(findings[0].changed_locations[0].line, Some(4));
+    }
+
+    #[test]
+    fn ratchets_avoid_positional_arg_string_literal_and_compatible_false_positives() {
+        assert!(!looks_like_new_cli_flag(r#"#[arg(default_value = ".")]"#));
+        assert!(looks_like_new_cli_flag("#[arg(long)]"));
+        assert!(looks_like_new_cli_flag("#[arg(short = 'v')]"));
+        assert!(!looks_like_new_cli_flag("formatStringP(buf)"));
+        assert!(looks_like_new_cli_flag(
+            r#"cmd.Flags().StringP("out", "o", "", "")"#
+        ));
+        assert!(looks_like_new_env_var(
+            r#"var v = Environment.GetEnvironmentVariable("DEBUG");"#
+        ));
+        assert!(!looks_like_new_fallback_branch(
+            "fn is_compatible(a: &str) -> bool {"
+        ));
+        assert!(!looks_like_new_fallback_branch(
+            "if !check_compatibility(version) {"
+        ));
+
+        let file = ChangedFile {
+            path: "src/app.rs".into(),
+            renamed_from: None,
+            is_new: false,
+            is_deleted: false,
+            net_lines: 2,
+            ranges: Vec::new(),
+            added_lines: vec![
+                (1, r#"const DOC: &str = "use env::var(\"FOO\")";"#.into()),
+                (2, r#"if msg == "legacy fallback" {"#.into()),
+            ],
+            removed_lines: Vec::new(),
+            has_hunk_data: true,
+        };
+        let mut findings = Vec::new();
+        check_file_surface_ratchets(
+            None,
+            &file,
+            SurfaceRatchets {
+                forbid_new_cli_flags: true,
+                forbid_new_env_vars: true,
+                forbid_new_compat_branches: true,
+            },
+            &mut findings,
+        );
+        assert!(
+            findings.is_empty(),
+            "string literals must not trip env/compat ratchets: {findings:?}"
+        );
     }
 }

@@ -280,14 +280,7 @@ fn failure_relevant(entry: &RuleSpec, _path: &str, language: Option<&str>) -> bo
 }
 
 fn detector_requires_parse(entry: &RuleSpec) -> bool {
-    use ObservationSource as O;
-    matches!(
-        entry.observation_source,
-        O::Functions | O::Types | O::FunctionPairs
-    ) || entry
-        .language_capabilities
-        .keys()
-        .any(|language| !matches!(language.as_str(), "repository" | "language_neutral_paths"))
+    entry.requires_ast
 }
 
 fn detector_is_applicable(entry: &RuleSpec, detected_languages: &BTreeSet<String>) -> bool {

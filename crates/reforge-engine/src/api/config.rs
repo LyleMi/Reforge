@@ -54,8 +54,10 @@ const ENFORCE_REMOVAL_ACTION: &str = "Do not remove or demote enforced rules in 
 pub fn diff_config_relaxations(old: Option<&Config>, new: &Config) -> Vec<ConfigRelaxation> {
     let mut out = Vec::new();
     let Some(old) = old else {
-        crate::config::diff::diff_new_suppressions(&new.engine.suppressions, &mut out);
-        for rule in &new.effective_rules().disabled {
+        let mut baseline = Config::defaults();
+        baseline.enable_default_check_rules();
+        let new_rules = new.effective_rules();
+        for rule in &new_rules.disabled {
             out.push(ConfigRelaxation {
                 kind: "rule_disabled",
                 message: format!("disables Reforge rule(s): `{rule}`"),
@@ -63,6 +65,34 @@ pub fn diff_config_relaxations(old: Option<&Config>, new: &Config) -> Vec<Config
                 search_needles: vec![rule.clone(), "disable".into()],
             });
         }
+        if new_rules.enabled.is_empty() {
+            out.push(ConfigRelaxation {
+                kind: "rule_removed",
+                message: "enables zero Reforge rules in newly added configuration".into(),
+                action: RULE_REMOVAL_ACTION,
+                search_needles: vec!["enable".into(), "[rules]".into()],
+            });
+        } else {
+            for rule in baseline.effective_enabled_rules() {
+                if !new_rules.enabled.contains(&rule) && !new_rules.disabled.contains(&rule) {
+                    out.push(ConfigRelaxation {
+                        kind: "rule_removed",
+                        message: format!(
+                            "omits default check rule `{rule}` in newly added configuration"
+                        ),
+                        action: RULE_REMOVAL_ACTION,
+                        search_needles: vec!["enable".into(), "profile".into(), "[rules]".into()],
+                    });
+                }
+            }
+        }
+        crate::config::diff::diff_engine_and_scope_relaxations(
+            &baseline.engine,
+            &new.engine,
+            &baseline.scope,
+            &new.scope,
+            &mut out,
+        );
         return out;
     };
 
@@ -210,6 +240,39 @@ min-duplicate-file-lines = 20
         matches!(key, "rules.enable" | "rules.profile" | "rules.enforce")
     }
 
+    pub fn is_rules_enable_override_key(key: &str) -> bool {
+        key == "rules.enable"
+    }
+
+    pub fn is_rules_profile_override_key(key: &str) -> bool {
+        key == "rules.profile"
+    }
+
+    pub fn toml_declares_profile(value: &toml::Value) -> bool {
+        value
+            .get("rules")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|rules| rules.contains_key("profile"))
+    }
+
+    pub fn clear_toml_profile(value: &mut toml::Value) {
+        if let Some(rules) = value.get_mut("rules").and_then(toml::Value::as_table_mut) {
+            rules.remove("profile");
+        }
+    }
+
+    /// Removes the built-in default `rules.profile` from `defaults` when `configured`
+    /// explicitly declares `rules.enable` without `rules.profile`, so explicit rule lists
+    /// do not accidentally inherit starter rules.
+    pub fn prepare_toml_for_merge(defaults: &mut toml::Value, configured: &toml::Value) {
+        let configured_rules = configured.get("rules").and_then(toml::Value::as_table);
+        let declares_enable = configured_rules.is_some_and(|rules| rules.contains_key("enable"));
+        let declares_profile = configured_rules.is_some_and(|rules| rules.contains_key("profile"));
+        if declares_enable && !declares_profile {
+            Self::clear_toml_profile(defaults);
+        }
+    }
+
     pub fn clear_toml_rule_declarations(value: &mut toml::Value) {
         if let Some(rules) = value.get_mut("rules").and_then(toml::Value::as_table_mut) {
             rules.remove("profile");
@@ -250,6 +313,33 @@ min-duplicate-file-lines = 20
         &self.scope.ignore_paths
     }
 
+    pub fn scope_excluded_relative_paths(&self, paths: &[String]) -> Result<BTreeSet<String>> {
+        let mut excluded = super::ignored_relative_paths(&self.scope.ignore_paths, paths)?;
+        if self.scope.include_generated && self.scope.include_hidden {
+            return Ok(excluded);
+        }
+        for path in paths {
+            let normalized = path.replace('\\', "/");
+            let mut segments = normalized.split('/').filter(|seg| !seg.is_empty()).peekable();
+            while let Some(seg) = segments.next() {
+                let is_dir_segment = segments.peek().is_some();
+                if !self.scope.include_hidden && seg.starts_with('.') && seg != "." && seg != ".."
+                {
+                    excluded.insert(path.clone());
+                    break;
+                }
+                if !self.scope.include_generated
+                    && is_dir_segment
+                    && crate::scan::DEFAULT_EXCLUDED_DIRS.contains(&seg)
+                {
+                    excluded.insert(path.clone());
+                    break;
+                }
+            }
+        }
+        Ok(excluded)
+    }
+
     pub fn surface_ratchets(&self) -> SurfaceRatchets {
         let ratchets = &self.engine.architecture.ratchets;
         SurfaceRatchets {
@@ -271,7 +361,7 @@ min-duplicate-file-lines = 20
         self.engine.churn = Some(mode);
     }
 
-    /// Populate default `reforge check` rules (the 12 deterministic non-contract `stable` rules
+    /// Populate default `reforge check` rules (the 10 deterministic non-contract `stable` rules
     /// from `agent-guard`, i.e. `agent-guard` minus `architecture_contract`), clearing any active
     /// `rules.profile` while preserving `disabled` and `enforced`.
     pub fn enable_default_check_rules(&mut self) {

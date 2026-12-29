@@ -34,7 +34,7 @@ pub(super) fn rel_path_str(root: &Path, raw: &str) -> String {
 }
 
 pub(super) fn is_supported_macro_file(parsed: &ParsedSourceFile) -> bool {
-    !is_test_path(&parsed.file.path)
+    !is_test_path(Path::new(&parsed.file.display_path))
         && parsed
             .family
             .spec()

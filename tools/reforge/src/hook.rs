@@ -63,6 +63,7 @@ fn run_stop(command: HookStopCommand) -> Result<()> {
     let raw_stdin = read_optional_stdin()?;
     let target = match resolve_hook_target(command.agent, command.path.as_deref(), &raw_stdin) {
         HookDecision::Skip => return emit_pass(command.agent),
+        HookDecision::FailClosed(reason) => return emit_block(command.agent, &reason),
         HookDecision::Check(path) => path,
     };
 
@@ -125,6 +126,7 @@ fn run_stop(command: HookStopCommand) -> Result<()> {
 
 enum HookDecision {
     Skip,
+    FailClosed(String),
     Check(PathBuf),
 }
 
@@ -137,13 +139,22 @@ fn resolve_hook_target(
         .strip_prefix('\u{feff}')
         .unwrap_or(raw_stdin)
         .trim();
-    let parsed: Option<serde_json::Map<String, Value>> = (!trimmed.is_empty())
-        .then(|| {
-            serde_json::from_str::<Value>(trimmed)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-        })
-        .flatten();
+    let parsed: Option<serde_json::Map<String, Value>> = if trimmed.is_empty() {
+        None
+    } else {
+        match serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+        {
+            Some(obj) => Some(obj),
+            None => {
+                return HookDecision::FailClosed(
+                    "Reforge stop hook received malformed JSON payload on stdin (fail-closed)."
+                        .to_string(),
+                );
+            }
+        }
+    };
 
     if parsed
         .as_ref()
@@ -157,7 +168,7 @@ fn resolve_hook_target(
     match agent {
         HookAgent::Agy => resolve_agy_target(parsed.as_ref()),
         HookAgent::Claude | HookAgent::Codex | HookAgent::Dsh => {
-            resolve_claude_target(trimmed, parsed.as_ref())
+            resolve_claude_target(parsed.as_ref())
         }
     }
 }
@@ -187,23 +198,24 @@ fn resolve_agy_target(parsed: Option<&serde_json::Map<String, Value>>) -> HookDe
     });
     match candidate.map(PathBuf::from) {
         Some(path) if path.is_dir() => HookDecision::Check(path),
-        _ => HookDecision::Skip,
+        Some(path) => HookDecision::FailClosed(format!(
+            "Reforge stop hook target directory `{}` does not exist (fail-closed).",
+            path.display()
+        )),
+        None => HookDecision::Skip,
     }
 }
 
-fn resolve_claude_target(
-    trimmed: &str,
-    parsed: Option<&serde_json::Map<String, Value>>,
-) -> HookDecision {
-    if !trimmed.is_empty() && parsed.is_none() {
-        return HookDecision::Skip;
-    }
+fn resolve_claude_target(parsed: Option<&serde_json::Map<String, Value>>) -> HookDecision {
     if let Some(cwd) = parsed.and_then(|obj| non_empty_str_field(obj, "cwd")) {
         let path = PathBuf::from(cwd);
         return if path.is_dir() {
             HookDecision::Check(path)
         } else {
-            HookDecision::Skip
+            HookDecision::FailClosed(format!(
+                "Reforge stop hook target directory `{}` does not exist (fail-closed).",
+                path.display()
+            ))
         };
     }
     HookDecision::Check(PathBuf::from("."))
@@ -303,6 +315,23 @@ mod tests {
         assert!(matches!(
             resolve_hook_target(HookAgent::Agy, None, ws_agy),
             HookDecision::Check(ref p) if p == Path::new(".")
+        ));
+
+        assert!(matches!(
+            resolve_hook_target(HookAgent::Claude, None, "{not valid json"),
+            HookDecision::FailClosed(_)
+        ));
+        assert!(matches!(
+            resolve_hook_target(HookAgent::Agy, None, "{not valid json"),
+            HookDecision::FailClosed(_)
+        ));
+        assert!(matches!(
+            resolve_hook_target(
+                HookAgent::Claude,
+                None,
+                "{\"cwd\":\"/nonexistent/reforge-hook-dir-xyz\"}"
+            ),
+            HookDecision::FailClosed(_)
         ));
     }
 }

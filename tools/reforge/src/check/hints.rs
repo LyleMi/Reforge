@@ -464,29 +464,26 @@ fn collect_summary_limitations(cov: &AnalysisCoverage) -> Vec<CoverageLimitation
         merge_limitation_max(&mut by_code, lim);
     }
     let mut unsupported_langs = Vec::new();
-    let mut unsupported_files = 0usize;
+    let mut lang_totals = BTreeMap::<String, CoverageLimitation>::new();
     for (lang, receipt) in &cov.languages {
         for lim in &receipt.limitations {
             if lim.code == "unsupported_language" {
                 unsupported_langs.push(lang.as_str());
-                unsupported_files += lim.count;
-            } else {
-                merge_limitation_max(&mut by_code, lim);
             }
+            lang_totals
+                .entry(lim.code.clone())
+                .and_modify(|existing| existing.count = existing.count.saturating_add(lim.count))
+                .or_insert_with(|| lim.clone());
         }
     }
-    if unsupported_files > 0 {
-        by_code.insert(
-            "unsupported_language".to_string(),
-            CoverageLimitation {
-                code: "unsupported_language".to_string(),
-                count: unsupported_files,
-                message: format!(
-                    "unsupported language(s) skipped: {}",
-                    unsupported_langs.join(", ")
-                ),
-            },
+    if let Some(unsupported) = lang_totals.get_mut("unsupported_language") {
+        unsupported.message = format!(
+            "unsupported language(s) skipped: {}",
+            unsupported_langs.join(", ")
         );
+    }
+    for lim in lang_totals.values() {
+        merge_limitation_max(&mut by_code, lim);
     }
     for rule in cov.rules.values() {
         for lim in &rule.limitations {
@@ -570,6 +567,7 @@ mod tests {
             "forms/signup_email_validator.py".into(),
             ChangedFile {
                 path: "forms/signup_email_validator.py".into(),
+                renamed_from: None,
                 is_new: true,
                 is_deleted: false,
                 net_lines: 10,
@@ -636,6 +634,7 @@ mod tests {
             "src/app.py".into(),
             ChangedFile {
                 path: "src/app.py".into(),
+                renamed_from: None,
                 is_new: true,
                 is_deleted: false,
                 net_lines: 100,
@@ -657,5 +656,40 @@ mod tests {
         assert!(rules.contains("reforge.codebase.long_function"));
         assert!(rules.contains("reforge.codebase.complex_function"));
         assert!(findings.iter().all(|f| f.evidence_id.is_some()));
+    }
+
+    #[test]
+    fn render_human_includes_finding_message_detail_when_distinct_from_title() {
+        let finding = CheckFinding::local(LocalFinding {
+            prefix: "guard",
+            rule: "reforge.anti_gaming.config_tampering",
+            family: "reforge.check.anti_gaming",
+            title_prefix: "Anti-gaming guard",
+            kind: "threshold_relaxed",
+            path: "reforge.toml",
+            line: 5,
+            message:
+                "Config diff in reforge.toml:5 relaxes threshold `max-function-lines` from 150 to 300"
+                    .into(),
+            action: "Revert the threshold relaxation.",
+        });
+        let output = CheckOutput {
+            status: "fail".into(),
+            scope: "working-tree".into(),
+            changed_files: vec!["reforge.toml".into()],
+            finding_count: 1,
+            skipped_preexisting: 0,
+            config_changes_allowed: false,
+            unknown_baseline: Vec::new(),
+            coverage: BTreeMap::new(),
+            provenance: None,
+            suppression: None,
+            findings: vec![finding],
+        };
+        let rendered = render_human(&output);
+        assert!(
+            rendered.contains("Detail:  Config diff in reforge.toml:5 relaxes threshold"),
+            "human output must display finding.message detail:\n{rendered}"
+        );
     }
 }

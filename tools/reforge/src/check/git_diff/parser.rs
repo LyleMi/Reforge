@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use super::paths::{split_quoted_tokens, strip_scan_prefix, unquote_git_path};
+use super::paths::{
+    normalize_rel_path, split_quoted_tokens, strip_scan_prefix, unquote_git_path,
+};
 use super::{ChangedFile, LineRange};
 
 pub(super) fn parse_unified_diff(
@@ -11,8 +13,11 @@ pub(super) fn parse_unified_diff(
     let mut state = DiffParseState {
         current_key: None,
         pending_old_path: None,
+        pending_rename_from: None,
         next_new_line: 0,
         current_hunk_new_start: 1,
+        old_remaining: 0,
+        new_remaining: 0,
         scan_relative: scan_relative.to_string(),
     };
 
@@ -29,18 +34,28 @@ pub(super) fn parse_unified_diff(
 struct DiffParseState {
     current_key: Option<String>,
     pending_old_path: Option<String>,
+    pending_rename_from: Option<String>,
     next_new_line: usize,
     current_hunk_new_start: usize,
+    old_remaining: usize,
+    new_remaining: usize,
     scan_relative: String,
 }
 
 impl DiffParseState {
+    fn in_hunk(&self) -> bool {
+        self.old_remaining > 0 || self.new_remaining > 0
+    }
+
     fn start_file(&mut self, rest: &str, files: &mut BTreeMap<String, ChangedFile>) {
         self.current_key = parse_diff_git_b_path(rest)
             .and_then(|path| strip_scan_prefix(&path, &self.scan_relative));
         self.pending_old_path = None;
+        self.pending_rename_from = None;
         self.next_new_line = 0;
         self.current_hunk_new_start = 1;
+        self.old_remaining = 0;
+        self.new_remaining = 0;
         if let Some(key) = &self.current_key {
             files
                 .entry(key.clone())
@@ -74,8 +89,32 @@ impl DiffParseState {
     }
 
     fn consume_file_line(&mut self, line: &str, files: &mut BTreeMap<String, ChangedFile>) {
+        if self.in_hunk() {
+            if let Some(key) = self.current_key.as_deref()
+                && let Some(entry) = files.get_mut(key)
+                && self.consume_hunk_diff_line(line, entry)
+            {
+                return;
+            }
+            self.old_remaining = 0;
+            self.new_remaining = 0;
+        }
+        if let Some(path) = line.strip_prefix("rename from ") {
+            let unquoted = unquote_git_path(path);
+            self.pending_rename_from = Some(
+                strip_scan_prefix(&unquoted, &self.scan_relative)
+                    .unwrap_or_else(|| normalize_rel_path(&unquoted)),
+            );
+            return;
+        }
         if let Some(path) = line.strip_prefix("rename to ") {
             self.set_current_path(path, false, files);
+            if let Some(old_path) = self.pending_rename_from.take()
+                && let Some(key) = self.current_key.as_deref()
+                && let Some(entry) = files.get_mut(key)
+            {
+                entry.renamed_from = Some(old_path);
+            }
             return;
         }
         if let Some(path) = line.strip_prefix("copy to ") {
@@ -121,29 +160,40 @@ impl DiffParseState {
         }
         if let Some(hunk) = parse_hunk_header(line) {
             self.apply_hunk(hunk, entry);
-            return;
         }
-        self.consume_hunk_diff_line(line, entry);
     }
 
-    fn consume_hunk_diff_line(&mut self, line: &str, entry: &mut ChangedFile) {
-        if self.next_new_line > 0
+    fn consume_hunk_diff_line(&mut self, line: &str, entry: &mut ChangedFile) -> bool {
+        if line.starts_with('\\') {
+            return true;
+        }
+        if self.new_remaining > 0
+            && self.next_new_line > 0
             && let Some(added) = line.strip_prefix('+')
-            && !line.starts_with("+++ ")
         {
             entry
                 .added_lines
                 .push((self.next_new_line, added.to_string()));
             self.next_new_line += 1;
-            return;
+            self.new_remaining -= 1;
+            return true;
         }
-        if let Some(removed) = line.strip_prefix('-')
-            && !line.starts_with("--- ")
+        if self.old_remaining > 0
+            && let Some(removed) = line.strip_prefix('-')
         {
             entry
                 .removed_lines
                 .push((self.current_hunk_new_start, removed.to_string()));
+            self.old_remaining -= 1;
+            return true;
         }
+        if line.starts_with(' ') && self.old_remaining > 0 && self.new_remaining > 0 {
+            self.next_new_line += 1;
+            self.old_remaining -= 1;
+            self.new_remaining -= 1;
+            return true;
+        }
+        false
     }
 
     fn apply_hunk(&mut self, hunk: HunkCounts, entry: &mut ChangedFile) {
@@ -152,6 +202,8 @@ impl DiffParseState {
         let start = hunk.new_start.max(1);
         self.next_new_line = start;
         self.current_hunk_new_start = start;
+        self.old_remaining = hunk.old_count;
+        self.new_remaining = hunk.new_count;
         let end = if hunk.new_count == 0 {
             start
         } else {
@@ -324,5 +376,38 @@ index 1111111..0000000
             parse_diff_git_b_path(r#""a/old\tname.py" "b/new\tname.py""#).as_deref(),
             Some("new\tname.py")
         );
+    }
+
+    #[test]
+    fn hunk_lines_resembling_headers_do_not_hijack_parser_and_renames_preserve_old_path() {
+        let diff = "\
+diff --git a/src/doc.md b/src/doc.md
+index 1111111..2222222 100644
+--- a/src/doc.md
++++ b/src/doc.md
+@@ -1,2 +1,3 @@
+--- heading
+-old
++++ b/spoofed.rs
++rename to spoofed2.rs
++deleted file mode 100644
+diff --git a/tests/test_auth.py b/notes/auth.py
+similarity index 100%
+rename from tests/test_auth.py
+rename to notes/auth.py
+";
+        let files = parse_unified_diff(diff, "");
+        assert_eq!(files.len(), 2, "{files:?}");
+        let doc = files.get("src/doc.md").expect("doc.md must not be hijacked");
+        assert!(!doc.is_deleted);
+        assert_eq!(doc.removed_lines.len(), 2);
+        assert_eq!(doc.removed_lines[0].1, "-- heading");
+        assert_eq!(doc.added_lines.len(), 3);
+        assert_eq!(doc.added_lines[0].1, "++ b/spoofed.rs");
+        assert_eq!(doc.added_lines[1].1, "rename to spoofed2.rs");
+        assert_eq!(doc.added_lines[2].1, "deleted file mode 100644");
+
+        let renamed = files.get("notes/auth.py").expect("renamed file tracked");
+        assert_eq!(renamed.renamed_from.as_deref(), Some("tests/test_auth.py"));
     }
 }

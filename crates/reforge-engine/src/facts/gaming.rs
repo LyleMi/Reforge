@@ -106,8 +106,8 @@ fn extract_python_line_golf(ctx: &FileContext<'_>, out: &mut Vec<GamingFinding>)
 
 fn detect_python_line_golf(unquoted: &str) -> Option<String> {
     if (unquoted.starts_with("def ") || unquoted.starts_with("async def "))
-        && let Some((_, after_params)) = unquoted.rsplit_once(')')
-        && let Some((_, body)) = after_params.split_once(':')
+        && let Some(close_paren) = matching_param_close_paren(unquoted)
+        && let Some((_, body)) = unquoted[close_paren + 1..].split_once(':')
     {
         let body = body.trim();
         if !body.is_empty()
@@ -129,6 +129,24 @@ fn detect_python_line_golf(unquoted: &str) -> Option<String> {
         return Some(format!(
             "line packs {statements} semicolon-separated Python statements onto one line"
         ));
+    }
+    None
+}
+
+fn matching_param_close_paren(header: &str) -> Option<usize> {
+    let open = header.find('(')?;
+    let mut depth = 0usize;
+    for (offset, ch) in header[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
     }
     None
 }
@@ -163,6 +181,15 @@ fn walk_python_excepts(node: Node<'_>, source: &str, path: &str, out: &mut Vec<G
 fn check_python_except_node(node: Node<'_>, source: &str) -> Option<String> {
     if !is_broad_python_except_node(node, source) {
         return None;
+    }
+    let mut header_cursor = node.walk();
+    for child in node.children(&mut header_cursor) {
+        if is_comment_node_kind(child.kind())
+            && let Ok(raw) = child.utf8_text(source.as_bytes())
+            && is_substantive_comment(&comment_body(raw))
+        {
+            return None;
+        }
     }
     let body = crate::lang::child_by_kind(node, "block")?;
     let mut statements = Vec::new();
@@ -221,7 +248,11 @@ fn is_broad_python_except_node(node: Node<'_>, source: &str) -> bool {
         let expr = non_block_children[0];
         if let Ok(text) = expr.utf8_text(source.as_bytes()) {
             let trimmed = text.trim();
-            return trimmed == "Exception" || trimmed.starts_with("Exception as ");
+            return matches!(
+                trimmed,
+                "Exception" | "BaseException" | "(Exception,)" | "(BaseException,)"
+            ) || trimmed.starts_with("Exception as ")
+                || trimmed.starts_with("BaseException as ");
         }
     }
     false

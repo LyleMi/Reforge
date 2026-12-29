@@ -43,6 +43,10 @@ pub(crate) fn render_human(output: &CheckOutput) -> String {
             finding.rule,
             finding.title
         ));
+        let detail = finding.message.trim();
+        if !detail.is_empty() && detail != finding.title.trim() {
+            lines.push(format!("   Detail:  {detail}"));
+        }
         if !finding.changed_locations.is_empty() {
             lines.push(format!(
                 "   Changed: {}",

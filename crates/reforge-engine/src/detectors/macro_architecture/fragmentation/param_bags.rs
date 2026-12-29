@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::index::ParsedSourceFile;
-use crate::lang::{LanguageFamily, child_by_kind};
+use crate::lang::{LanguageFamily, child_by_kind, is_comment_node_kind};
 use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule};
 
 use super::super::ast_helpers::{parent_dir, rightmost_identifier, subtree_has_leaf_text};
@@ -121,18 +121,19 @@ pub(super) fn detect(eligible: &[(String, &ParsedSourceFile)]) -> Vec<DetectedEv
         candidates: &candidates,
         indices_by_name: &indices_by_name,
         usages: (0..candidates.len())
-            .map(|index| (index, RecordUsage::default()))
+            .map(|_| RecordUsage::default())
             .collect(),
     };
     for (path, file) in eligible {
         analyzer.scan_file(FileAst::new(path, file), file.tree.root_node());
     }
+    analyzer.scan_typescript_call_objects_all(eligible);
 
     candidates
         .iter()
         .enumerate()
         .filter_map(|(index, candidate)| {
-            let usage = analyzer.usages.get(&index)?;
+            let usage = analyzer.usages.get(index)?;
             qualifies_as_param_bag(candidate, usage)
                 .then(|| build_param_bag_detection(candidate, usage))
         })
@@ -178,12 +179,20 @@ fn extract_rust_struct<'a>(
     if node.kind() != "struct_item" {
         return None;
     }
-    let mut previous = node.prev_named_sibling();
-    while let Some(attribute) = previous.filter(|sibling| sibling.kind() == "attribute_item") {
-        if has_wire_attribute(ast, attribute) {
-            return None;
+    let mut previous = node.prev_sibling();
+    while let Some(sibling) = previous {
+        if is_comment_node_kind(sibling.kind()) {
+            previous = sibling.prev_sibling();
+            continue;
         }
-        previous = attribute.prev_named_sibling();
+        if sibling.kind() == "attribute_item" {
+            if has_wire_attribute(ast, sibling) {
+                return None;
+            }
+            previous = sibling.prev_sibling();
+            continue;
+        }
+        break;
     }
     let is_file_private = ast.rust_is_private_record(node)?;
     let body = node
@@ -281,7 +290,12 @@ fn extract_python_record_fields(ast: FileAst<'_>, node: Node<'_>, name: &str) ->
     let is_dataclass = node
         .parent()
         .filter(|parent| parent.kind() == "decorated_definition")
-        .is_some_and(|decorated| has_leaf(decorated, "dataclass"));
+        .is_some_and(|decorated| {
+            named_children(decorated)
+                .into_iter()
+                .filter(|child| child.kind() == "decorator")
+                .any(|decorator| has_leaf(decorator, "dataclass"))
+        });
     let is_typed_record = node
         .child_by_field_name("superclasses")
         .is_some_and(|supers| has_leaf(supers, "TypedDict") || has_leaf(supers, "NamedTuple"));
@@ -409,8 +423,12 @@ fn build_param_bag_detection(candidate: &RecordCandidate, usage: &RecordUsage) -
         .map(|(path, _)| path.as_str())
         .collect();
     let mut related_locations = Vec::new();
-    for (path, function_name, line) in &usage.callees {
-        let key = format!("param_bag_callee:{}:{path}:{line}", candidate.name);
+    for (ord, (path, function_name, line)) in usage.callees.iter().enumerate() {
+        let key = format!(
+            "param_bag_callee:{}:{path}:{function_name}#{}",
+            candidate.name,
+            ord + 1
+        );
         related_locations.push(related_location(
             path,
             *line,
@@ -418,8 +436,8 @@ fn build_param_bag_detection(candidate: &RecordCandidate, usage: &RecordUsage) -
             key,
         ));
     }
-    for (path, line) in usage.constructions.iter().take(6) {
-        let key = format!("param_bag_ctor:{}:{path}:{line}", candidate.name);
+    for (ord, (path, line)) in usage.constructions.iter().take(6).enumerate() {
+        let key = format!("param_bag_ctor:{}:{path}#{}", candidate.name, ord + 1);
         related_locations.push(related_location(
             path,
             *line,
@@ -463,7 +481,7 @@ fn build_param_bag_detection(candidate: &RecordCandidate, usage: &RecordUsage) -
 struct UsageAnalyzer<'a> {
     candidates: &'a [RecordCandidate],
     indices_by_name: &'a BTreeMap<&'a str, Vec<usize>>,
-    usages: BTreeMap<usize, RecordUsage>,
+    usages: Vec<RecordUsage>,
 }
 
 impl UsageAnalyzer<'_> {
@@ -476,8 +494,31 @@ impl UsageAnalyzer<'_> {
             self.visit_callables_and_constructions(ast, node);
             true
         });
-        if ast.view.family == LanguageFamily::JavaScriptTypeScript {
-            self.scan_typescript_call_objects(ast, root);
+    }
+
+    fn scan_typescript_call_objects_all(&mut self, eligible: &[(String, &ParsedSourceFile)]) {
+        let mut candidates_by_callee: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, usage) in self.usages.iter().enumerate() {
+            if self.candidates[index].family == LanguageFamily::JavaScriptTypeScript {
+                for (_, function_name, _) in &usage.callees {
+                    candidates_by_callee
+                        .entry(function_name.clone())
+                        .or_default()
+                        .push(index);
+                }
+            }
+        }
+        if candidates_by_callee.is_empty() {
+            return;
+        }
+        for (path, file) in eligible {
+            if file.family == LanguageFamily::JavaScriptTypeScript {
+                self.scan_typescript_call_objects(
+                    FileAst::new(path, file),
+                    file.tree.root_node(),
+                    &candidates_by_callee,
+                );
+            }
         }
     }
 
@@ -494,7 +535,7 @@ impl UsageAnalyzer<'_> {
                         .child_by_field_name("type")
                         .and_then(|ty| ast.type_ident(ty))
                 {
-                    self.mark(ast.path, type_name, |_, _, usage| {
+                    self.mark(ast.path, family, type_name, |_, _, usage| {
                         usage.has_impl_or_methods = true;
                     });
                 }
@@ -542,7 +583,7 @@ impl UsageAnalyzer<'_> {
                         .map_or_else(Vec::new, |ty| ast.collect_idents(ty))
                     {
                         if ident != outer_name {
-                            self.mark(ast.path, ident, |index, candidates, usage| {
+                            self.mark(ast.path, family, ident, |index, candidates, usage| {
                                 if !(is_private_borrowed_wrapper
                                     && candidates[index].path == ast.path)
                                 {
@@ -621,7 +662,7 @@ impl UsageAnalyzer<'_> {
                     .or_else(|| node.child_by_field_name("type"))
                     .and_then(|ty| ast.type_ident(ty))
                 {
-                    self.record_construction(ast.path, type_name, line);
+                    self.record_construction(ast.path, family, type_name, line);
                 }
             }
             "call" | "object_creation_expression" | "call_expression"
@@ -639,7 +680,7 @@ impl UsageAnalyzer<'_> {
                 if let Some(type_name) =
                     target.and_then(|target_node| rightmost_identifier(ast.view, target_node))
                 {
-                    self.record_construction(ast.path, type_name, line);
+                    self.record_construction(ast.path, family, type_name, line);
                 }
             }
             "variable_declarator" | "as_expression" | "satisfies_expression"
@@ -655,7 +696,7 @@ impl UsageAnalyzer<'_> {
                 };
                 if let Some(ty) = type_node {
                     for ident in ast.collect_idents(ty) {
-                        self.record_construction(ast.path, ident, line);
+                        self.record_construction(ast.path, family, ident, line);
                     }
                 }
             }
@@ -663,21 +704,12 @@ impl UsageAnalyzer<'_> {
         }
     }
 
-    fn scan_typescript_call_objects(&mut self, ast: FileAst<'_>, root: Node<'_>) {
-        let mut candidates_by_callee: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (&index, usage) in &self.usages {
-            if self.candidates[index].family == LanguageFamily::JavaScriptTypeScript {
-                for (_, function_name, _) in &usage.callees {
-                    candidates_by_callee
-                        .entry(function_name.clone())
-                        .or_default()
-                        .push(index);
-                }
-            }
-        }
-        if candidates_by_callee.is_empty() {
-            return;
-        }
+    fn scan_typescript_call_objects(
+        &mut self,
+        ast: FileAst<'_>,
+        root: Node<'_>,
+        candidates_by_callee: &BTreeMap<String, Vec<usize>>,
+    ) {
         walk_ast(root, |node| {
             let has_object_arg = node.kind() == "call_expression"
                 && node.child_by_field_name("arguments").is_some_and(|args| {
@@ -695,7 +727,7 @@ impl UsageAnalyzer<'_> {
             let line = node.start_position().row + 1;
             for &index in matching_indices.into_iter().flatten() {
                 if is_candidate_visible_from(&self.candidates[index], ast.path)
-                    && let Some(usage) = self.usages.get_mut(&index)
+                    && let Some(usage) = self.usages.get_mut(index)
                 {
                     usage.constructions.insert((ast.path.to_string(), line));
                 }
@@ -704,8 +736,8 @@ impl UsageAnalyzer<'_> {
         });
     }
 
-    fn record_construction(&mut self, path: &str, name: &str, line: usize) {
-        self.mark(path, name, |_, _, usage| {
+    fn record_construction(&mut self, path: &str, family: LanguageFamily, name: &str, line: usize) {
+        self.mark(path, family, name, |_, _, usage| {
             usage.constructions.insert((path.to_string(), line));
         });
     }
@@ -717,23 +749,23 @@ impl UsageAnalyzer<'_> {
         mut update: impl FnMut(&mut RecordUsage),
     ) {
         for ident in ast.collect_idents(node) {
-            self.mark(ast.path, ident, |_, _, usage| update(usage));
+            self.mark(ast.path, ast.view.family, ident, |_, _, usage| {
+                update(usage);
+            });
         }
     }
 
     fn mark(
         &mut self,
         path: &str,
+        family: LanguageFamily,
         name: &str,
         mut update: impl FnMut(usize, &[RecordCandidate], &mut RecordUsage),
     ) {
-        let is_unique = self
-            .indices_by_name
-            .get(name)
-            .is_some_and(|indices| indices.len() == 1);
         for &index in self.indices_by_name.get(name).into_iter().flatten() {
-            if (is_unique || is_candidate_visible_from(&self.candidates[index], path))
-                && let Some(usage) = self.usages.get_mut(&index)
+            if self.candidates[index].family == family
+                && is_candidate_visible_from(&self.candidates[index], path)
+                && let Some(usage) = self.usages.get_mut(index)
             {
                 update(index, self.candidates, usage);
             }
@@ -749,16 +781,25 @@ fn is_candidate_visible_from(candidate: &RecordCandidate, usage_path: &str) -> b
         return is_in_module_subtree(&candidate.path, usage_path);
     }
     let dir = parent_dir(&candidate.path);
+    if dir == "." {
+        return true;
+    }
     parent_dir(usage_path) == dir
         || usage_path == format!("{dir}.rs")
         || usage_path.starts_with(&format!("{dir}/"))
 }
 
 fn is_in_module_subtree(decl_path: &str, other_path: &str) -> bool {
+    if decl_path == other_path {
+        return true;
+    }
     let subtree_dir = if is_parent_basename(decl_path) {
         parent_dir(decl_path)
     } else {
         strip_extension(decl_path).to_string()
     };
-    decl_path == other_path || other_path.starts_with(&format!("{subtree_dir}/"))
+    if subtree_dir == "." {
+        return true;
+    }
+    other_path.starts_with(&format!("{subtree_dir}/"))
 }

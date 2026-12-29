@@ -45,7 +45,7 @@ impl DependencyGraph {
 
     fn snapshot(&self) -> DependencyGraphSnapshot {
         let fan_in = fan_in_counts(self);
-        let mut nodes = self
+        let nodes = self
             .nodes
             .values()
             .map(|node| DependencyGraphNode {
@@ -54,9 +54,8 @@ impl DependencyGraph {
                 fan_out: node.edges.len(),
             })
             .collect::<Vec<_>>();
-        nodes.sort_by(|left, right| left.path.cmp(&right.path));
 
-        let mut edges = self
+        let edges = self
             .nodes
             .values()
             .flat_map(|node| {
@@ -66,11 +65,6 @@ impl DependencyGraph {
                 })
             })
             .collect::<Vec<_>>();
-        edges.sort_by(|left, right| {
-            left.from
-                .cmp(&right.from)
-                .then_with(|| left.to.cmp(&right.to))
-        });
 
         DependencyGraphSnapshot { nodes, edges }
     }
@@ -209,105 +203,78 @@ fn fan_in_counts(graph: &DependencyGraph) -> BTreeMap<String, usize> {
 }
 
 fn strongly_connected_components(graph: &DependencyGraph) -> Vec<Vec<String>> {
-    Tarjan::new(graph).components()
-}
+    let paths: Vec<&str> = graph.nodes.keys().map(String::as_str).collect();
+    let id_by_path: BTreeMap<&str, usize> = paths
+        .iter()
+        .enumerate()
+        .map(|(id, &path)| (path, id))
+        .collect();
+    let adj: Vec<Vec<usize>> = paths
+        .iter()
+        .map(|&path| {
+            graph.nodes[path]
+                .edges
+                .iter()
+                .filter_map(|target| id_by_path.get(target.as_str()).copied())
+                .collect()
+        })
+        .collect();
 
-struct Tarjan<'a> {
-    graph: &'a DependencyGraph,
-    index: usize,
-    stack: Vec<String>,
-    indices: BTreeMap<String, usize>,
-    lowlinks: BTreeMap<String, usize>,
-    on_stack: BTreeSet<String>,
-    components: Vec<Vec<String>>,
-}
+    let n = paths.len();
+    let mut index = 0usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlinks = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut components: Vec<Vec<String>> = Vec::new();
 
-impl<'a> Tarjan<'a> {
-    fn new(graph: &'a DependencyGraph) -> Self {
-        Self {
-            graph,
-            index: 0,
-            stack: Vec::new(),
-            indices: BTreeMap::new(),
-            lowlinks: BTreeMap::new(),
-            on_stack: BTreeSet::new(),
-            components: Vec::new(),
+    for start in 0..n {
+        if indices[start] != usize::MAX {
+            continue;
         }
-    }
+        indices[start] = index;
+        lowlinks[start] = index;
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
 
-    fn components(mut self) -> Vec<Vec<String>> {
-        for path in self.graph.nodes.keys() {
-            if !self.indices.contains_key(path) {
-                self.connect(path);
+        while let Some((node, edge_pos)) = call_stack.last_mut() {
+            let v = *node;
+            if *edge_pos < adj[v].len() {
+                let w = adj[v][*edge_pos];
+                *edge_pos += 1;
+                if indices[w] == usize::MAX {
+                    indices[w] = index;
+                    lowlinks[w] = index;
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlinks[v] = lowlinks[v].min(indices[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlinks[parent] = lowlinks[parent].min(lowlinks[v]);
+                }
+                if lowlinks[v] == indices[v] {
+                    let mut component = Vec::new();
+                    while let Some(member) = tarjan_stack.pop() {
+                        on_stack[member] = false;
+                        component.push(paths[member].to_string());
+                        if member == v {
+                            break;
+                        }
+                    }
+                    components.push(component);
+                }
             }
         }
-        self.components
     }
-
-    fn connect(&mut self, path: &str) {
-        self.push_path(path);
-        for target in self.edges_for(path) {
-            self.visit_edge(path, &target);
-        }
-        self.emit_component_if_root(path);
-    }
-
-    fn push_path(&mut self, path: &str) {
-        self.indices.insert(path.to_string(), self.index);
-        self.lowlinks.insert(path.to_string(), self.index);
-        self.index += 1;
-        self.stack.push(path.to_string());
-        self.on_stack.insert(path.to_string());
-    }
-
-    fn edges_for(&self, path: &str) -> Vec<String> {
-        self.graph
-            .nodes
-            .get(path)
-            .map(|node| node.edges.iter().cloned().collect())
-            .unwrap_or_default()
-    }
-
-    fn visit_edge(&mut self, path: &str, target: &str) {
-        if !self.indices.contains_key(target) {
-            self.connect(target);
-            self.merge_child_lowlink(path, target);
-        } else if self.on_stack.contains(target) {
-            self.merge_stack_index(path, target);
-        }
-    }
-
-    fn merge_child_lowlink(&mut self, path: &str, target: &str) {
-        let target_lowlink = self.lowlinks[target];
-        let path_lowlink = self.lowlinks.get_mut(path).expect("path should be known");
-        *path_lowlink = (*path_lowlink).min(target_lowlink);
-    }
-
-    fn merge_stack_index(&mut self, path: &str, target: &str) {
-        let target_index = self.indices[target];
-        let path_lowlink = self.lowlinks.get_mut(path).expect("path should be known");
-        *path_lowlink = (*path_lowlink).min(target_index);
-    }
-
-    fn emit_component_if_root(&mut self, path: &str) {
-        if self.indices[path] == self.lowlinks[path] {
-            let component = self.pop_component(path);
-            self.components.push(component);
-        }
-    }
-
-    fn pop_component(&mut self, root: &str) -> Vec<String> {
-        let mut component = Vec::new();
-        while let Some(member) = self.stack.pop() {
-            self.on_stack.remove(&member);
-            let is_root = member == root;
-            component.push(member);
-            if is_root {
-                break;
-            }
-        }
-        component
-    }
+    components
 }
 
 #[cfg(test)]

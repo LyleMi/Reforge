@@ -27,12 +27,12 @@ pub use report::{Producer, Report, ReportInput, ReportSummary, SuppressionSummar
 pub(crate) use fingerprint::canonical_path;
 #[cfg(test)]
 pub(crate) use fingerprint::stable_id;
+pub(crate) use loading::check_schema_version;
 #[cfg(test)]
 pub(crate) use report::default_provenance;
 pub(crate) use validation::{
     comparison_entry, coverage_is_downgraded, validate_baseline_comparison, validate_coverage,
-    validate_issues, validate_namespace, validate_provenance, validate_rule_provenance,
-    validate_suppression,
+    validate_issues, validate_namespace, validate_provenance, validate_suppression,
 };
 
 pub const REPORT_SCHEMA_VERSION: u16 = 28;

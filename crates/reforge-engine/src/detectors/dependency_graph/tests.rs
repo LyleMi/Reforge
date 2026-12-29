@@ -422,3 +422,66 @@ fn csharp_handles_verbatim_raw_strings_and_exact_qualified_lookups() {
     assert_eq!(scan.snapshot.edges[0].from, "project/Client.cs");
     assert_eq!(scan.snapshot.edges[0].to, "project/Core/App.cs");
 }
+
+#[test]
+fn handles_csharp_partial_classes_js_dot_index_python_mixed_init_and_rust_dynamic_include() {
+    let sources = vec![
+        source(
+            "project/Core/Widget.Part1.cs",
+            "namespace Project.Core { public partial class Widget { public void A() { Widget other = this; } } }\n",
+        ),
+        source(
+            "project/Core/Widget.Part2.cs",
+            "namespace Project.Core { public partial class Widget { public void B() { Widget other = this; } } }\n",
+        ),
+        source(
+            "project/web/index.ts",
+            "export const rootVal = 1;\n",
+        ),
+        source(
+            "project/web/consumer.ts",
+            "import { rootVal } from '.';\nexport const v = rootVal;\n",
+        ),
+        source("project/py_pkg/__init__.py", "SYM = 1\n"),
+        source("project/py_pkg/sub.py", "SUB = 2\n"),
+        source(
+            "project/py_pkg/app.py",
+            "from . import sub, SYM\n",
+        ),
+        source(
+            "project/src/gen_user.rs",
+            "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+        ),
+    ];
+
+    let scan = scan_dependency_graph_report(&sources, Path::new("project"));
+    assert_eq!(scan.unresolved_edges, 0, "{:#?}", scan.unresolved_by_file);
+    assert!(
+        scan.detections
+            .iter()
+            .all(|d| d.kind != Rule::DependencyCycle),
+        "C# partial classes must not form false cycles: {:#?}",
+        scan.detections
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/web/consumer.ts" && e.to == "project/web/index.ts"),
+        "JS `.` import must resolve `./index.ts`: {:#?}",
+        scan.snapshot.edges
+    );
+    assert!(
+        scan.snapshot
+            .edges
+            .iter()
+            .any(|e| e.from == "project/py_pkg/app.py" && e.to == "project/py_pkg/sub.py")
+            && scan
+                .snapshot
+                .edges
+                .iter()
+                .any(|e| e.from == "project/py_pkg/app.py" && e.to == "project/py_pkg/__init__.py"),
+        "Python `from . import sub, SYM` must resolve both sub.py and __init__.py: {:#?}",
+        scan.snapshot.edges
+    );
+}

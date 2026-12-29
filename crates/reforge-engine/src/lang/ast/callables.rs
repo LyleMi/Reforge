@@ -164,7 +164,10 @@ pub(crate) fn extract_java_callable<'tree>(
     node: Node<'tree>,
     source: &str,
 ) -> Option<CallableNode<'tree>> {
-    if node.kind() != METHOD_DECLARATION {
+    if !matches!(
+        node.kind(),
+        METHOD_DECLARATION | "constructor_declaration" | "compact_constructor_declaration"
+    ) {
         return None;
     }
     declared_callable(

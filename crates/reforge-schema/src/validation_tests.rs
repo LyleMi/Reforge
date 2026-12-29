@@ -71,7 +71,7 @@ fn large_file_report() -> Report {
 }
 
 #[test]
-fn canonical_path_preserves_dot_parent_and_absolute_paths() {
+fn canonical_path_preserves_dot_parent_windows_drive_unc_and_absolute_paths() {
     assert_eq!(canonical_path("."), ".");
     assert_eq!(canonical_path("./"), ".");
     assert_eq!(canonical_path("../foo"), "../foo");
@@ -80,6 +80,16 @@ fn canonical_path_preserves_dot_parent_and_absolute_paths() {
     assert_eq!(canonical_path("/abs/../path"), "/path");
     assert_eq!(canonical_path("/"), "/");
     assert_eq!(canonical_path("./src\\lib.rs"), "src/lib.rs");
+    assert_eq!(canonical_path(r"C:\..\other"), "C:/other");
+    assert_eq!(canonical_path(r"C:\repo\a\..\b.rs"), "C:/repo/b.rs");
+    assert_eq!(
+        canonical_path(r"\\server\share\a\..\b.rs"),
+        "//server/share/b.rs"
+    );
+    assert_eq!(
+        canonical_path(r"\\server\share\..\..\b.rs"),
+        "//server/share/b.rs"
+    );
 }
 
 #[test]
@@ -509,6 +519,129 @@ fn coverage_downgrade_detects_capability_and_limitation_regressions_within_parti
     let mut improved = baseline.clone();
     improved.coverage.get_mut("codebase").unwrap().limitations[0].count = 1;
     assert!(improved.coverage_downgrades(&baseline).is_empty());
+}
+
+#[test]
+fn updated_issue_checks_baseline_rules_and_saturates_limitation_counts() {
+    let ev_a = Evidence::new("reforge.codebase.long_function", "fn:a", "long");
+    let ev_b = Evidence::new("reforge.codebase.complex_function", "fn:a", "complex");
+    let baseline = single_issue_report(vec![ev_a.clone(), ev_b]);
+    let mut current = single_issue_report(vec![ev_a]);
+    current.coverage.get_mut("codebase").unwrap().rules.insert(
+        "reforge.codebase.complex_function".into(),
+        RuleExecution {
+            status: CoverageStatus::Partial,
+            maturity: RuleMaturity::Preview,
+            enabled_source: RuleActivation::Enable,
+            observations: Vec::new(),
+            limitations: vec![CoverageLimitation {
+                code: "parse_failure".into(),
+                count: 1,
+                message: "parse error".into(),
+            }],
+        },
+    );
+    current.provenance = default_provenance(&current.coverage, &current.issues);
+    let id = baseline.issues[0].id.clone();
+    let cmp = current.compare_to(&baseline).unwrap();
+    assert_eq!(cmp.issues[&id].state, BaselineState::Unknown);
+    assert_eq!(cmp.issues[&id].reason.as_deref(), Some("coverage_changed"));
+
+    // Saturating addition avoids panic/wraparound on extreme limitation counts.
+    let mut maxed = large_file_report();
+    let cov = maxed.coverage.get_mut("codebase").unwrap();
+    cov.status = CoverageStatus::Partial;
+    cov.limitations = vec![
+        CoverageLimitation {
+            code: "unresolved_edge".into(),
+            count: usize::MAX,
+            message: "a".into(),
+        },
+        CoverageLimitation {
+            code: "unresolved_edge".into(),
+            count: 5,
+            message: "b".into(),
+        },
+    ];
+    cov.languages.insert(
+        "rust".into(),
+        LanguageCoverage {
+            status: CoverageStatus::Partial,
+            files: 1,
+            functions: 0,
+            capabilities: BTreeMap::new(),
+            limitations: vec![CoverageLimitation {
+                code: "unresolved_edge".into(),
+                count: usize::MAX,
+                message: "r".into(),
+            }],
+        },
+    );
+    cov.languages.insert(
+        "python".into(),
+        LanguageCoverage {
+            status: CoverageStatus::Partial,
+            files: 1,
+            functions: 0,
+            capabilities: BTreeMap::new(),
+            limitations: vec![CoverageLimitation {
+                code: "unresolved_edge".into(),
+                count: 10,
+                message: "p".into(),
+            }],
+        },
+    );
+    assert_eq!(
+        cov.unresolved_limitation_counts().get("unresolved_edge"),
+        Some(&usize::MAX)
+    );
+    assert!(maxed.coverage_downgrades(&maxed).is_empty());
+}
+
+#[test]
+fn normalizes_empty_group_symbol_and_rejects_not_applicable_rule_evidence() {
+    let group = Subject::Group {
+        members: vec![
+            EntityRef {
+                key: "a".into(),
+                path: "src/a.rs".into(),
+                symbol: None,
+            },
+            EntityRef {
+                key: "a".into(),
+                path: "src/a.rs".into(),
+                symbol: Some(String::new()),
+            },
+        ],
+    }
+    .canonicalized();
+    match group {
+        Subject::Group { members } => {
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].symbol, None);
+        }
+        other => panic!("expected group subject, got {other:?}"),
+    }
+
+    let mut not_applicable = large_file_report();
+    not_applicable
+        .coverage
+        .get_mut("codebase")
+        .unwrap()
+        .rules
+        .get_mut("reforge.codebase.large_file")
+        .unwrap()
+        .status = CoverageStatus::NotApplicable;
+    assert!(
+        not_applicable
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("not_applicable coverage")
+    );
+    assert!(CoverageStatus::Unsupported < CoverageStatus::NotApplicable);
+    assert!(CoverageStatus::NotApplicable < CoverageStatus::Partial);
+    assert!(CoverageStatus::Partial < CoverageStatus::Observed);
 }
 
 #[path = "validation_tests/coverage_tests.rs"]

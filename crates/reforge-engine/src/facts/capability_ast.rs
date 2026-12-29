@@ -189,7 +189,7 @@ impl ExtractorState<'_> {
     fn record_call_literals(&mut self, node: Node<'_>, terminal: &str) {
         let is_prefix = PREFIX_CHECK_CALLEES.contains(&terminal);
         let is_pattern = PATTERN_CHECK_CALLEES.contains(&terminal);
-        let is_lookup = is_lookup_callee(terminal);
+        let is_lookup = LOOKUP_CALLEES.contains(&terminal);
         if is_prefix {
             self.has_prefix_call = true;
         }
@@ -349,10 +349,6 @@ impl ExtractorState<'_> {
         }
         decode_ast_string_or_char_literal(node, self.source)
     }
-}
-
-fn is_lookup_callee(terminal: &str) -> bool {
-    LOOKUP_CALLEES.contains(&terminal) || terminal.ends_with("_at")
 }
 
 fn start_line(node: Node<'_>) -> usize {

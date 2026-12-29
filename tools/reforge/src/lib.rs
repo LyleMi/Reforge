@@ -338,12 +338,13 @@ fn validate_analyze_args(command: &AnalyzeCommand) -> Result<()> {
 }
 
 fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
-    let (report, baseline) = execute_analyze(&command).map_err(CliError::Runtime)?;
+    let (report, baseline, enforced_rules) = execute_analyze(&command).map_err(CliError::Runtime)?;
     let failures = gate_failures(&report, command.gate).map_err(CliError::Runtime)?;
     let selected_failures = gate::selected_rule_failures(
         &report,
         baseline.as_ref(),
         &command.gate_rules,
+        &enforced_rules,
         command.gate,
     );
     let format = OutputFormat::infer(
@@ -367,31 +368,36 @@ fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
     Ok(())
 }
 
-fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>)> {
+fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>, BTreeSet<String>)> {
     validate_analyze_args(command)?;
-    let (_config_path, mut config) =
-        load_config(command.scope.config.as_deref(), &command.scope.path)?;
+    let (_config_path, configured, mut config) =
+        load_config_parts(command.scope.config.as_deref(), &command.scope.path)?;
+    let mut explicit_profile = configured
+        .as_ref()
+        .is_some_and(Config::toml_declares_profile);
     for value in &command.overrides {
-        apply_override(&mut config, value)?;
-    }
-    validate_config(&config)?;
-    if command.gate.is_some() && command.gate_rules.is_empty() {
-        let enforced_empty = value_at(&config, "rules.enforce")
-            .and_then(toml::Value::as_array)
-            .is_none_or(Vec::is_empty);
-        if enforced_empty {
-            bail!(
-                "--gate invoked with zero enforceable rules; configure `rules.enforce` in reforge.toml or pass at least one `--gate-rule <RULE_ID>`"
-            );
+        if let Some(key) = override_key(value) {
+            if Config::is_rules_profile_override_key(key) {
+                explicit_profile = true;
+            } else if Config::is_rules_enable_override_key(key) && !explicit_profile {
+                Config::clear_toml_profile(&mut config);
+            }
         }
+        apply_override(&mut config, value)?;
     }
     let engine_config = command
         .scope
         .engine_config_with_analyses(&config, &command.analysis)?;
+    let enforced_rules = engine_config.enforced_rules().clone();
+    if command.gate.is_some() && command.gate_rules.is_empty() && enforced_rules.is_empty() {
+        bail!(
+            "--gate invoked with zero enforceable rules; configure `rules.enforce` in reforge.toml or pass at least one `--gate-rule <RULE_ID>`"
+        );
+    }
     let loaded_baseline = command.baseline.as_deref().map(load_report).transpose()?;
     let mut report = run_analysis(command, engine_config)?;
     let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
-    Ok((report, baseline))
+    Ok((report, baseline, enforced_rules))
 }
 
 fn write_sidecar_outputs(command: &AnalyzeCommand, report: &Report) -> Result<()> {
@@ -449,7 +455,7 @@ fn gate_failures(report: &Report, gate: Option<GateArg>) -> Result<usize> {
                 .iter()
                 .filter(|issue| issue.kind == reforge_schema::IssueKind::Policy)
                 .filter(|issue| {
-                    comparison.issues.get(&issue.id).is_some_and(|entry| {
+                    comparison.issues.get(&issue.id).is_none_or(|entry| {
                         matches!(
                             entry.state,
                             reforge_schema::BaselineState::New

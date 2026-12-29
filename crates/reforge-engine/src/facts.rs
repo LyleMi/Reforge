@@ -49,19 +49,27 @@ pub(crate) fn extract_workspace_facts(
 
         collect_all_identifiers(source, parsed, &mut wrapper_identifier_counts);
 
-        if is_test_path(&source.path) {
+        if is_test_path(Path::new(&rel)) {
             continue;
         }
 
-        let ctx = FileContext::new(&rel, source, parsed);
-        gaming::extract_file_gaming(&ctx, &mut facts.gaming);
+        let needs_gaming = parsed
+            .map(|p| p.family.spec())
+            .is_some_and(|spec| {
+                spec.capabilities
+                    .contains(crate::lang::LanguageCapability::AntiGaming)
+            });
+        if needs_gaming {
+            let ctx = FileContext::new(&rel, source, parsed);
+            gaming::extract_file_gaming(&ctx, &mut facts.gaming);
+        }
     }
 
     for parsed in parsed_sources {
-        if is_test_path(&parsed.file.path) {
+        let rel = relative_path(root, &parsed.file.display_path);
+        if is_test_path(Path::new(&rel)) {
             continue;
         }
-        let rel = relative_path(root, &parsed.file.display_path);
         facts
             .capability_ast
             .push(capability_ast::extract_file_capability_ast(&rel, parsed));

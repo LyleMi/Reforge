@@ -20,7 +20,7 @@ pub(crate) use ast::{
 };
 pub(crate) use calls::{
     call_arguments_node, extract_call_or_creation_callee_text, extract_callee_text,
-    is_call_node_kind, terminal_callee_name,
+    is_call_node_kind, strip_generic_args, terminal_callee_name,
 };
 pub(crate) use literals::{
     blank_non_newlines, decode_ast_string_literal, decode_ast_string_or_char_literal,
@@ -31,8 +31,7 @@ pub(crate) use node_kinds::{
     is_char_literal_kind, is_static_string_node_kind, is_string_literal_kind,
 };
 pub(crate) use registry::{
-    adapter_for_path, adapter_for_source, language_name_for_path, language_names_with,
-    spec_for_path,
+    adapter_for_source, language_name_for_path, language_names_with, spec_for_path,
 };
 pub(crate) use rust_attrs::{
     has_rust_cfg_test_attribute, inline_rust_test_spans_in_tree, is_rust_test_attribute_in_tree,

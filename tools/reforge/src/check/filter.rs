@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use reforge_schema::{BaselineState, Evidence, Issue, Report, Subject};
@@ -32,6 +32,8 @@ pub(super) fn filter_report<'a>(
         collect_absent_scope_unknowns(report, base, scope, &mut unknown);
     }
 
+    let mut source_cache = HashMap::<String, Option<String>>::new();
+
     for issue in &report.issues {
         if !issue_touches_scope(issue, scope) {
             skipped_preexisting += 1;
@@ -45,7 +47,7 @@ pub(super) fn filter_report<'a>(
                 &mut skipped_preexisting,
                 &mut unknown,
             );
-        } else if issue_matches_diff_semantics(issue, scope, root) {
+        } else if issue_matches_diff_semantics(issue, scope, root, &mut source_cache) {
             matched.push(issue);
         } else {
             skipped_preexisting += 1;
@@ -179,15 +181,19 @@ fn evidence_touches_scope(evidence: &Evidence, scope: &DiffScope) -> bool {
         .any(|location| scope.contains_path(&location.path))
 }
 
-fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope, root: &Path) -> bool {
+fn issue_matches_diff_semantics(
+    issue: &Issue,
+    scope: &DiffScope,
+    root: &Path,
+    source_cache: &mut HashMap<String, Option<String>>,
+) -> bool {
     if is_cross_file_issue(issue) {
         return true;
     }
     match &issue.subject {
         Subject::Repository => scope.files.values().any(|f| f.is_new || !f.has_hunk_data),
         Subject::Directory { entity } => {
-            scope.has_new_file_in_dir(&entity.path)
-                || scope.files.values().any(|f| !f.has_hunk_data)
+            scope.has_new_file_in_dir(&entity.path) || scope.has_unhunked_file_in_dir(&entity.path)
         }
         Subject::File { entity } => {
             let Some(changed) = scope.get(&entity.path) else {
@@ -196,10 +202,10 @@ fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope, root: &Path) -
             if is_file_growth_issue(issue) {
                 changed.is_new || !changed.has_hunk_data || changed.net_lines > 0
             } else {
-                evidence_overlaps_hunks(issue, scope, root)
+                evidence_overlaps_hunks(issue, scope, root, source_cache)
             }
         }
-        Subject::Symbol { .. } => evidence_overlaps_hunks(issue, scope, root),
+        Subject::Symbol { .. } => evidence_overlaps_hunks(issue, scope, root, source_cache),
         Subject::Group { .. } => true,
     }
 }
@@ -219,7 +225,12 @@ fn is_file_growth_issue(issue: &Issue) -> bool {
         .any(|ev| FILE_GROWTH_RULES.contains(&ev.rule.as_str()))
 }
 
-fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope, root: &Path) -> bool {
+fn evidence_overlaps_hunks(
+    issue: &Issue,
+    scope: &DiffScope,
+    root: &Path,
+    source_cache: &mut HashMap<String, Option<String>>,
+) -> bool {
     let shared_span = issue.evidence.iter().filter_map(measured_loc_span).max();
     let is_symbol_issue = matches!(issue.subject, Subject::Symbol { .. });
     let mut saw_changed_location = false;
@@ -237,7 +248,15 @@ fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope, root: &Path) -> boo
                         || location.symbol.is_some()
                         || SYMBOL_BODY_RULES.contains(&evidence.rule.as_str());
                     needs_source_span
-                        .then(|| infer_source_symbol_span(root, &location.path, start))
+                        .then(|| {
+                            infer_source_symbol_span(
+                                scope,
+                                root,
+                                &location.path,
+                                start,
+                                source_cache,
+                            )
+                        })
                         .flatten()
                 })
                 .unwrap_or(1);
@@ -249,9 +268,29 @@ fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope, root: &Path) -> boo
     !saw_changed_location
 }
 
-fn infer_source_symbol_span(root: &Path, rel_path: &str, start_line: usize) -> Option<usize> {
-    let source = std::fs::read_to_string(root.join(rel_path)).ok()?;
-    reforge_engine::api::syntax::symbol_line_span(Path::new(rel_path), &source, start_line)
+fn infer_source_symbol_span(
+    scope: &DiffScope,
+    root: &Path,
+    rel_path: &str,
+    start_line: usize,
+    source_cache: &mut HashMap<String, Option<String>>,
+) -> Option<usize> {
+    let source = source_cache
+        .entry(rel_path.to_string())
+        .or_insert_with(|| {
+            if scope.scan_root.is_some() {
+                scope.read_target_file(rel_path)
+            } else {
+                let base = if root.is_file() {
+                    root.parent().unwrap_or(root)
+                } else {
+                    root
+                };
+                std::fs::read_to_string(base.join(rel_path)).ok()
+            }
+        })
+        .as_deref()?;
+    reforge_engine::api::syntax::symbol_line_span(Path::new(rel_path), source, start_line)
 }
 
 fn measured_loc_span(evidence: &Evidence) -> Option<usize> {
@@ -326,9 +365,11 @@ mod tests {
     fn large_file_ratchet_allows_shrinking_and_flags_growth() {
         let issue = large_file_issue("src/big.py");
         let root = Path::new(".");
+        let mut cache = HashMap::new();
 
         let shrinking = make_scope(vec![ChangedFile {
             path: "src/big.py".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: -12,
@@ -337,10 +378,16 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(!issue_matches_diff_semantics(&issue, &shrinking, root));
+        assert!(!issue_matches_diff_semantics(
+            &issue,
+            &shrinking,
+            root,
+            &mut cache
+        ));
 
         let growing = make_scope(vec![ChangedFile {
             path: "src/big.py".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: 25,
@@ -352,7 +399,12 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(issue_matches_diff_semantics(&issue, &growing, root));
+        assert!(issue_matches_diff_semantics(
+            &issue,
+            &growing,
+            root,
+            &mut cache
+        ));
     }
 
     #[test]
@@ -386,9 +438,11 @@ mod tests {
             evidence: vec![ev],
         });
         let root = Path::new(".");
+        let mut cache = HashMap::new();
 
         let edit_inside = make_scope(vec![ChangedFile {
             path: "src/app.py".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: 4,
@@ -397,10 +451,16 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(issue_matches_diff_semantics(&issue, &edit_inside, root));
+        assert!(issue_matches_diff_semantics(
+            &issue,
+            &edit_inside,
+            root,
+            &mut cache
+        ));
 
         let edit_elsewhere = make_scope(vec![ChangedFile {
             path: "src/app.py".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: 4,
@@ -412,7 +472,12 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(!issue_matches_diff_semantics(&issue, &edit_elsewhere, root));
+        assert!(!issue_matches_diff_semantics(
+            &issue,
+            &edit_elsewhere,
+            root,
+            &mut cache
+        ));
     }
 
     #[test]
@@ -463,9 +528,11 @@ mod tests {
             guidance: "Simplify".into(),
             evidence: vec![ev],
         });
+        let mut cache = HashMap::new();
 
         let deep_edit = make_scope(vec![ChangedFile {
             path: "src/lib.rs".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: 1,
@@ -474,10 +541,16 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(issue_matches_diff_semantics(&issue, &deep_edit, &root));
+        assert!(issue_matches_diff_semantics(
+            &issue,
+            &deep_edit,
+            &root,
+            &mut cache
+        ));
 
         let other_fn_edit = make_scope(vec![ChangedFile {
             path: "src/lib.rs".into(),
+            renamed_from: None,
             is_new: false,
             is_deleted: false,
             net_lines: 1,
@@ -486,7 +559,12 @@ mod tests {
             removed_lines: Vec::new(),
             has_hunk_data: true,
         }]);
-        assert!(!issue_matches_diff_semantics(&issue, &other_fn_edit, &root));
+        assert!(!issue_matches_diff_semantics(
+            &issue,
+            &other_fn_edit,
+            &root,
+            &mut cache
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }

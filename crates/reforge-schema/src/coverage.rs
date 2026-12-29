@@ -2,13 +2,25 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverageStatus {
     Observed,
     Partial,
     Unsupported,
     NotApplicable,
+}
+
+impl PartialOrd for CoverageStatus {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CoverageStatus {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
 }
 
 impl CoverageStatus {
@@ -191,7 +203,8 @@ fn sum_language_unresolved_counts(
             merge_unresolved_slice(&mut per_lang, &cap.limitations);
         }
         for (code, count) in per_lang {
-            *lang_sums.entry(code).or_insert(0) += count;
+            let entry = lang_sums.entry(code).or_insert(0);
+            *entry = entry.saturating_add(count);
         }
     }
     lang_sums

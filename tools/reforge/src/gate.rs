@@ -4,23 +4,29 @@ use reforge_schema::{BaselineState, CoverageStatus, Issue, IssueKind, Report, Ru
 
 use super::GateArg;
 
-/// Explicit repository acceptance rules can include preview advisories. This
-/// does not promote them to calibrated policy issues or change report kinds.
+/// Explicit repository acceptance rules (and configured `rules.enforce` policy rules)
+/// fail closed on zero scanned files, incomplete coverage, and baseline contract drift.
 pub(super) fn selected_rule_failures(
     report: &Report,
     baseline: Option<&Report>,
     selected: &[String],
+    enforced: &BTreeSet<String>,
     mode: Option<GateArg>,
 ) -> Vec<String> {
-    if selected.is_empty() {
+    if mode.is_none() || (selected.is_empty() && enforced.is_empty()) {
         return Vec::new();
     }
-    let rules = selected.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let selected_rules = selected.iter().map(String::as_str).collect::<BTreeSet<_>>();
+    let contract_rules = selected_rules
+        .iter()
+        .copied()
+        .chain(enforced.iter().map(String::as_str))
+        .collect::<BTreeSet<_>>();
     let mut failures = BTreeSet::new();
     if report.summary.scanned_files == 0 {
         failures.insert("no source files were analyzed".into());
     }
-    for rule in &rules {
+    for rule in &contract_rules {
         check_rule_coverage(report, rule, &mut failures);
         if matches!(mode, Some(GateArg::New))
             && let Some(before) = baseline
@@ -28,11 +34,13 @@ pub(super) fn selected_rule_failures(
             check_baseline_contract(report, before, rule, &mut failures);
         }
     }
-    check_current_issues(report, baseline, &rules, mode, &mut failures);
-    if matches!(mode, Some(GateArg::New))
-        && let Some(before) = baseline
-    {
-        check_absent_unknown(report, before, &rules, &mut failures);
+    if !selected_rules.is_empty() {
+        check_current_issues(report, baseline, &selected_rules, mode, &mut failures);
+        if matches!(mode, Some(GateArg::New))
+            && let Some(before) = baseline
+        {
+            check_absent_unknown(report, before, &selected_rules, &mut failures);
+        }
     }
     failures.into_iter().collect()
 }

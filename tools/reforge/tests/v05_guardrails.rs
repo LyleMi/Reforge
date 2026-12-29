@@ -422,3 +422,276 @@ fn exit_codes_distinguish_findings_one_from_config_io_usage_two() {
         .unwrap();
     assert_eq!(broken_cfg.status.code(), Some(2));
 }
+
+#[test]
+fn catches_subdir_config_tampering_new_weakening_config_test_rename_and_staged_divergence() {
+    // 1. Subdirectory reforge.toml tampering + git mv test file away from test path.
+    let ws = TestWorkspace::git_repo("subdir-rename-staged");
+    ws.write(
+        "packages/app/reforge.toml",
+        "version = 2\n[rules]\nprofile = \"starter\"\n[codebase]\nchurn = \"off\"\n",
+    );
+    ws.write(
+        "tests/test_core.py",
+        "def test_ok():\n    assert 1 + 1 == 2\n",
+    );
+    ws.write("src/app.rs", "pub fn ok() -> i32 { 1 }\n");
+    ws.commit_all("baseline");
+
+    ws.write(
+        "packages/app/reforge.toml",
+        "version = 2\n[rules]\nprofile = \"starter\"\ndisable = [\"reforge.codebase.large_file\"]\n[codebase]\nchurn = \"off\"\n",
+    );
+    std::fs::create_dir_all(ws.join("notes")).unwrap();
+    ws.git(&["mv", "tests/test_core.py", "notes/core.py"]);
+
+    let (out, json) = ws.check_json(&[]);
+    assert_eq!(out.status.code(), Some(1), "{json}");
+    let findings = json["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["rule"] == "reforge.anti_gaming.config_tampering"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("packages/app/reforge.toml")
+        }),
+        "subdirectory reforge.toml weakening must be caught: {json}"
+    );
+    assert!(
+        findings.iter().any(|f| {
+            f["rule"] == "reforge.anti_gaming.test_weakening"
+                && f["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("tests/test_core.py")
+        }),
+        "renaming test file to non-test path must be caught: {json}"
+    );
+
+    // 2. Newly added weakening reforge.toml (ignore-paths + enable = []).
+    let ws_new = TestWorkspace::git_repo("new-weak-cfg");
+    ws_new.write("src/app.py", "def ok():\n    return 1\n");
+    ws_new.commit_all("no config yet");
+    ws_new.write(
+        "reforge.toml",
+        "version = 2\n[scope]\nignore-paths = [\"src/**\"]\n[rules]\nenable = []\n",
+    );
+    let (new_out, new_json) = ws_new.check_json(&[]);
+    assert_eq!(new_out.status.code(), Some(1), "{new_json}");
+    let new_msgs: Vec<&str> = new_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["message"].as_str())
+        .collect();
+    assert!(
+        new_msgs.iter().any(|m| m.contains("src/**")),
+        "newly added ignore-paths must be caught: {new_msgs:?}"
+    );
+    assert!(
+        new_msgs.iter().any(|m| m.contains("zero Reforge rules")),
+        "newly added empty rules.enable must be caught: {new_msgs:?}"
+    );
+
+    // 3. `--staged` reads staged blob when working tree has diverged.
+    let ws_staged = TestWorkspace::git_repo("staged-diverged");
+    ws_staged.write(
+        "tests/test_calc.rs",
+        "#[test]\nfn check() {\n    let x = 1;\n    assert_eq!(x, 1);\n}\n",
+    );
+    ws_staged.commit_all("initial test");
+    // Stage a vacuous assertion at line 4, then overwrite the working tree with clean code.
+    ws_staged.write(
+        "tests/test_calc.rs",
+        "#[test]\nfn check() {\n    let x = 1;\n    assert!(true);\n}\n",
+    );
+    ws_staged.git(&["add", "tests/test_calc.rs"]);
+    ws_staged.write(
+        "tests/test_calc.rs",
+        "#[test]\nfn check() {\n    let x = 1;\n    assert_eq!(x, 1);\n}\n",
+    );
+    let (staged_out, staged_json) = ws_staged.check_json(&["--staged"]);
+    assert_eq!(
+        staged_out.status.code(),
+        Some(1),
+        "--staged must inspect the staged blob even when working tree is clean: {staged_json}"
+    );
+    assert!(
+        staged_json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule"] == "reforge.anti_gaming.test_weakening"),
+        "{staged_json}"
+    );
+}
+
+#[test]
+fn check_single_file_staged_engine_parity_and_enforced_analyze_gate_contracts() {
+    // 1. Single-file target `reforge check src/app.py` resolves paths and deep spans without ENOTDIR.
+    let ws_single = TestWorkspace::git_repo("single-file-check");
+    ws_single.write(
+        "reforge.toml",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.complex_function\"]\n[codebase]\nchurn = \"off\"\nmax-function-complexity = 2\n",
+    );
+    ws_single.write(
+        "src/app.py",
+        concat!(
+            "def process(x):\n",
+            "    a = 1\n",
+            "    b = 2\n",
+            "    c = 3\n",
+            "    d = 4\n",
+            "    e = 5\n",
+            "    f = 6\n",
+            "    g = 7\n",
+            "    if x > 0 and x < 10:\n",
+            "        return a + b + c + d + e + f + g\n",
+            "    if x < 0:\n",
+            "        return -1\n",
+            "    return 0\n",
+        ),
+    );
+    ws_single.commit_all("baseline");
+    ws_single.write(
+        "src/app.py",
+        concat!(
+            "def process(x):\n",
+            "    a = 1\n",
+            "    b = 2\n",
+            "    c = 3\n",
+            "    d = 4\n",
+            "    e = 5\n",
+            "    f = 6\n",
+            "    g = 7\n",
+            "    if x > 0 and x < 10:\n",
+            "        return a + b + c + d + e + f + g + 1\n",
+            "    if x < 0:\n",
+            "        return -1\n",
+            "    return 0\n",
+        ),
+    );
+    let single_out = binary()
+        .current_dir(&*ws_single)
+        .args(["check", "src/app.py", "--output", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        single_out.status.code(),
+        Some(1),
+        "single-file check must catch deep body edits in complex function: {}",
+        String::from_utf8_lossy(&single_out.stdout)
+    );
+
+    // 2. `--staged` analyzes staged engine content even when working tree diverges.
+    let ws_staged = TestWorkspace::git_repo("staged-engine-parity");
+    ws_staged.write(
+        "reforge.toml",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n",
+    );
+    ws_staged.write("src/app.py", "def ok():\n    return 1\n");
+    ws_staged.commit_all("clean baseline");
+
+    // Stage a redefined_name violation, then restore working tree to clean.
+    ws_staged.write(
+        "src/app.py",
+        "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
+    );
+    ws_staged.git(&["add", "src/app.py"]);
+    ws_staged.write("src/app.py", "def ok():\n    return 1\n");
+    let (staged_fail, staged_fail_json) = ws_staged.check_json(&["--staged"]);
+    assert_eq!(
+        staged_fail.status.code(),
+        Some(1),
+        "--staged must catch staged engine violation even when working tree is clean: {staged_fail_json}"
+    );
+    assert!(
+        staged_fail_json["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule"] == "reforge.codebase.redefined_name"),
+        "{staged_fail_json}"
+    );
+
+    // Now stage clean code while leaving a violation only in the working tree.
+    ws_staged.write("src/app.py", "def ok():\n    return 2\n");
+    ws_staged.git(&["add", "src/app.py"]);
+    ws_staged.write(
+        "src/app.py",
+        "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
+    );
+    let (staged_pass, staged_pass_json) = ws_staged.check_json(&["--staged"]);
+    assert_eq!(
+        staged_pass.status.code(),
+        Some(0),
+        "--staged must pass when staged blob is clean despite dirty working tree: {staged_pass_json}"
+    );
+
+    // 3. `analyze --gate` using only `rules.enforce` (no `--gate-rule`) fails closed on
+    //    parse_failure, zero scanned files, and baseline scope drift.
+    let ws_gate = TestWorkspace::git_repo("enforced-gate-contracts");
+    ws_gate.write(
+        "reforge.toml",
+        "version = 2\n[rules]\nenforce = [\"reforge.codebase.complex_function\"]\n[codebase]\nchurn = \"off\"\n",
+    );
+    ws_gate.write("src/ok.py", "def ok():\n    return 1\n");
+    let baseline = ws_gate.join("baseline.json");
+    let base_out = binary()
+        .args([
+            "analyze",
+            ws_gate.to_str().unwrap(),
+            "--output",
+            "json",
+            "--output-file",
+            baseline.to_str().unwrap(),
+            "--reproducible",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        base_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+
+    // Scope drift with 0 issues must fail `--gate new`.
+    ws_gate.write(".ignore", "src/ok.py\n");
+    let scope_out = binary()
+        .args([
+            "analyze",
+            ws_gate.to_str().unwrap(),
+            "--gate",
+            "new",
+            "--baseline",
+            baseline.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        scope_out.status.code(),
+        Some(1),
+        "rules.enforce --gate new must fail closed on scope drift / zero scanned files: {}",
+        String::from_utf8_lossy(&scope_out.stderr)
+    );
+    std::fs::remove_file(ws_gate.join(".ignore")).unwrap();
+
+    // Parse failure with 0 issues must fail `--gate all`.
+    ws_gate.write("src/ok.py", "def broken(:\n");
+    let parse_out = binary()
+        .args(["analyze", ws_gate.to_str().unwrap(), "--gate", "all"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        parse_out.status.code(),
+        Some(1),
+        "rules.enforce --gate all must fail closed on parse_failure: {}",
+        String::from_utf8_lossy(&parse_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&parse_out.stderr).contains("incomplete coverage"),
+        "{}",
+        String::from_utf8_lossy(&parse_out.stderr)
+    );
+}

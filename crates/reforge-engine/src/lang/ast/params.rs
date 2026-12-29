@@ -23,7 +23,10 @@ impl<'a> ParamCollector<'a> {
 
     fn collect_name(&mut self, node: Node<'_>) {
         match node.kind() {
-            IDENTIFIER_KIND | FIELD_IDENTIFIER_KIND | SHORTHAND_PROPERTY_IDENTIFIER_KIND => {
+            IDENTIFIER_KIND
+            | FIELD_IDENTIFIER_KIND
+            | SHORTHAND_PROPERTY_IDENTIFIER_KIND
+            | "shorthand_field_identifier" => {
                 if let Ok(text) = node.utf8_text(self.source.as_bytes()) {
                     let name = normalize_identifier(text);
                     if !name.is_empty() && name != "self" {
@@ -31,7 +34,7 @@ impl<'a> ParamCollector<'a> {
                     }
                 }
             }
-            "type_identifier" | "primitive_type" => {}
+            "type_identifier" | "primitive_type" | "attribute_item" => {}
             _ => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
@@ -82,8 +85,11 @@ pub(crate) fn field_named_parameter_names(
         if !kinds.contains(&child.kind()) {
             continue;
         }
-        if let Some(name) = child
-            .child_by_field_name(NAME_FIELD)
+        let name_node = child.child_by_field_name(NAME_FIELD).or_else(|| {
+            super::child_by_kind(child, "variable_declarator")
+                .and_then(|decl| decl.child_by_field_name(NAME_FIELD))
+        });
+        if let Some(name) = name_node
             .and_then(|name| name.utf8_text(source.as_bytes()).ok())
             .map(normalize_identifier)
             .filter(|name| !name.is_empty())
@@ -101,7 +107,7 @@ pub(crate) fn rust_parameter_names(parameters: Node<'_>, source: &str) -> Vec<St
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
         match child.kind() {
-            "self_parameter" => {}
+            "self_parameter" | "attribute_item" => {}
             "parameter" => {
                 let target = child.child_by_field_name("pattern").unwrap_or(child);
                 collector.collect_name(target);
@@ -155,6 +161,31 @@ pub(crate) fn python_parameter_names(
             collector.collect_name(parameter);
         } else if let Some(name) = parameter.child_by_field_name(NAME_FIELD) {
             collector.collect_name(name);
+        } else if matches!(
+            parameter.kind(),
+            "typed_parameter"
+                | "list_splat_pattern"
+                | "dictionary_splat_pattern"
+                | "list_splat"
+                | "dictionary_splat"
+        ) {
+            // In tree-sitter-python, `typed_parameter` and splat patterns have no `name` field;
+            // their parameter identifier is the first `identifier` named child (not the `type` field).
+            let mut inner = parameter.walk();
+            for child in parameter.named_children(&mut inner) {
+                if child.kind() == IDENTIFIER_KIND {
+                    collector.collect_name(child);
+                    break;
+                }
+                if matches!(
+                    child.kind(),
+                    "list_splat_pattern" | "dictionary_splat_pattern"
+                ) && let Some(ident) = super::child_by_kind(child, IDENTIFIER_KIND)
+                {
+                    collector.collect_name(ident);
+                    break;
+                }
+            }
         }
         if collector.names.len() == before && fallback_kinds.contains(&parameter.kind()) {
             collector.names.push("value".to_string());
@@ -170,7 +201,10 @@ pub(crate) fn go_parameter_names(parameters: Node<'_>, source: &str) -> Vec<Stri
     let mut names = Vec::new();
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
-        if child.kind() != "parameter_declaration" {
+        if !matches!(
+            child.kind(),
+            "parameter_declaration" | "variadic_parameter_declaration"
+        ) {
             continue;
         }
         let before_type = child

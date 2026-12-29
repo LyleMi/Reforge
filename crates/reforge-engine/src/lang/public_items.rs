@@ -32,28 +32,36 @@ pub(crate) fn count_python_public_items(root: Node<'_>, source: &str) -> usize {
 }
 
 pub(crate) fn count_go_public_items(root: Node<'_>, source: &str) -> usize {
+    let mut count = 0;
     let mut cursor = root.walk();
-    root.named_children(&mut cursor)
-        .filter(|child| {
-            if !matches!(
-                child.kind(),
-                FUNCTION_DECLARATION | METHOD_DECLARATION | "type_declaration"
-            ) {
-                return false;
+    for child in root.named_children(&mut cursor) {
+        match child.kind() {
+            FUNCTION_DECLARATION | METHOD_DECLARATION => {
+                if child
+                    .child_by_field_name(NAME_FIELD)
+                    .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+                    .is_some_and(|name| name.chars().next().is_some_and(char::is_uppercase))
+                {
+                    count += 1;
+                }
             }
-            child
-                .child_by_field_name(NAME_FIELD)
-                .or_else(|| {
-                    let mut inner = child.walk();
-                    child
-                        .named_children(&mut inner)
-                        .find(|n| n.kind() == "type_spec")
-                        .and_then(|spec_node| spec_node.child_by_field_name(NAME_FIELD))
-                })
-                .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-                .is_some_and(|name| name.chars().next().is_some_and(char::is_uppercase))
-        })
-        .count()
+            "type_declaration" => {
+                let mut inner = child.walk();
+                for spec_node in child.named_children(&mut inner) {
+                    if matches!(spec_node.kind(), "type_spec" | "type_alias")
+                        && spec_node
+                            .child_by_field_name(NAME_FIELD)
+                            .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+                            .is_some_and(|name| name.chars().next().is_some_and(char::is_uppercase))
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 pub(crate) fn count_java_public_items(
@@ -137,10 +145,14 @@ pub(crate) fn count_csharp_public_items(scope: Node<'_>, source: &str) -> usize 
 }
 
 fn has_modifier_token(node: Node<'_>, source: &str, token: &str) -> bool {
-    child_by_kind(node, "modifiers")
-        .or_else(|| child_by_kind(node, "modifier"))
-        .and_then(|modifiers| modifiers.utf8_text(source.as_bytes()).ok())
-        .is_some_and(|text| text.split_whitespace().any(|word| word == token))
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).any(|child| {
+        matches!(child.kind(), "modifiers" | "modifier")
+            && child
+                .utf8_text(source.as_bytes())
+                .ok()
+                .is_some_and(|text| text.split_whitespace().any(|word| word == token))
+    })
 }
 
 pub(crate) fn count_lean_public_items(

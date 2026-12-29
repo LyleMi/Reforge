@@ -18,7 +18,7 @@ impl EntityRef {
         Self {
             key: key.into(),
             path: canonical_path(&path.into()),
-            symbol,
+            symbol: symbol.filter(|value| !value.is_empty()),
         }
     }
 
@@ -48,10 +48,16 @@ impl Subject {
             Self::Repository => {}
             Self::Directory { entity } | Self::File { entity } | Self::Symbol { entity } => {
                 entity.path = canonical_path(&entity.path);
+                if entity.symbol.as_deref() == Some("") {
+                    entity.symbol = None;
+                }
             }
             Self::Group { members } => {
                 for member in &mut *members {
                     member.path = canonical_path(&member.path);
+                    if member.symbol.as_deref() == Some("") {
+                        member.symbol = None;
+                    }
                 }
                 members.sort();
                 members.dedup();

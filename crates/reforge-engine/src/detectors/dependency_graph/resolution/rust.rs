@@ -36,10 +36,11 @@ pub(super) fn rust_module_contexts(
             }
         }
         for module in rust_module_specifiers(&parsed.tree, source.source.as_ref()) {
-            if let RustModuleSpecifier::PathOverride(name, override_path) = module {
+            if let RustModuleSpecifier::PathOverride(_, override_path) = module {
                 let target = normalize_lookup_path(&parent.join(override_path));
                 if index.contains_key(&target) {
-                    contexts.insert(target, context.join(name));
+                    let target_dir = target.parent().unwrap_or(parent).to_path_buf();
+                    contexts.insert(target, target_dir);
                 }
             }
         }
@@ -92,7 +93,7 @@ pub(super) fn rust_include_specifiers(tree: &Tree, source: &str) -> Vec<String> 
                 .child_by_field_name("macro")
                 .and_then(|m| m.utf8_text(source.as_bytes()).ok())
                 == Some("include")
-            && let Some(path) = first_string_literal_value(node, source)
+            && let Some(path) = direct_macro_string_literal_value(node, source)
         {
             includes.push(path);
             continue;
@@ -109,11 +110,16 @@ pub(super) fn rust_module_specifiers(tree: &Tree, source: &str) -> Vec<RustModul
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
         if node.kind() == "mod_item" {
-            if !has_rust_cfg_test_attribute(node, source)
-                && node.child_by_field_name("body").is_none()
-                && let Some(name) = node
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            if has_rust_cfg_test_attribute(node, source) {
+                continue;
+            }
+            if let Some(body) = node.child_by_field_name("body") {
+                stack.push(body);
+                continue;
+            }
+            if let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
             {
                 let spec = match rust_path_attribute(node, source) {
                     Some(override_path) => {
@@ -279,6 +285,27 @@ impl UsePathCollector<'_> {
     }
 }
 
+/// Extract a string literal ONLY when it is the sole direct argument of a macro
+/// invocation (e.g. `include!("foo.rs")`), ignoring dynamic expressions like
+/// `include!(concat!(env!("OUT_DIR"), "/bindings.rs"))`.
+fn direct_macro_string_literal_value(macro_node: Node<'_>, source: &str) -> Option<String> {
+    let mut cursor = macro_node.walk();
+    let token_tree = macro_node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "token_tree")?;
+    let mut inner = token_tree.walk();
+    let meaningful: Vec<Node<'_>> = token_tree
+        .named_children(&mut inner)
+        .filter(|child| !crate::lang::is_comment_node_kind(child.kind()))
+        .collect();
+    if meaningful.len() == 1
+        && matches!(meaningful[0].kind(), "string_literal" | "raw_string_literal")
+    {
+        return decode_ast_string_literal(meaningful[0], source);
+    }
+    None
+}
+
 fn first_string_literal_value(node: Node<'_>, source: &str) -> Option<String> {
     if matches!(node.kind(), "string_literal" | "raw_string_literal") {
         return decode_ast_string_literal(node, source);
@@ -310,6 +337,7 @@ mod tests {
 include!("generated/a.rs");
 include!(r#"generated/b.rs"#);
 include!(not_a_string);
+include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 
 #[path = "custom/one.rs"]
 mod one;

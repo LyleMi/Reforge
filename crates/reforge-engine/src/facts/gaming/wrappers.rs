@@ -42,12 +42,12 @@ pub(crate) fn extract_trivial_wrappers(
 ) {
     for parsed in parsed_sources {
         let spec = parsed.family.spec();
-        if is_test_path(&parsed.file.path)
+        let rel = relative_path(root, &parsed.file.display_path);
+        if is_test_path(Path::new(&rel))
             || !spec.capabilities.contains(LanguageCapability::AntiGaming)
         {
             continue;
         }
-        let rel = relative_path(root, &parsed.file.display_path);
         let source = parsed.file.source.as_ref();
         let root_node = parsed.tree.root_node();
         let (js_is_module, js_exported_names) =
@@ -289,7 +289,10 @@ fn call_forwards_exact_params(call_node: Node<'_>, source: &str, params: &[Strin
 
 fn extract_simple_forwarded_arg(node: Node<'_>, source: &str) -> Option<String> {
     let inner = match node.kind() {
-        "argument" | "value_argument" | "reference_expression" => node.named_child(0)?,
+        "reference_expression" => node
+            .child_by_field_name("value")
+            .or_else(|| node.named_child(0))?,
+        "argument" | "value_argument" => node.named_child(0)?,
         _ => node,
     };
     let text = inner.utf8_text(source.as_bytes()).ok()?.trim();
@@ -402,7 +405,7 @@ fn insert_js_ident(ident: &str, exported: &mut BTreeSet<String>) {
 }
 
 fn extract_private_helper_name(node: Node<'_>, ctx: &WrapperScanContext<'_>) -> Option<String> {
-    if is_exempt_callable(node, ctx.source) {
+    if is_exempt_callable(node, ctx.family, ctx.source) {
         return None;
     }
     let name = callable_name(node, ctx.source)?;
@@ -412,18 +415,23 @@ fn extract_private_helper_name(node: Node<'_>, ctx: &WrapperScanContext<'_>) -> 
     is_private_callable(node, name, ctx).then(|| name.to_string())
 }
 
-fn is_exempt_callable(node: Node<'_>, source: &str) -> bool {
+fn is_exempt_callable(node: Node<'_>, family: LanguageFamily, source: &str) -> bool {
     let parent_exempt = node
         .parent()
         .is_some_and(|parent| matches!(parent.kind(), "decorated_definition" | "export_statement"));
     if parent_exempt || is_inside_rust_trait_impl(node) {
         return true;
     }
+    if family == LanguageFamily::Rust {
+        return crate::lang::rust_visibility(node, source).is_some();
+    }
     let Ok(text) = node.utf8_text(source.as_bytes()) else {
         return true;
     };
     let trimmed = text.trim();
-    trimmed.starts_with("pub") || trimmed.starts_with("export ") || trimmed.starts_with('@')
+    trimmed.starts_with("public ")
+        || trimmed.starts_with("export ")
+        || (family == LanguageFamily::Python && trimmed.starts_with('@'))
 }
 
 fn callable_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {

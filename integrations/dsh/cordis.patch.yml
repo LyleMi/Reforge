@@ -11,7 +11,7 @@
 # both check findings and invalid `reforge.toml` (set REFORGE_STOP_HOOK_SKIP=1
 # only to bypass explicitly).
 #
-# Running `scripts/install-agent-workflow.{sh,ps1} --agent dsh` automatically
+# Running `scripts/install-agent-workflow.sh --agent dsh` automatically
 # writes `cordis.patch.reforge.yml` with the resolved hooks directory substituted.
 - insert:
     - id: reforge-hooks

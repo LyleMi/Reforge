@@ -8,7 +8,6 @@ use crate::lang::{
     LanguageFamily, LanguageSpec, blank_non_newlines, collect_comment_nodes, comment_body,
     extract_call_or_creation_callee_text, extract_callee_text, has_rust_cfg_test_attribute,
     is_call_node_kind, is_comment_node_kind, is_string_literal_kind, spec_for_path,
-    terminal_callee_name,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -285,10 +284,29 @@ impl ImportCallWalkContext<'_> {
     }
 
     fn emit_trimmed_import(&self, node: Node<'_>, visitor: &mut impl AstImportCallVisitor) {
+        let line = node.start_position().row + 1;
+        if self.family == LanguageFamily::Rust
+            && node.kind() == "use_declaration"
+            && let Some(arg) = node.child_by_field_name("argument")
+        {
+            let mut entries = Vec::new();
+            let mut prefix = Vec::new();
+            collect_rust_use_entries(arg, self.source, &mut prefix, &mut entries);
+            if !entries.is_empty() {
+                visitor.on_import(line, entries.join("; "));
+                return;
+            }
+        }
+        if self.family == LanguageFamily::Python
+            && let Some(expanded) = expand_python_import(node, self.source)
+        {
+            visitor.on_import(line, expanded);
+            return;
+        }
         if let Ok(text) = node.utf8_text(self.source.as_bytes()) {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                visitor.on_import(node.start_position().row + 1, trimmed.to_string());
+                visitor.on_import(line, trimmed.to_string());
             }
         }
     }
@@ -304,15 +322,15 @@ impl ImportCallWalkContext<'_> {
         };
         let line = node.start_position().row + 1;
         let kind = node.kind();
-        if kind != "macro_invocation" && is_call_node_kind(kind) {
-            let terminal = terminal_callee_name(&callee_text);
-            if matches!(terminal, "require" | "import")
-                && let Ok(full) = node.utf8_text(self.source.as_bytes())
-            {
-                let trimmed = full.trim();
-                if !trimmed.is_empty() {
-                    visitor.on_import(line, trimmed.to_string());
-                }
+        if self.family == LanguageFamily::JavaScriptTypeScript
+            && kind != "macro_invocation"
+            && is_call_node_kind(kind)
+            && matches!(callee_text.as_str(), "require" | "import")
+            && let Ok(full) = node.utf8_text(self.source.as_bytes())
+        {
+            let trimmed = full.trim();
+            if !trimmed.is_empty() {
+                visitor.on_import(line, trimmed.to_string());
             }
         }
         visitor.on_call(node, line, callee_text);
@@ -323,6 +341,153 @@ fn has_import_spec_descendant(node: Node<'_>) -> bool {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .any(|child| matches!(child.kind(), "import_spec" | "import_spec_list"))
+}
+
+fn collect_rust_use_entries(
+    node: Node<'_>,
+    source: &str,
+    prefix: &mut Vec<String>,
+    out: &mut Vec<String>,
+) {
+    if is_comment_node_kind(node.kind()) {
+        return;
+    }
+    let saved = prefix.len();
+    if let Some(list) = node.child_by_field_name("list") {
+        if let Some(path) = node.child_by_field_name("path") {
+            push_rust_use_segments(path, source, prefix);
+        }
+        collect_rust_use_entries(list, source, prefix, out);
+    } else if node.child_by_field_name("alias").is_some() {
+        if let Some(path) = node.child_by_field_name("path") {
+            collect_rust_use_entries(path, source, prefix, out);
+        }
+    } else if node.kind() == "use_list" {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            collect_rust_use_entries(child, source, prefix, out);
+        }
+    } else if node.kind() == "use_wildcard" {
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            push_rust_use_segments(child, source, prefix);
+        }
+        if prefix.is_empty() {
+            out.push("*".to_string());
+        } else {
+            out.push(format!("{}::*", prefix.join("::")));
+        }
+    } else if node.kind() == "scoped_identifier" || node.child_by_field_name("path").is_some() {
+        if let Some(path) = node.child_by_field_name("path") {
+            push_rust_use_segments(path, source, prefix);
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            push_rust_use_segments(name, source, prefix);
+        }
+        if !prefix.is_empty() {
+            out.push(prefix.join("::"));
+        }
+    } else if node.named_child_count() == 0
+        && let Ok(text) = node.utf8_text(source.as_bytes())
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            if trimmed == "self" && !prefix.is_empty() {
+                out.push(prefix.join("::"));
+            } else {
+                prefix.push(trimmed.to_string());
+                out.push(prefix.join("::"));
+            }
+        }
+    }
+    prefix.truncate(saved);
+}
+
+fn push_rust_use_segments(node: Node<'_>, source: &str, prefix: &mut Vec<String>) {
+    if is_comment_node_kind(node.kind()) {
+        return;
+    }
+    if node.kind() == "scoped_identifier" || node.child_by_field_name("path").is_some() {
+        if let Some(path) = node.child_by_field_name("path") {
+            push_rust_use_segments(path, source, prefix);
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            push_rust_use_segments(name, source, prefix);
+        }
+        return;
+    }
+    if let Ok(text) = node.utf8_text(source.as_bytes()) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            prefix.push(trimmed.to_string());
+        }
+    }
+}
+
+fn expand_python_import(node: Node<'_>, source: &str) -> Option<String> {
+    match node.kind() {
+        "import_statement" => {
+            let mut entries = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                let target = if child.kind() == "aliased_import" {
+                    child.child_by_field_name("name")
+                } else {
+                    Some(child)
+                };
+                if let Some(name_node) = target
+                    && let Ok(text) = name_node.utf8_text(source.as_bytes())
+                {
+                    let compact = compact_dotted_text(text);
+                    if !compact.is_empty() {
+                        entries.push(compact);
+                    }
+                }
+            }
+            (!entries.is_empty()).then(|| format!("import {}", entries.join(", ")))
+        }
+        "import_from_statement" => {
+            let module = node
+                .child_by_field_name("module_name")
+                .and_then(|m| m.utf8_text(source.as_bytes()).ok())
+                .map(compact_dotted_text)
+                .filter(|s| !s.is_empty())?;
+            let mut entries = Vec::new();
+            let mut cursor = node.walk();
+            for child in node.children_by_field_name("name", &mut cursor) {
+                let target = if child.kind() == "aliased_import" {
+                    child.child_by_field_name("name")
+                } else {
+                    Some(child)
+                };
+                if let Some(name_node) = target
+                    && let Ok(text) = name_node.utf8_text(source.as_bytes())
+                {
+                    let name = compact_dotted_text(text);
+                    if !name.is_empty() {
+                        if module.ends_with('.') {
+                            entries.push(format!("{module}{name}"));
+                        } else {
+                            entries.push(format!("{module}.{name}"));
+                        }
+                    }
+                }
+            }
+            if entries.is_empty() {
+                if module.ends_with('.') {
+                    entries.push(format!("{module}*"));
+                } else {
+                    entries.push(format!("{module}.*"));
+                }
+            }
+            Some(format!("import {}", entries.join("; ")))
+        }
+        _ => None,
+    }
+}
+
+fn compact_dotted_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
 struct LayerFactsVisitor {
@@ -358,7 +523,8 @@ pub(crate) fn extract_file_layer_facts(parsed: Option<&ParsedSourceFile>) -> Fil
     visitor.out
 }
 
-/// Collect comment node texts keyed by 1-based start line (excluding inline Rust test modules).
+/// Collect comment node texts keyed by 1-based line (excluding inline Rust test modules),
+/// along with the set of lines that contain only comments (and whitespace).
 pub(crate) fn collect_line_comments(
     parsed: &ParsedSourceFile,
     spec: &'static LanguageSpec,
@@ -379,4 +545,30 @@ pub(crate) fn collect_line_comments(
         }
     }
     by_line
+}
+
+/// Return 1-based lines in `source` whose non-whitespace content is entirely comment syntax.
+pub(crate) fn collect_comment_only_lines(
+    parsed: &ParsedSourceFile,
+    spec: &'static LanguageSpec,
+) -> std::collections::BTreeSet<usize> {
+    let source = parsed.file.source.as_ref();
+    let mut ranges = Vec::new();
+    for node in collect_comment_nodes(&parsed.tree) {
+        if !spec.is_inside_inline_test_module(node, source) {
+            ranges.push(node.byte_range());
+        }
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for range in &ranges {
+        blank_non_newlines(&mut bytes, range.clone());
+    }
+    let stripped = String::from_utf8(bytes).unwrap_or_else(|_| source.to_string());
+    let mut only_comment_lines = std::collections::BTreeSet::new();
+    for (idx, (raw_line, code_line)) in source.lines().zip(stripped.lines()).enumerate() {
+        if !raw_line.trim().is_empty() && code_line.trim().is_empty() {
+            only_comment_lines.insert(idx + 1);
+        }
+    }
+    only_comment_lines
 }

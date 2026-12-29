@@ -28,7 +28,6 @@ pub(crate) struct ScopeConfig {
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) struct RawAnalysisConfig {
     pub(crate) enabled: Option<Vec<String>>,
-    pub(crate) lenses: Option<toml::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -217,7 +216,8 @@ pub(crate) fn build_config_file(
             if value <= 0 {
                 bail!("codebase.min-duplicate-file-lines must be greater than zero");
             }
-            Ok(value as usize)
+            usize::try_from(value)
+                .context("codebase.min-duplicate-file-lines exceeds supported range")
         })
         .transpose()?;
 
@@ -238,7 +238,10 @@ pub(crate) fn build_config_file(
                     CODEBASE_INT_THRESHOLD_KEYS[index]
                 );
             }
-            parsed_ints[index] = Some(value as usize);
+            parsed_ints[index] = Some(
+                usize::try_from(value)
+                    .with_context(|| format!("{} exceeds supported range", CODEBASE_INT_THRESHOLD_KEYS[index]))?,
+            );
         }
     }
 
@@ -275,7 +278,7 @@ fn parse_positive_opt(value: Option<i64>, key: &str) -> Result<Option<usize>> {
             if number <= 0 {
                 bail!("{key} must be a positive integer");
             }
-            Ok(number as usize)
+            usize::try_from(number).with_context(|| format!("{key} exceeds supported range"))
         })
         .transpose()
 }
@@ -307,7 +310,8 @@ fn build_suppressions(raw_items: Vec<RawSuppressionConfig>) -> Result<Vec<Config
                     if number <= 0 {
                         bail!("suppressions[{index}].line must be a positive integer");
                     }
-                    Ok(number as usize)
+                    usize::try_from(number)
+                        .with_context(|| format!("suppressions[{index}].line exceeds supported range"))
                 })
                 .transpose()?;
             let kind = item

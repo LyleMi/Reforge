@@ -15,8 +15,6 @@ enable = [
   "reforge.codebase.large_file",
   "reforge.codebase.long_function",
   "reforge.codebase.complex_function",
-  "reforge.codebase.low_module_cohesion",
-  "reforge.codebase.similar_functions",
   "reforge.codebase.dependency_cycle",
 ]
 disable = []

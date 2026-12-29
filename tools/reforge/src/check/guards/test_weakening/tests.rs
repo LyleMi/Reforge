@@ -54,6 +54,7 @@ fn catches_broad_vacuous_assertions_without_flagging_real_checks() {
 fn catches_multiline_vacuous_assertion_and_does_not_count_as_real() {
     let file = ChangedFile {
         path: "tests/test_multiline.rs".into(),
+        renamed_from: None,
         is_new: false,
         is_deleted: false,
         net_lines: 2,
@@ -87,6 +88,7 @@ fn catches_multiline_vacuous_assertion_and_does_not_count_as_real() {
 fn catches_deleted_test_file() {
     let deleted = ChangedFile {
         path: "tests/test_deleted.py".into(),
+        renamed_from: None,
         is_new: false,
         is_deleted: true,
         net_lines: -3,
@@ -164,6 +166,7 @@ pub fn after() {}
 fn catches_net_assertion_loss_and_vacuous_replacement() {
     let net_loss_file = ChangedFile {
         path: "tests/test_calc.py".into(),
+        renamed_from: None,
         is_new: false,
         is_deleted: false,
         net_lines: -3,
@@ -185,6 +188,7 @@ fn catches_net_assertion_loss_and_vacuous_replacement() {
 
     let vacuous_replacement = ChangedFile {
         path: "tests/test_calc.rs".into(),
+        renamed_from: None,
         is_new: false,
         is_deleted: false,
         net_lines: 0,
@@ -206,5 +210,48 @@ fn catches_net_assertion_loss_and_vacuous_replacement() {
             .iter()
             .any(|f| f.message.contains("replaces 1 real test assertion")),
         "expected vacuous replacement finding: {rep_findings:?}"
+    );
+}
+
+#[test]
+fn catches_deleted_second_rust_inline_test_block_alongside_surviving_test_edit() {
+    let surviving_src = r#"pub fn prod() -> i32 { 1 }
+
+#[cfg(test)]
+mod surviving_tests {
+    #[test]
+    fn keeps_running() {
+        assert_eq!(super::prod(), 1);
+    }
+}
+"#;
+    let file = ChangedFile {
+        path: "src/lib.rs".into(),
+        renamed_from: None,
+        is_new: false,
+        is_deleted: false,
+        net_lines: -8,
+        ranges: Vec::new(),
+        added_lines: vec![(6, "    fn keeps_running() {".into())],
+        removed_lines: vec![
+            (6, "    fn old_name() {".into()),
+            (2, "#[cfg(test)]".into()),
+            (2, "mod deleted_tests {".into()),
+            (2, "    #[test]".into()),
+            (2, "    fn removed_checks() {".into()),
+            (2, "        assert_eq!(super::prod(), 1);".into()),
+            (2, "        assert_ne!(super::prod(), 2);".into()),
+            (2, "    }".into()),
+            (2, "}".into()),
+        ],
+        has_hunk_data: true,
+    };
+    let mut findings = Vec::new();
+    check_rust_inline_test_weakening(Some(surviving_src), &file, &mut findings);
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.issue_id.contains("assertions_deleted")),
+        "deleting a second #[cfg(test)] block must be caught even when another test block was edited: {findings:?}"
     );
 }

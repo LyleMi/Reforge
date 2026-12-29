@@ -97,4 +97,51 @@ mod tests {
         assert!(!before.is_empty());
         assert_eq!(before, after);
     }
+
+    #[test]
+    fn layer_contracts_catch_grouped_rust_and_python_from_imports_without_alias_false_positives() {
+        let root = Path::new(".");
+        let arch = ArchitectureConfig {
+            layers: vec![
+                LayerRuleConfig {
+                    name: "rust-isolation".into(),
+                    from: vec!["src/**".into()],
+                    exempt: Vec::new(),
+                    forbid_import: vec!["crate::api".into()],
+                    forbid_call: Vec::new(),
+                },
+                LayerRuleConfig {
+                    name: "py-isolation".into(),
+                    from: vec!["app/**".into()],
+                    exempt: Vec::new(),
+                    forbid_import: vec!["MyPkg.Ui".into()],
+                    forbid_call: Vec::new(),
+                },
+            ],
+            capabilities: Vec::new(),
+            ratchets: Default::default(),
+        };
+
+        let sources = vec![
+            SourceFile::new(
+                "src/grouped.rs",
+                "use crate::{api, model};\nuse crate :: api :: Config;\n",
+            ),
+            SourceFile::new(
+                "src/clean.rs",
+                "use crate::model as api;\nuse crate::{\n    // crate::api\n    model,\n};\n",
+            ),
+            SourceFile::new("app/view.py", "from MyPkg import Ui, Helpers\n"),
+            SourceFile::new("app/clean.py", "from OtherPkg import Thing as Ui\n"),
+        ];
+        let parsed = parse_source_files(&sources).unwrap();
+        let facts = extract_workspace_facts(root, &parsed, &sources);
+        let detections = scan_agent_signals(&facts, &arch, |r| r == Rule::ArchitectureContract);
+
+        let paths: Vec<&str> = detections.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["app/view.py", "src/grouped.rs", "src/grouped.rs"]
+        );
+    }
 }

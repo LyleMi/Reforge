@@ -133,3 +133,22 @@ fn tracks_stale_unused_config_suppressions_and_omits_matched_ones() {
         Some(Rule::LargeFile)
     );
 }
+
+#[test]
+fn ignores_explanatory_prose_mentioning_reforge_ignore_in_comments() {
+    let sources = vec![SourceFile::new(
+        "src/docs.rs",
+        "// explains why reforge:ignore-file foo is disallowed here\nfn f() {}\n",
+    )];
+    let mut detections = vec![large_file_detection("src/docs.rs", 1)];
+    let telemetry = apply_detection_controls(
+        &mut detections,
+        &sources,
+        &[],
+        Path::new("/nonexistent"),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(telemetry.suppression_summary.suppressed_count, 0);
+    assert_eq!(detections.len(), 1);
+}

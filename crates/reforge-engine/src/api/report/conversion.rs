@@ -160,9 +160,10 @@ fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
 }
 
 fn is_repository_root(path: &str) -> bool {
-    std::path::Path::new(path)
-        .components()
-        .all(|component| matches!(component, std::path::Component::CurDir))
+    !path.is_empty()
+        && std::path::Path::new(path)
+            .components()
+            .all(|component| matches!(component, std::path::Component::CurDir))
 }
 
 fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {

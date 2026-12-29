@@ -760,3 +760,57 @@ fn select_explicit_rules_clears_profile_and_enforced_handles_disabled_and_wildca
             .is_err()
     );
 }
+
+#[test]
+fn repo_checked_out_under_tests_parent_directory_is_not_misclassified_as_tests() {
+    let outer = TestRoot::new("tests-parent");
+    let repo_root = outer.0.join("tests/my_service");
+    std::fs::create_dir_all(repo_root.join("src")).unwrap();
+    let long_fn = format!(
+        "pub fn huge() -> usize {{\n{}\n    0\n}}\n",
+        "    let x = 1;\n".repeat(25)
+    );
+    std::fs::write(repo_root.join("src/lib.rs"), long_fn).unwrap();
+
+    let config = Config::parse_toml(
+        "version = 2\n[scope]\nexclude-tests = true\n[rules]\nenable = [\"reforge.codebase.long_function\"]\n[codebase]\nmax-function-lines = 10\nchurn = \"off\"\n",
+    )
+    .unwrap();
+    let report = analyze(&AnalyzeOptions {
+        root: repo_root,
+        config,
+        reproducible: true,
+        metrics_output: None,
+        diagnostics_output: None,
+    })
+    .unwrap();
+
+    assert_eq!(report.summary.scanned_files, 1);
+    assert_eq!(
+        report.issues.len(),
+        1,
+        "parent `tests/` directory must not mark repo files as test files: {report:#?}"
+    );
+}
+
+#[test]
+fn new_config_relaxations_block_weakening_defaults_while_allowing_clean_init() {
+    let clean_init = Config::parse_toml(
+        "version = 2\n[rules]\nprofile = \"agent-guard\"\n[codebase]\npreset = \"balanced\"\n",
+    )
+    .unwrap();
+    assert!(
+        diff_config_relaxations(None, &clean_init).is_empty(),
+        "clean init config must not be flagged"
+    );
+
+    let weakening = Config::parse_toml(
+        "version = 2\n[scope]\nexclude-tests = true\nignore-paths = [\"**\"]\n[rules]\nenable = []\n[codebase]\npreset = \"relaxed\"\n",
+    )
+    .unwrap();
+    let relaxations = diff_config_relaxations(None, &weakening);
+    let kinds: BTreeSet<&str> = relaxations.iter().map(|r| r.kind).collect();
+    assert!(kinds.contains("scope_narrowed"), "{relaxations:#?}");
+    assert!(kinds.contains("policy_weakened"), "{relaxations:#?}");
+    assert!(kinds.contains("rule_removed"), "{relaxations:#?}");
+}

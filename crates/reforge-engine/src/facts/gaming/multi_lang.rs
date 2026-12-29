@@ -20,11 +20,14 @@ pub(super) const VACUOUS_EXCUSE_WORDS: &[&str] = &[
 ];
 
 pub(super) fn is_substantive_comment(comment_text: &str) -> bool {
-    let words: Vec<&str> = comment_text
-        .trim_matches(|ch: char| {
-            ch.is_whitespace() || matches!(ch, '#' | '/' | '*' | '-' | ':' | ';' | '!' | '.')
-        })
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+    let cleaned = comment_text.trim_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '#' | '/' | '*' | '-' | ':' | ';' | '!' | '.')
+    });
+    if cleaned.chars().filter(|ch| !ch.is_ascii() && ch.is_alphanumeric()).count() >= 4 {
+        return true;
+    }
+    let words: Vec<&str> = cleaned
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
         .filter(|word| !word.is_empty())
         .collect();
     if words.is_empty() {
@@ -125,8 +128,23 @@ fn non_whitespace_len(code: &str) -> usize {
 
 fn count_control_markers(code: &str) -> usize {
     let mut total = 0;
-    for token in ["=>", "&&", "||", "?", ";", "return ", "if ", "else "] {
+    for token in ["=>", "&&", "||", ";", "return ", "if ", "else "] {
         total += code.matches(token).count();
+    }
+    let bytes = code.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte != b'?' {
+            continue;
+        }
+        let next = bytes.get(idx + 1).copied();
+        let prev = idx.checked_sub(1).and_then(|i| bytes.get(i).copied());
+        // Skip optional chaining (`?.`), TS optional params (`?:`), Java wildcards (`<?>`),
+        // and Rust `?` propagation followed by `.`/`;`/`,`/`)`/`]`.
+        let is_non_ternary = matches!(next, Some(b'.' | b':' | b';' | b',' | b')' | b']' | b'>'))
+            && !matches!(prev, Some(b' '));
+        if !is_non_ternary {
+            total += 1;
+        }
     }
     total
 }
@@ -222,8 +240,11 @@ fn count_top_level_semicolons(code: &str) -> usize {
 
 fn detect_packed_single_line_function(code: &str) -> Option<String> {
     let looks_like_fn = code.starts_with("fn ")
+        || code.starts_with("async fn ")
         || code.starts_with("pub fn ")
+        || code.starts_with("pub async fn ")
         || code.starts_with("pub(crate) fn ")
+        || code.starts_with("pub(super) fn ")
         || code.starts_with("function ")
         || code.starts_with("export function ")
         || code.starts_with("async function ")
@@ -242,40 +263,85 @@ fn detect_packed_single_line_function(code: &str) -> Option<String> {
 }
 
 fn extract_braced_function_body(code: &str) -> Option<&str> {
-    let close_paren = code.find(')')?;
-    let tail = &code[close_paren + 1..];
-    let body_start = find_body_open_brace(tail)?;
-    let inner = &tail[body_start + 1..];
-    let body_end = inner.rfind('}')?;
-    Some(inner[..body_end].trim())
-}
-
-fn find_body_open_brace(tail: &str) -> Option<usize> {
-    let trimmed = tail.trim_start();
-    if !trimmed.starts_with(':') {
-        return tail.find('{');
-    }
-    let offset = tail.len() - trimmed.len();
-    let end_of_type = find_annotated_type_end(trimmed)?;
-    let rest = &trimmed[end_of_type..];
-    rest.find('{').map(|pos| offset + end_of_type + pos)
-}
-
-fn find_annotated_type_end(trimmed: &str) -> Option<usize> {
-    let mut depth: usize = 0;
-    for (idx, ch) in trimmed.char_indices() {
+    let fn_kw_offset = code
+        .find("fn ")
+        .or_else(|| code.find("function "))
+        .unwrap_or(0);
+    let after_kw = &code[fn_kw_offset..];
+    let open_paren = after_kw.find('(')?;
+    let mut depth = 0usize;
+    let mut close_paren = None;
+    for (idx, ch) in after_kw[open_paren..].char_indices() {
         match ch {
-            '{' | '<' | '(' | '[' => depth += 1,
-            '}' | '>' | ')' | ']' => {
+            '(' => depth += 1,
+            ')' => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 && ch == '}' {
-                    return Some(idx + 1);
+                if depth == 0 {
+                    close_paren = Some(open_paren + idx);
+                    break;
                 }
             }
             _ => {}
         }
     }
-    Some(0)
+    let tail = &after_kw[close_paren? + 1..];
+    let (body_start, body_end) = find_body_brace_span(tail)?;
+    Some(tail[body_start + 1..body_end].trim())
+}
+
+fn find_body_brace_span(tail: &str) -> Option<(usize, usize)> {
+    let bytes = tail.as_bytes();
+    let mut blocks = Vec::new();
+    let mut idx = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut current_open = None;
+
+    while idx < bytes.len() {
+        let rest = &bytes[idx..];
+        if brace_depth == 0 && (rest.starts_with(b"->") || rest.starts_with(b"=>")) {
+            idx += 2;
+            continue;
+        }
+        match bytes[idx] {
+            b'{' => {
+                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
+                    current_open = Some(idx);
+                }
+                brace_depth += 1;
+            }
+            b'}' if brace_depth > 0 => {
+                brace_depth -= 1;
+                if brace_depth == 0
+                    && let Some(open) = current_open.take()
+                {
+                    blocks.push((open, idx));
+                }
+            }
+            b'(' if brace_depth == 0 => paren_depth += 1,
+            b')' if brace_depth == 0 => paren_depth = paren_depth.saturating_sub(1),
+            b'[' if brace_depth == 0 => bracket_depth += 1,
+            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
+            b'<' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
+            b'>' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    let &(open, close) = blocks.last()?;
+    if blocks.len() == 1
+        && tail.trim_start().starts_with(':')
+        && tail[..open].trim() == ":"
+        && matches!(tail[close + 1..].trim(), "" | ";")
+    {
+        return None;
+    }
+    Some((open, close))
 }
 
 fn is_type_declaration_line(code: &str) -> bool {

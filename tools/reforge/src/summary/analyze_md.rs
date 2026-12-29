@@ -128,10 +128,20 @@ fn format_language_cells(
     if languages.is_empty() {
         return "none".to_string();
     }
-    languages
+    let mut lang_totals = BTreeMap::<String, usize>::new();
+    let rendered = languages
         .iter()
         .map(|(lang, lcov)| {
-            merge_limitation_counts(lims, &lcov.limitations);
+            for lim in &lcov.limitations {
+                if !lim.code.is_empty() {
+                    lang_totals
+                        .entry(lim.code.clone())
+                        .and_modify(|existing| {
+                            *existing = existing.saturating_add(lim.count);
+                        })
+                        .or_insert(lim.count);
+                }
+            }
             format!(
                 "`{}` ({}, {})",
                 md_cell(lang),
@@ -140,7 +150,13 @@ fn format_language_cells(
             )
         })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join(", ");
+    for (code, count) in lang_totals {
+        lims.entry(code)
+            .and_modify(|existing| *existing = (*existing).max(count))
+            .or_insert(count);
+    }
+    rendered
 }
 
 fn append_analyze_findings_table(lines: &mut Vec<String>, issues: &[Issue]) {

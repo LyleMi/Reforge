@@ -160,12 +160,12 @@ write_managed_block_body() {
 <!-- reforge:start -->
 # Reforge Code Quality Guardrail
 
-Reforge prevents architectural drift, duplicated logic, and test/config gaming through deterministic Codebase analysis, diff-scoped structural checks, and architectural truth tables.
+Reforge prevents architectural drift, duplicated logic, and test/config gaming through deterministic Codebase analysis and diff-scoped structural checks.
 
 Use the installed \`reforge-analyze\` skill when scanning, inspecting, or refactoring code:
 
 - Run \`reforge check <target>\` (or \`--staged\` / \`--diff <ref>\`) before finishing or committing to catch structural regressions and anti-gaming patterns (\`config_tampering\`, \`test_weakening\`, \`coverage_regression\`).
-- Run \`reforge map <target>\` for deterministic architectural truth tables with coverage receipts, or \`reforge analyze <target> --output json\` before broad cleanup or architecture recommendations.
+- Run \`reforge analyze <target> --output json\` before broad cleanup or architecture recommendations.
 - Read \`coverage\` and \`suppression\` (including any \`unused_config_suppressions\`) before interpreting zero findings.
 - Do not add suppressions, weaken or delete \`reforge.toml\`, alter thresholds, line-golf, swallow errors, add bare waivers, or weaken/skip tests unless the user explicitly asks.
 
@@ -185,9 +185,9 @@ alwaysApply: true
 <!-- reforge:start -->
 # Reforge Code Quality Guardrail
 
-Use Reforge for diff-scoped structural review, architectural maps, and repository-scale Codebase analysis:
+Use Reforge for diff-scoped structural review and repository-scale Codebase analysis:
 
-- Run `reforge check <target>` on changed files before finishing or committing, `reforge map <target>` for architectural orientation, and `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
+- Run `reforge check <target>` on changed files before finishing or committing, and `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
 - Treat advisory findings as inspection prompts, not a blind zero-issue loop. Never clear findings by line-golfing, swallowing errors, adding bare waivers, slicing code into trivial pass-through wrappers, or skipping/weakening/deleting tests.
 - Read `coverage` and `suppression` (including any `unused_config_suppressions`) before interpreting zero findings.
 - Do not add suppressions, weaken or delete `reforge.toml`, change thresholds, install dependencies, commit, push, or open pull requests unless the user explicitly asks.

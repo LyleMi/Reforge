@@ -7,8 +7,9 @@ use reforge_engine::api::{self, AnalyzeOptions, ChurnMode, Config};
 use reforge_schema::Report;
 
 use super::{
-    AnalysisArg, CliError, ScopeArgs, apply_override, attach_loaded_baseline, load_config,
-    override_key, write_text_output,
+    AnalysisArg, CONFIG_NAME, CliError, RawConfigValue, ScopeArgs, apply_override,
+    attach_loaded_baseline, default_config_value, load_config, load_config_from_text, override_key,
+    write_text_output,
 };
 
 mod diff_lines;
@@ -120,7 +121,7 @@ fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
         command.staged,
         &command.files,
     )?;
-    let (config_path, config) = prepare_check_config(command)?;
+    let (config_path, config) = prepare_check_config(command, &scope)?;
     let loaded_baseline = command
         .baseline
         .as_deref()
@@ -185,7 +186,7 @@ fn run_analyzed_check(
     scope: git_diff::DiffScope,
     loaded_baseline: Option<Report>,
 ) -> Result<CheckOutput> {
-    let mut report = execute_check_analysis(command, config.clone())?;
+    let mut report = execute_check_analysis(command, config.clone(), &scope)?;
     let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
     let filtered = filter::filter_report(&report, &scope, baseline.as_ref(), &command.scope.path);
     let mut findings = hints::build_findings(&filtered.matched, &scope);
@@ -249,9 +250,44 @@ fn finalize_check_output(
     Ok(())
 }
 
-fn prepare_check_config(command: &CheckCommand) -> Result<(Option<PathBuf>, Config)> {
-    let (config_path, mut raw_value) =
-        load_config(command.scope.config.as_deref(), &command.scope.path)?;
+fn load_check_config(
+    command: &CheckCommand,
+    scope: &git_diff::DiffScope,
+) -> Result<(Option<PathBuf>, RawConfigValue)> {
+    if command.scope.config.is_none()
+        && scope.uses_git_target_tree()
+        && let Some(git_root) = scope.diff_source.git_root()
+    {
+        let git_root = git_diff::strip_verbatim_prefix(git_root.to_path_buf());
+        let mut dir = scope.scan_root.clone().unwrap_or_else(|| {
+            let resolved = git_diff::resolve_best_effort(&command.scope.path);
+            if resolved.is_file() {
+                resolved.parent().unwrap_or(&resolved).to_path_buf()
+            } else {
+                resolved
+            }
+        });
+        loop {
+            let candidate = dir.join(CONFIG_NAME);
+            if let Some(revisions) = git_diff::read_config_revisions(&scope.diff_source, &candidate)
+                && let Some(text) = revisions.new_text
+            {
+                return load_config_from_text(candidate, &text);
+            }
+            if dir == git_root || !dir.starts_with(&git_root) || !dir.pop() {
+                break;
+            }
+        }
+        return Ok((None, default_config_value()));
+    }
+    load_config(command.scope.config.as_deref(), &command.scope.path)
+}
+
+fn prepare_check_config(
+    command: &CheckCommand,
+    scope: &git_diff::DiffScope,
+) -> Result<(Option<PathBuf>, Config)> {
+    let (config_path, mut raw_value) = load_check_config(command, scope)?;
     let rules_overridden = command
         .overrides
         .iter()
@@ -292,14 +328,22 @@ fn prepare_check_config(command: &CheckCommand) -> Result<(Option<PathBuf>, Conf
     Ok((config_path, config))
 }
 
-fn execute_check_analysis(command: &CheckCommand, config: Config) -> Result<Report> {
-    api::analyze(&AnalyzeOptions {
-        root: command.scope.path.clone(),
-        config,
-        reproducible: command.reproducible,
-        metrics_output: None,
-        diagnostics_output: None,
-    })
+fn execute_check_analysis(
+    command: &CheckCommand,
+    config: Config,
+    scope: &git_diff::DiffScope,
+) -> Result<Report> {
+    let overrides = scope.target_source_overrides();
+    api::analyze_with_overrides(
+        &AnalyzeOptions {
+            root: command.scope.path.clone(),
+            config,
+            reproducible: command.reproducible,
+            metrics_output: None,
+            diagnostics_output: None,
+        },
+        &overrides,
+    )
 }
 
 fn emit_output(command: &CheckCommand, output: &CheckOutput) -> Result<()> {
@@ -374,7 +418,7 @@ mod tests {
         let dir = TempDir::new("churn-on");
         dir.write("reforge.toml", "version = 2\n[codebase]\nchurn = \"on\"\n");
         let cmd = base_command(dir.0.clone());
-        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(
             cfg.churn_mode(),
             Some(ChurnMode::On),
@@ -386,7 +430,7 @@ mod tests {
     fn prepare_check_config_defaults_without_reforge_toml() {
         let dir = TempDir::new("no-toml-defaults");
         let cmd = base_command(dir.0.clone());
-        let (path, cfg) = prepare_check_config(&cmd).unwrap();
+        let (path, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert!(path.is_none());
         assert_eq!(cfg.rule_profile(), None);
         assert_eq!(cfg.churn_mode(), Some(ChurnMode::Off));
@@ -415,7 +459,7 @@ mod tests {
         let mut cmd = base_command(dir.0.clone());
         cmd.overrides
             .push("rules.enable = [\"reforge.codebase.large_file\"]".into());
-        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(
             cfg.effective_enabled_rules(),
             BTreeSet::from(["reforge.codebase.large_file".to_owned()])
@@ -438,7 +482,8 @@ forbid-import = ["src/cli"]
         );
 
         let default_cmd = base_command(dir.0.clone());
-        let (_, default_cfg) = prepare_check_config(&default_cmd).unwrap();
+        let (_, default_cfg) =
+            prepare_check_config(&default_cmd, &git_diff::DiffScope::default()).unwrap();
         assert!(
             default_cfg
                 .effective_enabled_rules()
@@ -449,7 +494,7 @@ forbid-import = ["src/cli"]
         overridden
             .overrides
             .push("rules.enable=[\"reforge.codebase.large_file\"]".into());
-        let (_, cfg) = prepare_check_config(&overridden).unwrap();
+        let (_, cfg) = prepare_check_config(&overridden, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(
             cfg.effective_enabled_rules(),
             BTreeSet::from(["reforge.codebase.large_file".to_owned()])
@@ -467,7 +512,7 @@ forbid-import = ["src/cli"]
         cmd.rules.push("reforge.codebase.complex_function".into());
         cmd.overrides
             .push("rules.disable=[\"reforge.codebase.large_file\"]".into());
-        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(
             cfg.effective_enabled_rules(),
             BTreeSet::from(["reforge.codebase.complex_function".to_owned()])
@@ -484,7 +529,7 @@ forbid-import = ["src/cli"]
         );
         let mut cmd = base_command(dir.0.clone());
         cmd.rules.push("reforge.codebase.complex_function".into());
-        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(cfg.rule_profile(), None);
         assert!(cfg.enforced_rules().is_empty());
         assert_eq!(
@@ -498,7 +543,7 @@ forbid-import = ["src/cli"]
         let dir = TempDir::new("set-churn-auto");
         let mut cmd = base_command(dir.0.clone());
         cmd.overrides.push("codebase.churn = auto".into());
-        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(cfg.churn_mode(), Some(ChurnMode::Auto));
     }
 
@@ -511,7 +556,7 @@ forbid-import = ["src/cli"]
         );
         let mut cmd = base_command(dir.0.clone());
         cmd.scope.ignore_paths.push("generated/**".into());
-        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
         assert_eq!(cfg.scope_ignore_paths(), &["vendor/**", "generated/**"]);
     }
 }

@@ -219,3 +219,68 @@ fn malformed_or_invalid_new_config_fails_closed_with_config_invalid() {
     assert_eq!(new_file_err.len(), 1, "{new_file_err:?}");
     assert!(new_file_err[0].issue_id.contains("config_invalid"));
 }
+
+#[test]
+fn widening_capability_scope_and_normalizing_suppression_paths_are_not_flagged() {
+    let old = r#"version = 2
+[[architecture.capabilities]]
+name = "config-semantics"
+owner-paths = ["src/config/**"]
+scope = ["tools/**"]
+forbid-calls = ["raw_get"]
+
+[[suppressions]]
+rule = "reforge.codebase.large_file"
+path = "./src/app.py"
+reason = "tracked legacy layout"
+"#;
+    let new = r#"version = 2
+[[architecture.capabilities]]
+name = "config-semantics"
+owner-paths = ["src/config/**"]
+scope = []
+forbid-calls = ["raw_get"]
+
+[[suppressions]]
+rule = "reforge.codebase.large_file"
+path = "src/app.py"
+reason = "tracked legacy layout"
+"#;
+    let findings = diff_configs(old, new);
+    assert!(
+        findings.is_empty(),
+        "widening scope to all files and normalizing ./ suppression path must not fire: {findings:?}"
+    );
+}
+
+#[test]
+fn newly_added_config_blocks_omitted_default_check_rules_but_allows_agent_guard() {
+    let mut narrow_findings = Vec::new();
+    evaluate_toml_diff(
+        "reforge.toml",
+        None,
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.large_file\"]\n",
+        &[],
+        &mut narrow_findings,
+    );
+    assert!(
+        narrow_findings.iter().any(|f| {
+            f.message.contains("omits default check rule")
+                && f.message.contains("reforge.codebase.anti_gaming")
+        }),
+        "newly added narrow config must not silently drop default check rules: {narrow_findings:?}"
+    );
+
+    let mut agent_guard_findings = Vec::new();
+    evaluate_toml_diff(
+        "reforge.toml",
+        None,
+        "version = 2\n[rules]\nprofile = \"agent-guard\"\n",
+        &[],
+        &mut agent_guard_findings,
+    );
+    assert!(
+        agent_guard_findings.is_empty(),
+        "newly added agent-guard config preserves all default check rules: {agent_guard_findings:?}"
+    );
+}

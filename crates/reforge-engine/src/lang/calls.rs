@@ -75,17 +75,192 @@ pub(crate) fn extract_call_or_creation_callee_text(node: Node<'_>, source: &str)
     }
 }
 
+/// Find the closing `>` matching an opening `<` of a generic argument list,
+/// returning `None` when the `<` is actually a comparison operator rather than
+/// a balanced generic list.
+fn find_matching_generic_close(bytes: &[u8], open_angle: usize) -> Option<usize> {
+    if bytes.get(open_angle) != Some(&b'<') {
+        return None;
+    }
+    let mut idx = open_angle + 1;
+    let mut angle_depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while idx < bytes.len() {
+        let rest = &bytes[idx..];
+        if rest.starts_with(b"->") || rest.starts_with(b"=>") {
+            idx += 2;
+            continue;
+        }
+        let at_top = paren_depth == 0 && bracket_depth == 0 && brace_depth == 0;
+        if at_top
+            && (rest.starts_with(b"&&")
+                || rest.starts_with(b"||")
+                || rest.starts_with(b"==")
+                || rest.starts_with(b"!=")
+                || rest.starts_with(b"<=")
+                || rest.starts_with(b">="))
+        {
+            return None;
+        }
+        match bytes[idx] {
+            b'<' if at_top => angle_depth += 1,
+            b'>' if at_top => {
+                angle_depth -= 1;
+                if angle_depth == 0 {
+                    return Some(idx);
+                }
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return None;
+                }
+                brace_depth -= 1;
+            }
+            b';' if brace_depth == 0 => return None,
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Find the top-level `" as "` separator inside a Rust UFCS `<T as Trait>` head.
+fn split_top_level_ufcs_as(inner: &str) -> Option<(&str, &str)> {
+    let bytes = inner.as_bytes();
+    let mut angle_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let rest = &bytes[idx..];
+        if rest.starts_with(b"->") || rest.starts_with(b"=>") {
+            idx += 2;
+            continue;
+        }
+        match bytes[idx] {
+            b'<' => angle_depth += 1,
+            b'>' => angle_depth = angle_depth.saturating_sub(1),
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            _ if angle_depth == 0
+                && paren_depth == 0
+                && bracket_depth == 0
+                && brace_depth == 0
+                && rest.starts_with(b" as ") =>
+            {
+                return Some((&inner[..idx], &inner[idx + 4..]));
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// Strip balanced generic/turbofish argument lists (`::<...>` and `<...>`) from
+/// a callee expression while preserving comparison expressions like
+/// `(x < 1 ? a : b).foo` and normalizing Rust UFCS `<T as Trait>::foo` to
+/// `Trait::foo`.
+pub(crate) fn strip_generic_args(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx..].starts_with(b"::<")
+            && let Some(close) = find_matching_generic_close(bytes, idx + 2)
+        {
+            idx = close + 1;
+            continue;
+        }
+        if bytes[idx] == b'<'
+            && let Some(close) = find_matching_generic_close(bytes, idx)
+        {
+            if out.trim().is_empty() && bytes[close + 1..].starts_with(b"::") {
+                let inner = &text[idx + 1..close];
+                let head = match split_top_level_ufcs_as(inner) {
+                    Some((_, trait_part)) => trait_part.trim(),
+                    None => inner.trim(),
+                };
+                out.push_str(strip_generic_args(head).trim());
+            }
+            idx = close + 1;
+            continue;
+        }
+        let ch = text[idx..].chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+    out
+}
+
 /// Return the rightmost terminal identifier of a qualified callee expression,
-/// stripping generic/turbofish suffixes and splitting across `::`, `.`, and `->`.
+/// skipping balanced generic/turbofish arguments on receivers and stripping
+/// trailing generics from the final segment across `::`, `.`, and `->`.
 pub(crate) fn terminal_callee_name(callee: &str) -> &str {
-    let without_generics = callee.split("::<").next().unwrap_or(callee);
-    let without_angles = without_generics
-        .split('<')
-        .next()
-        .unwrap_or(without_generics);
-    let after_colon = without_angles.rsplit("::").next().unwrap_or(without_angles);
-    let after_dot = after_colon.rsplit('.').next().unwrap_or(after_colon);
-    after_dot.rsplit("->").next().unwrap_or(after_dot).trim()
+    let bytes = callee.as_bytes();
+    let mut idx = 0usize;
+    let mut segment_start = 0usize;
+    let mut segment_end: Option<usize> = None;
+
+    while idx < bytes.len() {
+        if bytes[idx..].starts_with(b"::<")
+            && let Some(close) = find_matching_generic_close(bytes, idx + 2)
+        {
+            if segment_end.is_none() {
+                segment_end = Some(idx);
+            }
+            idx = close + 1;
+            continue;
+        }
+        if bytes[idx] == b'<'
+            && let Some(close) = find_matching_generic_close(bytes, idx)
+        {
+            if segment_end.is_none() {
+                segment_end = Some(idx);
+            }
+            idx = close + 1;
+            continue;
+        }
+        if bytes[idx..].starts_with(b"::") || bytes[idx..].starts_with(b"->") {
+            idx += 2;
+            segment_start = idx;
+            segment_end = None;
+            continue;
+        }
+        if bytes[idx] == b'.' {
+            idx += 1;
+            segment_start = idx;
+            segment_end = None;
+            continue;
+        }
+        idx += 1;
+    }
+
+    let end = segment_end.unwrap_or(callee.len());
+    callee[segment_start..end].trim()
 }
 
 /// Locate the argument container node for a call expression across supported grammars.
@@ -214,5 +389,16 @@ mod tests {
 
         assert_eq!(terminal_callee_name("Assert::assertEquals"), "assertEquals");
         assert_eq!(terminal_callee_name("foo::<u32>"), "foo");
+        assert_eq!(terminal_callee_name("Vec::<u8>::new"), "new");
+        assert_eq!(terminal_callee_name("std::mem::drop::<std::fs::File>"), "drop");
+        assert_eq!(terminal_callee_name("parse::<Config>(raw).starts_with"), "starts_with");
+        assert_eq!(terminal_callee_name("List<string>.Contains"), "Contains");
+        assert_eq!(terminal_callee_name("(x < 1 ? a : b).starts_with"), "starts_with");
+        assert_eq!(terminal_callee_name("<T as MyTrait<u8>>::banned_call"), "banned_call");
+        assert_eq!(strip_generic_args("<T as MyTrait<u8>>::banned_call"), "MyTrait::banned_call");
+        assert_eq!(
+            strip_generic_args("(x < 1 ? a : b).banned_call"),
+            "(x < 1 ? a : b).banned_call"
+        );
     }
 }

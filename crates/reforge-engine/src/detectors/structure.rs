@@ -109,7 +109,7 @@ pub(crate) fn scan_parsed_structure(
         {
             redefined_name::scan(file, &mut detections);
         }
-        let is_test = is_test_path(&file.file.path);
+        let is_test = is_test_path(std::path::Path::new(&file.file.display_path));
         if !is_test || options.include_test_structure {
             scan_production_file(file, options, &mut detections);
         }
@@ -126,7 +126,7 @@ pub(crate) fn collect_raw_structure_metrics(
         .map(|file| {
             let root = file.tree.root_node();
             let spec = file.family.spec();
-            let is_test = is_test_path(&file.file.path);
+            let is_test = is_test_path(std::path::Path::new(&file.file.display_path));
             let traversal = StructureTraversal {
                 source: &file.file.source,
                 family: file.family,
@@ -222,7 +222,7 @@ fn collect_production_ast_signals_from(
             lines: node_line_span(node),
             parameter_count,
             complexity: complexity(parts.body, traversal),
-            nesting_depth: max_nesting_depth(parts.body, 0),
+            nesting_depth: max_nesting_depth(parts.body, 0, traversal),
         });
     }
 

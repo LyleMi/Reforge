@@ -8,7 +8,7 @@ use anyhow::Result;
 
 use crate::index::SourceFile;
 use crate::model::{DirectoryRawMetric, RawMetrics, SourceFailure, SourceFailureReason};
-use crate::pathing::{display_path, relative_path};
+use crate::pathing::{display_path, normalize_lookup_path, relative_path};
 
 use super::file_analysis::{ScannedFileOutcome, analyze_loaded_source_file, is_supported_source};
 use super::progress::{ProgressSink, report_file_scan_progress};
@@ -20,15 +20,17 @@ pub(super) fn scan_sources(
     execution: ExecutionPlan,
     total_source_files: Option<usize>,
     progress: &mut dyn ProgressSink,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
     scan: &mut WorkspaceIndex,
 ) -> Result<()> {
     scan.ignore_policy_digest = source_plan.ignore_policy_digest.clone();
     scan.stats.directories_scanned = source_plan.directories_scanned;
     scan.stats.source_files_discovered = source_plan.source_files.len();
+    scan.source_failures.extend(source_plan.source_failures);
     source_plan.source_files.sort();
 
     let files = &source_plan.source_files;
-    let outcomes = scan_files_parallel(root, files, execution)?;
+    let outcomes = scan_files_parallel(root, files, execution, source_overrides)?;
 
     for (index, (path, outcome)) in files.iter().zip(outcomes).enumerate() {
         record_file_outcome(scan, outcome);
@@ -71,6 +73,7 @@ fn scan_files_parallel(
     root: &Path,
     files: &[PathBuf],
     execution: ExecutionPlan,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
 ) -> Result<Vec<ScannedFileOutcome>> {
     if files.is_empty() {
         return Ok(Vec::new());
@@ -87,7 +90,7 @@ fn scan_files_parallel(
                 if !is_supported_source(path) {
                     return Ok(ScannedFileOutcome::Skipped);
                 }
-                scan_single_file(root, path, execution)
+                scan_single_file(root, path, execution, source_overrides)
             })
             .collect();
     }
@@ -107,7 +110,7 @@ fn scan_files_parallel(
                             let outcome = if !is_supported_source(&files[idx]) {
                                 Ok(ScannedFileOutcome::Skipped)
                             } else {
-                                scan_single_file(root, &files[idx], execution)
+                                scan_single_file(root, &files[idx], execution, source_overrides)
                             };
                             local.push((idx, outcome));
                         }
@@ -133,7 +136,21 @@ fn scan_single_file(
     root: &Path,
     path: &Path,
     execution: ExecutionPlan,
+    source_overrides: &BTreeMap<PathBuf, Option<String>>,
 ) -> Result<ScannedFileOutcome> {
+    let norm = normalize_lookup_path(path);
+    if let Some(entry) = source_overrides.get(&norm) {
+        let Some(text) = entry else {
+            return Ok(ScannedFileOutcome::Skipped);
+        };
+        let display = relative_path(root, &display_path(path));
+        let source_file = SourceFile {
+            path: path.to_path_buf(),
+            display_path: display,
+            source: Arc::from(text.as_str()),
+        };
+        return analyze_loaded_source_file(source_file, execution);
+    }
     let source_file = match load_source_file(root, path) {
         Ok(file) => file,
         Err(failure) => return Ok(ScannedFileOutcome::SourceFailure(failure)),
@@ -161,6 +178,7 @@ fn read_source(path: &Path) -> std::result::Result<String, SourceFailureReason> 
     if bytes.starts_with(&[0xef, 0xbb, 0xbf])
         || bytes.starts_with(&[0xff, 0xfe])
         || bytes.starts_with(&[0xfe, 0xff])
+        || bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff])
     {
         decode_source(&bytes)
     } else {
@@ -169,6 +187,10 @@ fn read_source(path: &Path) -> std::result::Result<String, SourceFailureReason> 
 }
 
 fn decode_source(bytes: &[u8]) -> std::result::Result<String, SourceFailureReason> {
+    if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff])
+    {
+        return Err(SourceFailureReason::UnsupportedEncoding);
+    }
     if let Some(payload) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         return String::from_utf8(payload.to_vec())
             .map_err(|_| SourceFailureReason::InvalidEncoding);
@@ -237,8 +259,9 @@ mod walk_tests {
             parse_all_codebase: true,
             selected_rules: [false; Rule::ALL.len()],
         };
-        let first = scan_files_parallel(&root, &files, execution).unwrap();
-        let second = scan_files_parallel(&root, &files, execution).unwrap();
+        let empty = BTreeMap::new();
+        let first = scan_files_parallel(&root, &files, execution, &empty).unwrap();
+        let second = scan_files_parallel(&root, &files, execution, &empty).unwrap();
 
         let extract_names = |outcomes: Vec<ScannedFileOutcome>| {
             outcomes
@@ -299,6 +322,14 @@ mod walk_tests {
         assert_eq!(
             decode_source(&[0xef, 0xbb, 0xbf, 0x80]),
             Err(SourceFailureReason::InvalidEncoding)
+        );
+        assert_eq!(
+            decode_source(&[0xff, 0xfe, 0x00, 0x00, b'a', 0x00, 0x00, 0x00]),
+            Err(SourceFailureReason::UnsupportedEncoding)
+        );
+        assert_eq!(
+            decode_source(&[0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, b'a']),
+            Err(SourceFailureReason::UnsupportedEncoding)
         );
     }
 

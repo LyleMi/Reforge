@@ -116,6 +116,22 @@ fn validate_layer_rule(layer: &LayerRuleConfig) -> Result<()> {
             layer.name
         );
     }
+    if layer
+        .forbid_import
+        .iter()
+        .any(|item| item.trim().is_empty())
+    {
+        bail!(
+            "architecture.layers `{}` must not declare an empty `forbid-import` entry",
+            layer.name
+        );
+    }
+    if layer.forbid_call.iter().any(|item| item.trim().is_empty()) {
+        bail!(
+            "architecture.layers `{}` must not declare an empty `forbid-call` entry",
+            layer.name
+        );
+    }
     validate_globs(&layer.from, "architecture.layers.from")?;
     validate_globs(&layer.exempt, "architecture.layers.exempt")
 }
@@ -209,9 +225,10 @@ fn validate_capability_ast_pattern(
             "architecture.capabilities `{rule_name}` pattern `{kind}` must declare non-empty `{field}`"
         );
     }
-    if min_required == 0 {
+    if min_required == 0 || min_required > items.len() {
         bail!(
-            "architecture.capabilities `{rule_name}` pattern `{kind}` must declare `{min_field}` > 0"
+            "architecture.capabilities `{rule_name}` pattern `{kind}` must declare `{min_field}` in 1..={}",
+            items.len()
         );
     }
     Ok(())

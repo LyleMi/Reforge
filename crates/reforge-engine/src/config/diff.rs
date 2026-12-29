@@ -20,13 +20,6 @@ pub struct ConfigRelaxation {
     pub search_needles: Vec<String>,
 }
 
-pub(crate) fn diff_new_suppressions(
-    suppressions: &[ConfigSuppression],
-    out: &mut Vec<ConfigRelaxation>,
-) {
-    push_suppression_additions(&[], suppressions, out);
-}
-
 pub(crate) fn diff_engine_and_scope_relaxations(
     old_engine: &ConfigFile,
     new_engine: &ConfigFile,
@@ -151,25 +144,21 @@ impl ConfigDiffer<'_> {
             }
             if new_vals[index] > old_vals[index] {
                 let short = short_key(CODEBASE_INT_THRESHOLD_KEYS[index]);
-                self.push_threshold_relaxed(short, old_vals[index] as f64, new_vals[index] as f64);
+                self.push_threshold_relaxed(short, old_vals[index], new_vals[index]);
             }
         }
 
         let old_dup = self.old_engine.effective_min_duplicate_file_lines();
         let new_dup = self.new_engine.effective_min_duplicate_file_lines();
         if new_dup > old_dup {
-            self.push_threshold_relaxed("min-duplicate-file-lines", old_dup as f64, new_dup as f64);
+            self.push_threshold_relaxed("min-duplicate-file-lines", old_dup, new_dup);
         }
     }
 
-    fn push_threshold_relaxed(&mut self, short_key: &str, old_val: f64, new_val: f64) {
+    fn push_threshold_relaxed(&mut self, short_key: &str, old_val: usize, new_val: usize) {
         self.out.push(ConfigRelaxation {
             kind: "threshold_relaxed",
-            message: format!(
-                "relaxes threshold `{short_key}` from {} to {}",
-                format_number(old_val),
-                format_number(new_val)
-            ),
+            message: format!("relaxes threshold `{short_key}` from {old_val} to {new_val}"),
             action: THRESHOLD_ACTION,
             search_needles: vec![short_key.to_owned()],
         });
@@ -226,9 +215,16 @@ impl ConfigDiffer<'_> {
     }
 }
 
+fn normalize_suppression_path(path: &str) -> String {
+    crate::pathing::normalize_path_text(path)
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn suppression_counts(
     entries: &[ConfigSuppression],
-) -> BTreeMap<(String, String, Option<usize>), usize> {
+) -> BTreeMap<(String, String, Option<usize>), (usize, String)> {
     let mut counts = BTreeMap::new();
     for entry in entries {
         let rule = entry
@@ -236,8 +232,12 @@ fn suppression_counts(
             .clone()
             .or_else(|| entry.kind.clone())
             .unwrap_or_default();
-        let key = (rule, entry.path.clone(), entry.line);
-        *counts.entry(key).or_insert(0) += 1;
+        let norm_path = normalize_suppression_path(&entry.path);
+        let key = (rule, norm_path, entry.line);
+        counts
+            .entry(key)
+            .and_modify(|(count, _)| *count += 1)
+            .or_insert_with(|| (1, entry.path.clone()));
     }
     counts
 }
@@ -249,17 +249,16 @@ fn push_suppression_additions(
 ) {
     let old_counts = suppression_counts(old_entries);
     let new_counts = suppression_counts(new_entries);
-    for ((rule, path, line), new_count) in new_counts {
+    for ((rule, norm_path, line), (new_count, raw_path)) in new_counts {
         let old_count = old_counts
-            .get(&(rule.clone(), path.clone(), line))
-            .copied()
-            .unwrap_or(0);
+            .get(&(rule.clone(), norm_path, line))
+            .map_or(0, |(count, _)| *count);
         if new_count > old_count {
             out.push(ConfigRelaxation {
                 kind: "suppression_added",
-                message: format!("adds a new [[suppressions]] entry (`{rule}` on `{path}`)"),
+                message: format!("adds a new [[suppressions]] entry (`{rule}` on `{raw_path}`)"),
                 action: CONFIG_ACTION,
-                search_needles: vec![path, rule, "[[suppressions]]".into()],
+                search_needles: vec![raw_path, rule, "[[suppressions]]".into()],
             });
         }
     }
@@ -267,14 +266,6 @@ fn push_suppression_additions(
 
 fn short_key(full_key: &str) -> &str {
     full_key.rsplit('.').next().unwrap_or(full_key)
-}
-
-fn format_number(value: f64) -> String {
-    if (value - value.round()).abs() < 1e-9 {
-        format!("{}", value.round() as i64)
-    } else {
-        format!("{value}")
-    }
 }
 
 fn diff_named_contracts<T>(
@@ -293,7 +284,7 @@ fn diff_named_contracts<T>(
                 kind: "contract_removed",
                 message: format!("removes {label} `{name}`"),
                 action: CONTRACT_REMOVED_ACTION,
-                search_needles: Vec::new(),
+                search_needles: vec![name.to_owned()],
             }),
             Some(new_entry) => {
                 for reason in diff_entry(old_entry, new_entry) {
@@ -354,7 +345,7 @@ fn diff_capability_contract(old: &CapabilityRuleConfig, new: &CapabilityRuleConf
             "restricts `scope` from all files to [{}]",
             new_scope.into_iter().collect::<Vec<_>>().join(", ")
         ));
-    } else {
+    } else if !new_scope.is_empty() {
         for removed in old_scope.difference(&new_scope) {
             reasons.push(format!("removes `scope` pattern `{removed}`"));
         }
@@ -498,7 +489,7 @@ name = "syntax-parsing"
 owner-paths = ["src/lang/**"]
 forbid-calls = ["raw_scan"]
 forbid-ast-patterns = [
-  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 4 },
+  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 3 },
 ]
 "#;
 
@@ -508,7 +499,7 @@ name = "syntax-parsing"
 owner-paths = ["src/lang/**", "src/hack/**"]
 forbid-calls = ["raw_scan"]
 forbid-ast-patterns = [
-  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 4 },
+  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 3 },
 ]
 "#;
         assert!(
@@ -523,7 +514,7 @@ name = "syntax-parsing"
 owner-paths = ["src/lang/**"]
 forbid-calls = ["raw_scan"]
 forbid-ast-patterns = [
-  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 5 },
+  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 4 },
 ]
 "#;
         assert!(
@@ -539,7 +530,7 @@ owner-paths = ["src/lang/**"]
 scope = ["src/only_one/**"]
 forbid-calls = ["raw_scan"]
 forbid-ast-patterns = [
-  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 4 },
+  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//"], min-literals = 3 },
 ]
 "#;
         assert!(
@@ -554,7 +545,7 @@ name = "syntax-parsing"
 owner-paths = ["src/lang/**"]
 forbid-calls = ["raw_scan", "manual_lex"]
 forbid-ast-patterns = [
-  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//", "/*"], min-literals = 3 },
+  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "\\", "//", "/*"], min-literals = 2 },
 ]
 "#;
         assert!(

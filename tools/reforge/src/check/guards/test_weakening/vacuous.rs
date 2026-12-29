@@ -6,7 +6,7 @@ use reforge_engine::api::syntax::{AssertionHit, collect_assertions, collect_snip
 use crate::check::diff_lines::group_contiguous_added;
 
 pub(super) fn collect_added_assertions(
-    root: Option<&Path>,
+    source: Option<&str>,
     rel_path: &str,
     added_lines: &[(usize, String)],
 ) -> Vec<AssertionHit> {
@@ -14,9 +14,9 @@ pub(super) fn collect_added_assertions(
         return Vec::new();
     }
     let path = Path::new(rel_path);
-    if let Some(source) = root.and_then(|base| std::fs::read_to_string(base.join(path)).ok()) {
+    if let Some(source) = source {
         let added_set: BTreeSet<usize> = added_lines.iter().map(|(line_no, _)| *line_no).collect();
-        return collect_assertions(path, &source)
+        return collect_assertions(path, source)
             .into_iter()
             .filter(|hit| added_set.range(hit.line..=hit.end_line).next().is_some())
             .collect();

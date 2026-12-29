@@ -110,26 +110,41 @@ fn parse_source_file_with_options(
     }))
 }
 
-/// Classify whether a repository path represents a test file or test directory.
+/// Classify whether a repository-relative path represents a test file or test directory.
 ///
 /// Pure path-based classification with zero filesystem probing.
 pub fn is_test_path(path: &Path) -> bool {
     has_test_dir_segment(path) || has_test_file_name(path) || has_test_stem(path)
 }
 
-fn has_test_dir_segment(path: &Path) -> bool {
+/// Classify whether a repository-relative directory path is a test directory.
+pub(crate) fn is_test_dir_path(path: &Path) -> bool {
     let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
     normalized
         .split('/')
         .filter(|s| !s.is_empty())
-        .any(|segment| {
-            let lower = segment.to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "test" | "tests" | "__tests__" | "spec" | "specs"
-            ) || lower.ends_with("_tests")
-                || lower.ends_with("-tests")
-        })
+        .any(is_test_dir_name)
+}
+
+fn is_test_dir_name(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "test" | "tests" | "__tests__" | "spec" | "specs"
+    ) || lower.ends_with("_tests")
+        || lower.ends_with("-tests")
+}
+
+fn has_test_dir_segment(path: &Path) -> bool {
+    let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
+    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+    // Inspect directory segments only; bare filenames are checked by `has_test_file_name`/`has_test_stem`.
+    let dir_segments = if segments.len() > 1 {
+        &segments[..segments.len() - 1]
+    } else {
+        &[]
+    };
+    dir_segments.iter().copied().any(is_test_dir_name)
 }
 
 fn has_test_file_name(path: &Path) -> bool {
@@ -205,12 +220,17 @@ mod tests {
             "src/Player.cs",
             "Assets/EditMode/Player.cs",
             "Assets/PlayMode/Player.cs",
+            "src/test",
+            "src/spec",
         ] {
             assert!(
                 !is_test_path(Path::new(path)),
                 "expected non-test path: {path}"
             );
         }
+        assert!(is_test_dir_path(Path::new("tests")));
+        assert!(is_test_dir_path(Path::new("src/__tests__")));
+        assert!(!is_test_dir_path(Path::new("src/core")));
     }
 
     #[test]

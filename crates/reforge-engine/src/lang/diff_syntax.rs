@@ -14,17 +14,22 @@ const BRANCH_MODIFIERS: &[&str] = &[
     "protected",
 ];
 
-const LITERAL_TEST_SKIP_MARKERS: &[&str] = &[
-    "#[ignore",
+const LITERAL_TEST_SKIP_MARKERS: &[&str] = &["#[ignore"];
+
+const IDENT_START_SKIP_MARKERS: &[&str] = &[
     "test.skip(",
     "it.skip(",
     "describe.skip(",
     "test.todo(",
     "it.todo(",
+    "test.only(",
+    "it.only(",
+    "fit(",
     "xit(",
     "xdescribe(",
     "pytest.skip(",
     "t.Skip(",
+    "t.Skipf(",
     "t.SkipNow(",
 ];
 
@@ -103,6 +108,9 @@ pub(crate) fn is_test_skip_directive(sanitized: &str) -> bool {
     if LITERAL_TEST_SKIP_MARKERS
         .iter()
         .any(|marker| sanitized.contains(marker))
+        || IDENT_START_SKIP_MARKERS
+            .iter()
+            .any(|marker| contains_ident_start_marker(sanitized, marker))
         || WORD_BOUNDARY_SKIP_MARKERS
             .iter()
             .any(|marker| contains_word_boundary_marker(sanitized, marker))
@@ -114,6 +122,19 @@ pub(crate) fn is_test_skip_directive(sanitized: &str) -> bool {
         || compact.contains("[Theory(Skip=")
         || compact.contains("#[cfg(any())]")
         || compact.contains("#[cfg(false)]")
+}
+
+fn contains_ident_start_marker(haystack: &str, marker: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(offset) = haystack[search_from..].find(marker) {
+        let start = search_from + offset;
+        let prev_char = haystack[..start].chars().next_back();
+        if !prev_char.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.') {
+            return true;
+        }
+        search_from = start + marker.len();
+    }
+    false
 }
 
 fn contains_word_boundary_marker(haystack: &str, marker: &str) -> bool {
@@ -169,5 +190,14 @@ mod tests {
         assert!(!is_test_skip_directive("@pytest.mark.skipif(cond)"));
         assert!(!is_test_skip_directive("@unittest.skipIf(True)"));
         assert!(!is_test_skip_directive("@DisabledOnOs(OS.WINDOWS)"));
+        assert!(!is_test_skip_directive("std::process::exit(1);"));
+        assert!(!is_test_skip_directive("process.exit(0);"));
+        assert!(!is_test_skip_directive("sys.exit(1)"));
+        assert!(!is_test_skip_directive("audit.skip(n);"));
+        assert!(!is_test_skip_directive("contest.skip(2);"));
+        assert!(is_test_skip_directive("xit(\"skipped\", () => {})"));
+        assert!(is_test_skip_directive("it.skip(\"skipped\", () => {})"));
+        assert!(is_test_skip_directive("t.Skipf(\"flaky: %s\", reason)"));
+        assert!(is_test_skip_directive("test.only(\"focused\", () => {})"));
     }
 }

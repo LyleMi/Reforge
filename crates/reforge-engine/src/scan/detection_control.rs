@@ -243,22 +243,27 @@ struct InlineDirective {
 }
 
 fn parse_directive(comment_text: &str) -> Result<Option<InlineDirective>> {
-    let Some(start) = comment_text.find(DIRECTIVE_PREFIX) else {
-        return Ok(None);
-    };
-    let after_prefix = &comment_text[start + DIRECTIVE_PREFIX.len()..];
-
-    for (name, scope) in [
-        ("ignore-next-line", SuppressionScope::NextLine),
-        ("ignore-file", SuppressionScope::File),
-        ("ignore", SuppressionScope::SameLine),
-    ] {
-        if let Some(body) = directive_body(after_prefix, name) {
-            return Ok(Some(InlineDirective {
-                scope,
-                kinds: parse_optional_kind_list(body)?,
-            }));
+    let mut search_from = 0;
+    while let Some(offset) = comment_text[search_from..].find(DIRECTIVE_PREFIX) {
+        let start = search_from + offset;
+        let prefix_text = comment_text[..start].trim();
+        let at_directive_boundary = prefix_text.is_empty() || prefix_text.ends_with(';');
+        let after_prefix = &comment_text[start + DIRECTIVE_PREFIX.len()..];
+        if at_directive_boundary {
+            for (name, scope) in [
+                ("ignore-next-line", SuppressionScope::NextLine),
+                ("ignore-file", SuppressionScope::File),
+                ("ignore", SuppressionScope::SameLine),
+            ] {
+                if let Some(body) = directive_body(after_prefix, name) {
+                    return Ok(Some(InlineDirective {
+                        scope,
+                        kinds: parse_optional_kind_list(body)?,
+                    }));
+                }
+            }
         }
+        search_from = start + DIRECTIVE_PREFIX.len();
     }
 
     Ok(None)

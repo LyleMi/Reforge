@@ -60,7 +60,7 @@ pub(super) fn render_check_summary(
 
     append_check_findings_table(&mut lines, &report.findings);
     append_unknown_baseline_section(&mut lines, &report.unknown_baseline);
-    append_check_coverage_section(&mut lines, &report.coverage);
+    append_check_coverage_section(&mut lines, &report.coverage, report.changed_files.len());
     append_stale_suppressions_section(&mut lines, report.suppression.as_ref());
 
     Ok((report.finding_count, format!("{}\n", lines.join("\n"))))
@@ -116,19 +116,32 @@ fn append_unknown_baseline_section(lines: &mut Vec<String>, entries: &[UnknownBa
             md_cell(&entry.reason)
         ));
     }
+    if entries.len() > MAX_LIST_ITEMS {
+        lines.push(format!(
+            "- _and {} more unknown baseline state(s)_",
+            entries.len() - MAX_LIST_ITEMS
+        ));
+    }
     lines.push(String::new());
 }
 
 fn append_check_coverage_section(
     lines: &mut Vec<String>,
     coverage: &BTreeMap<String, CheckCoverageSummary>,
+    changed_files: usize,
 ) {
     lines.extend(["### Coverage receipts".to_string(), String::new()]);
     if coverage.is_empty() {
-        lines.push(
-            "No source files required full analysis for this diff scope (0 changed files; anti-gaming config guards still evaluated)."
-                .to_string(),
-        );
+        if changed_files == 0 {
+            lines.push(
+                "No source files required full analysis for this diff scope (0 changed files; anti-gaming config guards still evaluated)."
+                    .to_string(),
+            );
+        } else {
+            lines.push(format!(
+                "No coverage receipt was included in this check report ({changed_files} changed file(s))."
+            ));
+        }
         lines.push(String::new());
         return;
     }

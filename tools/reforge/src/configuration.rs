@@ -34,8 +34,17 @@ pub(super) fn config(command: ConfigCommand) -> Result<()> {
             let (path, configured, mut value) =
                 load_config_parts(show.source.config.as_deref(), &show.source.path)?;
             let mut sources = effective_sources(&value, path.as_deref(), configured.as_ref());
+            let mut explicit_profile = configured
+                .as_ref()
+                .is_some_and(Config::toml_declares_profile);
             for item in &show.overrides {
                 let key = override_key(item).context("--set expects key=value")?;
+                if Config::is_rules_profile_override_key(key) {
+                    explicit_profile = true;
+                } else if Config::is_rules_enable_override_key(key) && !explicit_profile {
+                    Config::clear_toml_profile(&mut value);
+                    sources.remove("rules.profile");
+                }
                 apply_override(&mut value, item)?;
                 sources.insert(key.into(), "cli --set".into());
             }
@@ -62,6 +71,7 @@ pub(super) fn preset_thresholds(preset: &str) -> api::PresetDefaults {
 pub(super) fn effective_config_with_preset(raw: &toml::Value) -> Result<toml::Value> {
     let mut effective: toml::Value =
         toml::from_str(default_config()).expect("built-in configuration must be valid");
+    Config::prepare_toml_for_merge(&mut effective, raw);
     merge_config(&mut effective, raw.clone());
     let mut sources = BTreeMap::new();
     materialize_preset_thresholds(&mut effective, &mut sources)?;
@@ -136,14 +146,35 @@ pub(super) fn init_config(profile: InitProfile) -> String {
 static CLI_DEFAULT_CONFIG: LazyLock<String> = LazyLock::new(|| {
     let mut value: toml::Value =
         toml::from_str(Config::DEFAULT_TOML).expect("engine defaults must be valid TOML");
-    let starter = api::profile_rules("starter").expect("starter profile must exist");
-    value["rules"]["enable"] =
-        toml::Value::Array(starter.into_iter().map(toml::Value::String).collect());
+    value
+        .get_mut("rules")
+        .and_then(toml::Value::as_table_mut)
+        .expect("engine defaults must have [rules] table")
+        .insert("profile".into(), toml::Value::String("starter".into()));
     toml::to_string_pretty(&value).expect("CLI defaults must serialize as TOML")
 });
 
+pub(super) type RawConfigValue = toml::Value;
+
 pub(super) fn default_config() -> &'static str {
     &CLI_DEFAULT_CONFIG
+}
+
+pub(super) fn default_config_value() -> RawConfigValue {
+    toml::from_str(default_config()).expect("built-in configuration must be valid")
+}
+
+pub(super) fn load_config_from_text(
+    path: PathBuf,
+    text: &str,
+) -> Result<(Option<PathBuf>, RawConfigValue)> {
+    let mut defaults = default_config_value();
+    let raw: toml::Value = toml::from_str(text)
+        .with_context(|| format!("failed to parse configuration {}", path.display()))?;
+    validate_config(&raw)?;
+    Config::prepare_toml_for_merge(&mut defaults, &raw);
+    merge_config(&mut defaults, raw);
+    Ok((Some(path), defaults))
 }
 
 pub(super) fn load_config(
@@ -154,7 +185,7 @@ pub(super) fn load_config(
     Ok((path, value))
 }
 
-fn load_config_parts(
+pub(super) fn load_config_parts(
     explicit: Option<&Path>,
     target: &Path,
 ) -> Result<(Option<PathBuf>, Option<toml::Value>, toml::Value)> {
@@ -170,6 +201,7 @@ fn load_config_parts(
             let raw: toml::Value = toml::from_str(&text)
                 .with_context(|| format!("failed to parse configuration {}", path.display()))?;
             validate_config(&raw)?;
+            Config::prepare_toml_for_merge(&mut defaults, &raw);
             merge_config(&mut defaults, raw.clone());
             Some(raw)
         }

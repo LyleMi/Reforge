@@ -24,17 +24,16 @@ pub(super) fn csharp_type_index(
         .filter(|parsed| parsed.family == LanguageFamily::CSharp)
     {
         let source = parsed.file.source.as_ref();
-        let mut namespaces = Vec::new();
-        let mut types = Vec::new();
+        let mut ns_stack = Vec::new();
+        let mut declarations = Vec::new();
         collect_csharp_declarations(
             parsed.tree.root_node(),
             spec,
             source,
-            &mut namespaces,
-            &mut types,
+            &mut ns_stack,
+            &mut declarations,
         );
-        let namespace = namespaces.first().cloned().unwrap_or_default();
-        for type_name in types {
+        for (namespace, type_name) in declarations {
             let paths = index
                 .by_namespace
                 .entry(namespace.clone())
@@ -60,30 +59,49 @@ fn collect_csharp_declarations(
     node: Node<'_>,
     spec: &'static LanguageSpec,
     source: &str,
-    namespaces: &mut Vec<String>,
-    types: &mut Vec<String>,
+    ns_stack: &mut Vec<String>,
+    declarations: &mut Vec<(String, String)>,
 ) {
-    match node.kind() {
-        "namespace_declaration" | "file_scoped_namespace_declaration" => {
-            if let Some(name) = node
-                .child_by_field_name(NAME_FIELD)
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-            {
-                let cleaned = compact_qualified_name(name);
-                if !cleaned.is_empty() {
-                    namespaces.push(cleaned);
-                }
+    let kind = node.kind();
+    if kind == "file_scoped_namespace_declaration" {
+        if let Some(name) = node
+            .child_by_field_name(NAME_FIELD)
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+        {
+            let cleaned = compact_qualified_name(name);
+            if !cleaned.is_empty() {
+                ns_stack.push(cleaned);
             }
         }
-        _ => {
-            if let Some(type_name) = spec.extract_type_name(node, source) {
-                types.push(type_name);
-            }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            collect_csharp_declarations(child, spec, source, ns_stack, declarations);
         }
+        return;
     }
+
+    let mut pushed_ns = false;
+    if kind == "namespace_declaration" {
+        if let Some(name) = node
+            .child_by_field_name(NAME_FIELD)
+            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+        {
+            let cleaned = compact_qualified_name(name);
+            if !cleaned.is_empty() {
+                ns_stack.push(cleaned);
+                pushed_ns = true;
+            }
+        }
+    } else if let Some(type_name) = spec.extract_type_name(node, source) {
+        declarations.push((ns_stack.join("."), type_name));
+    }
+
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_csharp_declarations(child, spec, source, namespaces, types);
+        collect_csharp_declarations(child, spec, source, ns_stack, declarations);
+    }
+    if pushed_ns {
+        ns_stack.pop();
     }
 }
 
@@ -93,6 +111,7 @@ struct CSharpFileRefs {
     imported_namespaces: Vec<String>,
     static_imports: Vec<String>,
     aliases: Vec<(String, String)>,
+    own_declared_types: BTreeSet<String>,
     identifiers: BTreeSet<String>,
     qualified_chains: BTreeSet<String>,
 }
@@ -102,20 +121,35 @@ pub(super) fn resolve_csharp_dependencies(
     index: &CSharpTypeIndex,
 ) -> Vec<String> {
     let mut refs = CSharpFileRefs::default();
+    let spec = LanguageFamily::CSharp.spec();
+    let mut ns_stack = Vec::new();
     collect_csharp_refs(
         parsed.tree.root_node(),
+        spec,
         parsed.file.source.as_ref(),
+        &mut ns_stack,
         &mut refs,
     );
 
+    // Expand enclosing parent namespaces (`A.B.C` also implicitly sees `A.B` and `A`).
+    let mut visible_namespaces = Vec::new();
+    for ns in &refs.declared_namespaces {
+        let mut cur = ns.as_str();
+        while !cur.is_empty() {
+            visible_namespaces.push(cur);
+            cur = cur.rsplit_once('.').map_or("", |(parent, _)| parent);
+        }
+    }
+    for ns in &refs.imported_namespaces {
+        visible_namespaces.push(ns.as_str());
+    }
+    visible_namespaces.push("");
+
     let mut targets = BTreeSet::new();
     add_namespace_targets(
-        refs.declared_namespaces
-            .iter()
-            .map(String::as_str)
-            .chain(refs.imported_namespaces.iter().map(String::as_str))
-            .chain(std::iter::once("")),
+        visible_namespaces.into_iter(),
         &refs.identifiers,
+        &refs.own_declared_types,
         index,
         &mut targets,
     );
@@ -125,7 +159,13 @@ pub(super) fn resolve_csharp_dependencies(
     targets.into_iter().collect()
 }
 
-fn collect_csharp_refs(node: Node<'_>, source: &str, refs: &mut CSharpFileRefs) {
+fn collect_csharp_refs(
+    node: Node<'_>,
+    spec: &'static LanguageSpec,
+    source: &str,
+    ns_stack: &mut Vec<String>,
+    refs: &mut CSharpFileRefs,
+) {
     let kind = node.kind();
     if is_comment_node_kind(kind) || matches!(kind, "character_literal") {
         return;
@@ -135,22 +175,37 @@ fn collect_csharp_refs(node: Node<'_>, source: &str, refs: &mut CSharpFileRefs) 
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
                 if child.kind() == "interpolation" {
-                    collect_csharp_refs(child, source, refs);
+                    collect_csharp_refs(child, spec, source, ns_stack, refs);
                 }
             }
         }
         return;
     }
 
+    let mut pushed_ns = false;
     match kind {
-        "namespace_declaration" | "file_scoped_namespace_declaration" => {
+        "file_scoped_namespace_declaration" => {
             if let Some(name) = node
                 .child_by_field_name(NAME_FIELD)
                 .and_then(|n| n.utf8_text(source.as_bytes()).ok())
             {
                 let cleaned = compact_qualified_name(name);
                 if !cleaned.is_empty() {
-                    refs.declared_namespaces.push(cleaned);
+                    ns_stack.push(cleaned);
+                    refs.declared_namespaces.push(ns_stack.join("."));
+                }
+            }
+        }
+        "namespace_declaration" => {
+            if let Some(name) = node
+                .child_by_field_name(NAME_FIELD)
+                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+            {
+                let cleaned = compact_qualified_name(name);
+                if !cleaned.is_empty() {
+                    ns_stack.push(cleaned);
+                    refs.declared_namespaces.push(ns_stack.join("."));
+                    pushed_ns = true;
                 }
             }
         }
@@ -173,12 +228,19 @@ fn collect_csharp_refs(node: Node<'_>, source: &str, refs: &mut CSharpFileRefs) 
                 }
             }
         }
-        _ => {}
+        _ => {
+            if let Some(type_name) = spec.extract_type_name(node, source) {
+                refs.own_declared_types.insert(type_name);
+            }
+        }
     }
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_csharp_refs(child, source, refs);
+        collect_csharp_refs(child, spec, source, ns_stack, refs);
+    }
+    if pushed_ns {
+        ns_stack.pop();
     }
 }
 
@@ -223,6 +285,7 @@ fn compact_qualified_name(text: &str) -> String {
 fn add_namespace_targets<'a>(
     namespaces: impl Iterator<Item = &'a str>,
     identifiers: &BTreeSet<String>,
+    own_declared_types: &BTreeSet<String>,
     index: &CSharpTypeIndex,
     targets: &mut BTreeSet<String>,
 ) {
@@ -236,13 +299,16 @@ fn add_namespace_targets<'a>(
         };
         if identifiers.len() < types.len() {
             for ident in identifiers {
+                if own_declared_types.contains(ident) {
+                    continue;
+                }
                 if let Some(paths) = types.get(ident) {
                     targets.extend(paths.iter().cloned());
                 }
             }
         } else {
             for (type_name, paths) in types {
-                if identifiers.contains(type_name) {
+                if !own_declared_types.contains(type_name) && identifiers.contains(type_name) {
                     targets.extend(paths.iter().cloned());
                 }
             }

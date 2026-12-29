@@ -1,6 +1,6 @@
 ---
 name: reforge-analyze
-description: Run Reforge Codebase analysis, diff-scoped structural checks, architectural maps, and comment cleanup while enforcing schema 28 evidence, coverage, and anti-gaming contracts.
+description: Run Reforge Codebase analysis and diff-scoped structural checks while enforcing schema 28 evidence, coverage, and anti-gaming contracts.
 ---
 
 # Reforge Analyze
@@ -10,10 +10,8 @@ Generated contract: CLI `0.5.0`, report schema `28`.
 1. Check `reforge --version`; stop on a version mismatch.
 2. Choose the command that matches the task:
    - Diff-scoped review before finishing or committing: `reforge check <root>` (or `reforge check <root> --staged`, `--diff <ref>`, or `--files <path>...`). It evaluates changed files against repository structure and fails closed on anti-gaming regressions (`config_tampering`, `test_weakening`, `coverage_regression`).
-   - Initialize repository guardrails: `reforge init [path] --profile agent-guard` (default: all 13 `stable` deterministic circuit-breaker, topology, contract, and anti-gaming guardrails with zero `preview` heuristic noise; also supports `starter` for 4 core `stable` rules or `full` to add the 19 `preview` advisories for deep manual audits).
-   - Architectural orientation: `reforge map <root>` (or `--output json`) exports deterministic architectural truth tables (resources, routes, vocabularies, topology) with coverage receipts.
+   - Initialize repository guardrails: `reforge init [path] --profile agent-guard` (default: all 11 `stable` deterministic circuit-breaker, topology, contract, and anti-gaming guardrails; also supports `starter` for 4 core `stable` rules or `full` for all 11 rules).
    - Full analysis report: `reforge analyze <root> --output json --output-file <report>.json --reproducible`. Request raw metrics or read/syntax diagnostics only through `--metrics-output` or `--diagnostics-output`.
-   - Comment inventory and cleanup: `reforge comments pick <root>` inspects comments with protections and review hints; `reforge comments clean <root> ...` previews a diff by default and modifies files only with `--apply`.
 3. Treat `issues` as the only decision units and read their nested Evidence.
 4. Read every selected analysis coverage status, language count, limitation, rule execution, and suppression count (including any `unused_config_suppressions`) before interpreting absence. Empty Issues is an observed zero only for observable coverage.
 5. Use `reforge rules --output json` for rule ownership, maturity (`stable`/`preview`), descriptions, languages, default state, and measurements. Put durable settings in versioned `reforge.toml`; temporary overrides use dotted `--set key=value`, `--ignore-path <glob>`, or `--gate <new|all> --gate-rule <rule>`.

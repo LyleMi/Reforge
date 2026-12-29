@@ -6,7 +6,11 @@ use sha2::{Digest, Sha256};
 
 pub(crate) fn normalize_path_text(path: &str) -> String {
     let normalized = path.replace('\\', "/");
-    if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("//?/unc/") {
+    if normalized
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"//?/unc/"))
+    {
         format!("//{}", &normalized[8..])
     } else if let Some(rest) = normalized.strip_prefix("//?/") {
         rest.to_string()
@@ -17,7 +21,11 @@ pub(crate) fn normalize_path_text(path: &str) -> String {
 
 pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if text.len() >= 8 && text[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+    if text
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\unc\"))
+    {
         PathBuf::from(format!(r"\\{}", &text[8..]))
     } else if let Some(rest) = text.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
@@ -41,13 +49,25 @@ pub(crate) fn display_path(path: &Path) -> String {
 /// without touching the filesystem.
 pub(crate) fn normalize_lookup_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
+    let mut has_root = false;
     for component in path.components() {
         match component {
+            Component::Prefix(_) | Component::RootDir => {
+                has_root = true;
+                normalized.push(component.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                normalized.pop();
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !has_root {
+                    normalized.push(component.as_os_str());
+                }
             }
-            _ => normalized.push(component.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
         }
     }
     normalized
@@ -65,13 +85,33 @@ pub(crate) fn relative_path(root: &Path, path: &str) -> String {
         root
     };
     let base = display_path(base).trim_end_matches('/').to_string();
-    if path == base {
+    if path == base || (is_windows_absolute && path.eq_ignore_ascii_case(&base)) {
         return ".".into();
     }
-    path.strip_prefix(&base)
+    if let Some(suffix) = path
+        .strip_prefix(&base)
         .and_then(|suffix| suffix.strip_prefix('/'))
-        .unwrap_or(&path)
-        .to_string()
+    {
+        return suffix.to_string();
+    }
+    if is_windows_absolute
+        && path.len() > base.len()
+        && path.is_char_boundary(base.len())
+        && path[..base.len()].eq_ignore_ascii_case(&base)
+        && path.as_bytes()[base.len()] == b'/'
+    {
+        return path[base.len() + 1..].to_string();
+    }
+    path
+}
+
+fn git_working_dir(root: &Path) -> PathBuf {
+    let cleaned = strip_verbatim_prefix(root);
+    if cleaned.is_file() {
+        cleaned.parent().unwrap_or(&cleaned).to_path_buf()
+    } else {
+        cleaned
+    }
 }
 
 /// Return the Git HEAD revision used by the public report target, if available.
@@ -79,24 +119,26 @@ pub(crate) fn relative_path(root: &Path, path: &str) -> String {
 /// Scope, configuration, policy, and per-rule evaluation provenance are
 /// computed separately in `api::report::provenance`.
 pub(crate) fn git_revision(root: &Path) -> Option<String> {
-    git(&strip_verbatim_prefix(root), &["rev-parse", "HEAD"])
+    git(&git_working_dir(root), &["rev-parse", "HEAD"])
 }
 
 /// Identifies the logical repository independently of its checkout directory
 /// and remote transport (SSH, HTTPS, CI tokens).
 pub(crate) fn workspace_identity(root: &Path) -> String {
     let root = strip_verbatim_prefix(root);
-    let identity = git(&root, &["config", "--get", "remote.origin.url"])
+    let git_dir = git_working_dir(&root);
+    let identity = git(&git_dir, &["config", "--get", "remote.origin.url"])
         .map(|url| canonicalize_remote_url(&url))
         .or_else(|| {
-            git(&root, &["rev-parse", "--show-toplevel"]).and_then(|top| {
+            git(&git_dir, &["rev-parse", "--show-toplevel"]).and_then(|top| {
                 Path::new(&top)
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
         })
         .unwrap_or_else(|| {
-            root.file_name()
+            git_dir
+                .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned()
@@ -216,6 +258,15 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_non_ascii_paths_with_multibyte_char_crossing_byte_eight() {
+        for raw in ["src/中文.rs", "src/日本語.rs", r"src\中文\测试.rs"] {
+            let expected = raw.replace('\\', "/");
+            assert_eq!(normalize_path_text(raw), expected);
+            assert_eq!(strip_verbatim_prefix(Path::new(raw)), PathBuf::from(raw));
+        }
+    }
+
+    #[test]
     fn canonicalizes_ssh_https_and_ci_token_remote_urls_identically() {
         let variants = [
             "https://github.com/org/repo.git",
@@ -259,6 +310,22 @@ mod tests {
         assert_eq!(
             relative_path(root, "already/relative.rs"),
             "already/relative.rs"
+        );
+        assert_eq!(
+            relative_path(Path::new(r"c:\work\repo"), r"C:\Work\Repo\src\main.rs"),
+            "src/main.rs"
+        );
+        assert_eq!(
+            normalize_lookup_path(Path::new("../shared/utils.ts")),
+            PathBuf::from("../shared/utils.ts")
+        );
+        assert_eq!(
+            normalize_lookup_path(Path::new("a/../../shared/utils.ts")),
+            PathBuf::from("../shared/utils.ts")
+        );
+        assert_eq!(
+            normalize_lookup_path(Path::new("a/b/../c.rs")),
+            PathBuf::from("a/c.rs")
         );
     }
 }

@@ -27,13 +27,13 @@ pub(super) fn assign_stable_anchors(
 
     let source_by_path = sources
         .iter()
-        .filter(|source| relevant_paths.contains(&normalize_anchor_path(&source.display_path)))
-        .map(|source| (source.display_path.as_str(), source.source.as_ref()))
+        .map(|source| (normalize_anchor_path(&source.display_path), source.source.as_ref()))
+        .filter(|(path, _)| relevant_paths.contains(path))
         .collect::<BTreeMap<_, _>>();
     let qualified_symbols = qualified_symbol_index(parsed_sources, &relevant_paths);
     let functions = index_symbols(raw_metrics.functions.iter().map(|metric| {
         (
-            metric.path.as_str(),
+            normalize_anchor_path(&metric.path),
             SymbolMetric {
                 name: &metric.name,
                 line: metric.line,
@@ -43,7 +43,7 @@ pub(super) fn assign_stable_anchors(
     }));
     let types = index_symbols(raw_metrics.types.iter().map(|metric| {
         (
-            metric.path.as_str(),
+            normalize_anchor_path(&metric.path),
             SymbolMetric {
                 name: &metric.name,
                 line: metric.line,
@@ -51,11 +51,12 @@ pub(super) fn assign_stable_anchors(
             },
         )
     }));
-    let lookups = AnchorLookups {
+    let mut lookups = AnchorLookups {
         functions: &functions,
         types: &types,
         sources: &source_by_path,
         qualified_symbols: &qualified_symbols,
+        same_line_ordinals: BTreeMap::new(),
     };
     for detection in detections {
         for location in &mut detection.related_locations {
@@ -63,15 +64,15 @@ pub(super) fn assign_stable_anchors(
                 location.entity_key = Some(location_anchor(
                     &location.path,
                     Some(location.line),
-                    lookups,
+                    &lookups,
                 ));
             }
         }
-        detection.semantic_anchor = detection_anchor(detection, lookups);
+        detection.semantic_anchor = detection_anchor(detection, &mut lookups);
     }
 }
 
-fn detection_anchor(detection: &DetectedEvidence, lookups: AnchorLookups<'_>) -> String {
+fn detection_anchor(detection: &DetectedEvidence, lookups: &mut AnchorLookups<'_>) -> String {
     match &detection.subject {
         DetectedSubject::Repository => {
             format!("repository:{}", serialized_rule(detection.kind))
@@ -100,25 +101,26 @@ fn direct_symbol_anchor(
     name: &str,
     signature: Option<&str>,
     detection: &DetectedEvidence,
-    lookups: AnchorLookups<'_>,
+    lookups: &mut AnchorLookups<'_>,
 ) -> String {
+    let norm_path = normalize_anchor_path(&detection.path);
     let qualified = detection
         .line
         .and_then(|line| {
             lookups.qualified_symbols.get(&symbol_key(
                 declaration_kind,
-                &detection.path,
+                &norm_path,
                 line,
                 name,
             ))
         })
         .cloned()
-        .unwrap_or_else(|| normalize_symbol(name));
+        .unwrap_or_else(|| normalize_whitespace(name));
     let base = format!(
         "{}:{}:{}::{}:{}",
         detection.language,
         declaration_kind,
-        normalize_anchor_path(&detection.path),
+        norm_path,
         qualified,
         signature.unwrap_or("declaration")
     );
@@ -126,32 +128,43 @@ fn direct_symbol_anchor(
     // overloaded methods in one file) using their static AST declaration ordinal
     // so fixing one symbol never mutates another symbol's anchor.
     let scope_metrics = match declaration_kind {
-        "function" => lookups.functions.get(detection.path.as_str()),
-        "type" => lookups.types.get(detection.path.as_str()),
+        "function" => lookups.functions.get(&norm_path),
+        "type" => lookups.types.get(&norm_path),
         _ => None,
     };
     if let Some(metrics) = scope_metrics
         && let Some(line) = detection.line
     {
         let mut total_same = 0usize;
-        let mut ordinal = 0usize;
+        let mut before_line = 0usize;
         for metric in metrics {
             if qualified_name(
                 declaration_kind,
-                &detection.path,
+                &norm_path,
                 metric.line,
                 metric.name,
                 lookups.qualified_symbols,
             ) == qualified
             {
                 total_same += 1;
-                if metric.line <= line {
-                    ordinal += 1;
+                if metric.line < line {
+                    before_line += 1;
                 }
             }
         }
         if total_same > 1 {
-            return format!("{base}#{}", ordinal.max(1));
+            let same_line_seen = lookups
+                .same_line_ordinals
+                .entry((
+                    detection.kind,
+                    norm_path,
+                    declaration_kind.to_string(),
+                    qualified,
+                    line,
+                ))
+                .or_insert(0);
+            *same_line_seen += 1;
+            return format!("{base}#{}", before_line + *same_line_seen);
         }
     }
     base
@@ -164,20 +177,20 @@ struct SymbolMetric<'a> {
     loc: usize,
 }
 
-#[derive(Clone, Copy)]
 struct AnchorLookups<'a> {
     functions: &'a SymbolIndex<'a>,
     types: &'a SymbolIndex<'a>,
-    sources: &'a BTreeMap<&'a str, &'a str>,
+    sources: &'a BTreeMap<String, &'a str>,
     qualified_symbols: &'a BTreeMap<String, String>,
+    same_line_ordinals: BTreeMap<(crate::model::Rule, String, String, String, usize), usize>,
 }
 
-type SymbolIndex<'a> = BTreeMap<&'a str, Vec<SymbolMetric<'a>>>;
+type SymbolIndex<'a> = BTreeMap<String, Vec<SymbolMetric<'a>>>;
 
 fn index_symbols<'a>(
-    metrics: impl Iterator<Item = (&'a str, SymbolMetric<'a>)>,
+    metrics: impl Iterator<Item = (String, SymbolMetric<'a>)>,
 ) -> SymbolIndex<'a> {
-    let mut files = BTreeMap::<_, Vec<_>>::new();
+    let mut files = BTreeMap::<String, Vec<_>>::new();
     for (path, metric) in metrics {
         files.entry(path).or_default().push(metric);
     }
@@ -189,8 +202,9 @@ fn symbol_anchor<'a>(
     path: &str,
     line: Option<usize>,
     metrics: &[SymbolMetric<'a>],
-    lookups: AnchorLookups<'_>,
+    lookups: &AnchorLookups<'_>,
 ) -> String {
+    let norm_path = normalize_anchor_path(path);
     let selected = line.and_then(|line| {
         metrics
             .iter()
@@ -201,14 +215,13 @@ fn symbol_anchor<'a>(
     });
     let Some(selected) = selected else {
         return format!(
-            "{scope}:{}:{}",
-            normalize_anchor_path(path),
-            text_anchor(path, line, lookups.sources)
+            "{scope}:{norm_path}:{}",
+            text_anchor(&norm_path, line, lookups.sources)
         );
     };
     let qualified = qualified_name(
         scope,
-        path,
+        &norm_path,
         selected.line,
         selected.name,
         lookups.qualified_symbols,
@@ -219,21 +232,17 @@ fn symbol_anchor<'a>(
             metric.line <= selected.line
                 && qualified_name(
                     scope,
-                    path,
+                    &norm_path,
                     metric.line,
                     metric.name,
                     lookups.qualified_symbols,
                 ) == qualified
         })
         .count();
-    format!(
-        "{scope}:{}::{}#{ordinal}",
-        normalize_anchor_path(path),
-        qualified
-    )
+    format!("{scope}:{norm_path}::{qualified}#{ordinal}")
 }
 
-fn group_anchor(detection: &DetectedEvidence, lookups: AnchorLookups<'_>) -> String {
+fn group_anchor(detection: &DetectedEvidence, lookups: &AnchorLookups<'_>) -> String {
     let mut members = std::iter::once((detection.path.as_str(), detection.line))
         .chain(
             detection
@@ -252,10 +261,11 @@ fn group_anchor(detection: &DetectedEvidence, lookups: AnchorLookups<'_>) -> Str
     )
 }
 
-fn location_anchor(path: &str, line: Option<usize>, lookups: AnchorLookups<'_>) -> String {
+fn location_anchor(path: &str, line: Option<usize>, lookups: &AnchorLookups<'_>) -> String {
+    let norm_path = normalize_anchor_path(path);
     let functions = lookups
         .functions
-        .get(path)
+        .get(&norm_path)
         .map(Vec::as_slice)
         .unwrap_or_default();
     if line.is_some_and(|line| {
@@ -263,11 +273,11 @@ fn location_anchor(path: &str, line: Option<usize>, lookups: AnchorLookups<'_>) 
             .iter()
             .any(|metric| metric.line <= line && line < metric.line + metric.loc.max(1))
     }) {
-        return symbol_anchor("function", path, line, functions, lookups);
+        return symbol_anchor("function", &norm_path, line, functions, lookups);
     }
     let types = lookups
         .types
-        .get(path)
+        .get(&norm_path)
         .map(Vec::as_slice)
         .unwrap_or_default();
     if line.is_some_and(|line| {
@@ -275,20 +285,21 @@ fn location_anchor(path: &str, line: Option<usize>, lookups: AnchorLookups<'_>) 
             .iter()
             .any(|metric| metric.line <= line && line < metric.line + metric.loc.max(1))
     }) {
-        return symbol_anchor("type", path, line, types, lookups);
+        return symbol_anchor("type", &norm_path, line, types, lookups);
     }
-    text_anchor(path, line, lookups.sources)
+    text_anchor(&norm_path, line, lookups.sources)
 }
 
-fn text_anchor(path: &str, line: Option<usize>, sources: &BTreeMap<&str, &str>) -> String {
-    let Some(source) = sources.get(path) else {
-        return format!("text:{}:unavailable", normalize_anchor_path(path));
+fn text_anchor(path: &str, line: Option<usize>, sources: &BTreeMap<String, &str>) -> String {
+    let norm_path = normalize_anchor_path(path);
+    let Some(source) = sources.get(&norm_path) else {
+        return format!("text:{norm_path}:unavailable");
     };
     let line_index = line.unwrap_or(1).saturating_sub(1);
     let normalized_lines = source
         .lines()
         .take(line_index + 1)
-        .map(normalize_text)
+        .map(normalize_whitespace)
         .collect::<Vec<_>>();
     let content = normalized_lines
         .get(line_index)
@@ -300,15 +311,11 @@ fn text_anchor(path: &str, line: Option<usize>, sources: &BTreeMap<&str, &str>) 
         .take(line_index + 1)
         .filter(|candidate| **candidate == content)
         .count();
-    format!("text:{}:{content}#{ordinal}", normalize_anchor_path(path))
+    format!("text:{norm_path}:{content}#{ordinal}")
 }
 
-fn normalize_text(text: &str) -> String {
+fn normalize_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn normalize_symbol(symbol: &str) -> String {
-    symbol.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn qualified_name(
@@ -321,7 +328,7 @@ fn qualified_name(
     qualified_symbols
         .get(&symbol_key(scope, path, line, name))
         .cloned()
-        .unwrap_or_else(|| normalize_symbol(name))
+        .unwrap_or_else(|| normalize_whitespace(name))
 }
 
 fn qualified_symbol_index(
@@ -357,18 +364,33 @@ fn collect_qualified_symbols(
         let mut segments = Vec::new();
         let mut parent = node.parent();
         while let Some(container) = parent {
-            if is_symbol_container(container.kind())
-                && let Some(segment) = container
+            if is_symbol_container(container.kind()) {
+                if container.kind() == "impl_item"
+                    && let Some(ty) = container
+                        .child_by_field_name("type")
+                        .and_then(|node| node.utf8_text(source.as_bytes()).ok())
+                {
+                    let ty = normalize_whitespace(ty);
+                    if let Some(tr) = container
+                        .child_by_field_name("trait")
+                        .and_then(|node| node.utf8_text(source.as_bytes()).ok())
+                    {
+                        segments.push(format!("{}::{ty}", normalize_whitespace(tr)));
+                    } else {
+                        segments.push(ty);
+                    }
+                } else if let Some(segment) = container
                     .child_by_field_name("name")
                     .or_else(|| container.child_by_field_name("type"))
                     .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-            {
-                segments.push(normalize_symbol(segment));
+                {
+                    segments.push(normalize_whitespace(segment));
+                }
             }
             parent = container.parent();
         }
         segments.reverse();
-        segments.push(normalize_symbol(name));
+        segments.push(normalize_whitespace(name));
         index.insert(
             symbol_key(scope, path, node.start_position().row + 1, name),
             segments.join("::"),
@@ -423,7 +445,7 @@ fn symbol_key(scope: &str, path: &str, line: usize, name: &str) -> String {
     format!(
         "{scope}\0{}\0{line}\0{}",
         normalize_anchor_path(path),
-        normalize_symbol(name)
+        normalize_whitespace(name)
     )
 }
 

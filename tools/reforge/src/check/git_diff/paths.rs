@@ -12,7 +12,15 @@ pub(crate) fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub(crate) fn resolve_best_effort(path: &Path) -> PathBuf {
-    let lexical = lexical_normalize(&reforge_engine::api::strip_verbatim_prefix(path));
+    let stripped = reforge_engine::api::strip_verbatim_prefix(path);
+    let anchored = if stripped.is_absolute() {
+        stripped
+    } else {
+        std::env::current_dir()
+            .map(|cwd| reforge_engine::api::strip_verbatim_prefix(&cwd).join(&stripped))
+            .unwrap_or(stripped)
+    };
+    let lexical = lexical_normalize(&anchored);
     if let Ok(canonical) = canonicalize_clean(&lexical) {
         return canonical;
     }
@@ -325,6 +333,8 @@ pub(super) fn run_git_with_paths(git_root: &Path, args: &[&str], paths: &[&str])
     command
         .arg("-c")
         .arg("core.quotepath=false")
+        .arg("-c")
+        .arg("diff.external=")
         .arg("-c")
         .arg("diff.noprefix=false")
         .arg("-c")

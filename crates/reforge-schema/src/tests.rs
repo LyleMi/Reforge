@@ -450,10 +450,25 @@ fn group_subject_is_path_and_symbol_stable() {
 
 #[test]
 fn evidence_id_ignores_prose_and_measurements() {
-    assert_eq!(
-        evidence_id("reforge.codebase.similar", "same-anchor"),
-        evidence_id("reforge.codebase.similar", "same-anchor")
+    let mut first = Evidence::new(
+        "reforge.codebase.long_function",
+        "same-anchor",
+        "first prose message",
     );
+    first.measurements.push(Measurement {
+        name: "function.loc".into(),
+        value: 100.0,
+        threshold: Some(80.0),
+        comparison: Some(ThresholdComparison::Gt),
+        unit: "lines".into(),
+    });
+    let second = Evidence::new(
+        "reforge.codebase.long_function",
+        "same-anchor",
+        "completely different prose",
+    );
+    assert_eq!(first.id, second.id);
+    assert_ne!(first.message, second.message);
 }
 
 #[path = "tests/contract_tests.rs"]

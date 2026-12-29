@@ -4,7 +4,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
-use crate::execution::{ChurnMode, EffectiveConfig};
+use crate::execution::{
+    ChurnMode, DEFAULT_CHURN_MAX_COMMIT_LINES, DEFAULT_CHURN_WINDOW_DAYS, EffectiveConfig,
+};
 use crate::model::{ChurnFileMetric, ChurnSummary, RawMetrics};
 
 use crate::pathing::{display_path, relative_path};
@@ -14,13 +16,11 @@ pub(super) fn collect_churn_metrics(
     args: &EffectiveConfig,
     raw_metrics: &mut RawMetrics,
 ) -> Result<ChurnSummary> {
-    let mode = args.churn.expect("effective args should set churn mode");
-    let window_days = args
-        .churn_window_days
-        .expect("effective args should set churn window");
+    let mode = args.churn.unwrap_or(ChurnMode::Auto);
+    let window_days = args.churn_window_days.unwrap_or(DEFAULT_CHURN_WINDOW_DAYS);
     let max_commit_lines = args
         .churn_max_commit_lines
-        .expect("effective args should set churn max commit lines");
+        .unwrap_or(DEFAULT_CHURN_MAX_COMMIT_LINES);
 
     if mode == ChurnMode::Off {
         return Ok(ChurnSummary {
@@ -33,7 +33,7 @@ pub(super) fn collect_churn_metrics(
         });
     }
 
-    match collect_git_churn(root, window_days, max_commit_lines) {
+    match collect_git_churn(root, window_days, max_commit_lines, args.reproducible) {
         Ok(churn_by_path) => {
             for file_metric in &mut raw_metrics.files {
                 if let Some(churn) = churn_by_path.get(&file_metric.path) {
@@ -66,6 +66,7 @@ fn collect_git_churn(
     root: &Path,
     window_days: usize,
     max_commit_lines: usize,
+    reproducible: bool,
 ) -> Result<BTreeMap<String, ChurnFileMetric>> {
     let command_root = if root.is_file() {
         root.parent().unwrap_or(root)
@@ -85,16 +86,31 @@ fn collect_git_churn(
     let git_root_text = String::from_utf8_lossy(&git_root_output.stdout);
     let raw_git_root = PathBuf::from(git_root_text.trim());
     let git_root = std::fs::canonicalize(&raw_git_root).unwrap_or(raw_git_root);
+
+    let head_check = Command::new("git")
+        .arg("-C")
+        .arg(&git_root)
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .output()
+        .context("failed to inspect git HEAD")?;
+    if !head_check.status.success() {
+        return Ok(BTreeMap::new());
+    }
+
     let scan_relative = relative_to_git_root(root, &git_root);
-    let since = format!("{window_days} days ago");
+    let since_arg = compute_since_arg(&git_root, window_days, reproducible);
     let mut command = Command::new("git");
-    command.arg("-C").arg(&git_root).args([
-        "log",
-        "--no-merges",
-        &format!("--since={since}"),
-        "--numstat",
-        "--format=commit:%H%x09%an",
-    ]);
+    command
+        .args(["-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(&git_root)
+        .args([
+            "log",
+            "--no-merges",
+            &since_arg,
+            "--numstat",
+            "--format=commit:%H%x09%an",
+        ]);
     if !scan_relative.is_empty() {
         command.arg("--").arg(&scan_relative);
     }
@@ -117,6 +133,23 @@ fn collect_git_churn(
             )
         })
         .collect())
+}
+
+fn compute_since_arg(git_root: &Path, window_days: usize, reproducible: bool) -> String {
+    if reproducible
+        && let Ok(out) = Command::new("git")
+            .arg("-C")
+            .arg(git_root)
+            .args(["show", "-s", "--format=%ct", "HEAD"])
+            .output()
+        && out.status.success()
+        && let Ok(head_epoch) = String::from_utf8_lossy(&out.stdout).trim().parse::<i64>()
+    {
+        let window_secs = (window_days as i64).saturating_mul(86_400);
+        let since_epoch = head_epoch.saturating_sub(window_secs).max(0);
+        return format!("--since=@{since_epoch}");
+    }
+    format!("--since={window_days} days ago")
 }
 
 #[derive(Debug, Clone)]
@@ -220,18 +253,10 @@ fn flush_pending_commit(
 }
 
 fn normalize_git_numstat_path(path: &str) -> String {
-    let resolved = if let Some(open) = path.find('{')
-        && let Some(rel_close) = path[open + 1..].find('}')
-    {
-        let close = open + 1 + rel_close;
-        let inside = &path[open + 1..close];
-        if let Some((_, new_part)) = inside.split_once(" => ") {
-            let prefix = &path[..open];
-            let suffix = &path[close + 1..];
-            collapse_slashes(&format!("{prefix}{new_part}{suffix}"))
-        } else {
-            path.to_string()
-        }
+    let resolved = if let Some((open, close, new_part)) = find_brace_rename(path) {
+        let prefix = &path[..open];
+        let suffix = &path[close + 1..];
+        collapse_slashes(&format!("{prefix}{new_part}{suffix}"))
     } else if let Some((_, new_path)) = path.rsplit_once(" => ") {
         new_path.to_string()
     } else {
@@ -241,6 +266,21 @@ fn normalize_git_numstat_path(path: &str) -> String {
         .replace('\\', "/")
         .trim_start_matches('/')
         .to_string()
+}
+
+fn find_brace_rename(path: &str) -> Option<(usize, usize, &str)> {
+    let mut search_from = 0;
+    while let Some(rel_open) = path[search_from..].find('{') {
+        let open = search_from + rel_open;
+        let rel_close = path[open + 1..].find('}')?;
+        let close = open + 1 + rel_close;
+        let inside = &path[open + 1..close];
+        if let Some((_, new_part)) = inside.split_once(" => ") {
+            return Some((open, close, new_part));
+        }
+        search_from = close + 1;
+    }
+    None
 }
 
 fn collapse_slashes(path: &str) -> String {
@@ -333,13 +373,13 @@ mod tests {
         git(&repo, &["commit", "-q", "-m", "other change"]);
 
         let tools_root = std::fs::canonicalize(repo.join("tools")).unwrap();
-        let churn = collect_git_churn(&tools_root, 30, 5000).unwrap();
+        let churn = collect_git_churn(&tools_root, 30, 5000, false).unwrap();
 
         assert_eq!(churn.get("a.py").map(|m| m.commits_touched), Some(1));
         assert_eq!(churn.len(), 1);
 
         let single_file_root = tools_root.join("a.py");
-        let single_churn = collect_git_churn(&single_file_root, 30, 5000).unwrap();
+        let single_churn = collect_git_churn(&single_file_root, 30, 5000, false).unwrap();
         assert_eq!(single_churn.get("a.py").map(|m| m.commits_touched), Some(1));
         assert_eq!(single_churn.len(), 1);
 
@@ -351,6 +391,10 @@ mod tests {
         assert_eq!(
             normalize_git_numstat_path("src/{old => new}/lib.rs"),
             "src/new/lib.rs"
+        );
+        assert_eq!(
+            normalize_git_numstat_path("src/{id}/{old => new}.ts"),
+            "src/{id}/new.ts"
         );
         assert_eq!(
             normalize_git_numstat_path("src/{ => sub}/lib.rs"),

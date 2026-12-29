@@ -78,7 +78,7 @@ pub fn collect_assertions(path: &Path, source: &str) -> Vec<AssertionHit> {
 /// Extract assertions from a partial diff hunk snippet (dedenting Python blocks and
 /// wrapping bare statements for languages that disallow top-level statements).
 pub fn collect_snippet_assertions(path: &Path, snippet: &str) -> Vec<AssertionHit> {
-    let Some(adapter) = crate::lang::adapter_for_path(path) else {
+    let Some(adapter) = crate::lang::adapter_for_source(path, snippet) else {
         return Vec::new();
     };
     let prepared = if adapter.family == LanguageFamily::Python {

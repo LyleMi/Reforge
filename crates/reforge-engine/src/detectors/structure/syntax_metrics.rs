@@ -66,7 +66,7 @@ fn count_type_members(node: Node<'_>, spec: &LanguageSpec) -> usize {
 
 pub(super) fn complexity(node: Node<'_>, traversal: StructureTraversal<'_>) -> usize {
     let mut score = 1;
-    add_complexity(node, traversal, traversal.family.spec(), &mut score);
+    add_complexity(node, traversal, traversal.family.spec(), &mut score, true);
     score
 }
 
@@ -75,25 +75,50 @@ fn add_complexity(
     traversal: StructureTraversal<'_>,
     spec: &LanguageSpec,
     score: &mut usize,
+    is_root: bool,
 ) {
+    if !is_root && is_nested_callable_boundary(node, spec) {
+        return;
+    }
     if is_decision_node(node, traversal.source, spec) {
         *score += 1;
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        add_complexity(child, traversal, spec, score);
+        add_complexity(child, traversal, spec, score, false);
     }
 }
 
-pub(super) fn max_nesting_depth(node: Node<'_>, current_depth: usize) -> usize {
+pub(super) fn max_nesting_depth(
+    node: Node<'_>,
+    current_depth: usize,
+    traversal: StructureTraversal<'_>,
+) -> usize {
+    max_nesting_depth_inner(node, current_depth, traversal.family.spec(), true)
+}
+
+fn max_nesting_depth_inner(
+    node: Node<'_>,
+    current_depth: usize,
+    spec: &LanguageSpec,
+    is_root: bool,
+) -> usize {
+    if !is_root && is_nested_callable_boundary(node, spec) {
+        return current_depth;
+    }
     let next_depth = current_depth + usize::from(is_nesting_node(node));
     let mut max_depth = next_depth;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        max_depth = max_depth.max(max_nesting_depth(child, next_depth));
+        max_depth = max_depth.max(max_nesting_depth_inner(child, next_depth, spec, false));
     }
     max_depth
+}
+
+fn is_nested_callable_boundary(node: Node<'_>, spec: &LanguageSpec) -> bool {
+    let kind = node.kind();
+    spec.callable_kinds.contains(&kind) || matches!(kind, "closure_expression" | "lambda")
 }
 
 fn is_decision_node(node: Node<'_>, source: &str, spec: &LanguageSpec) -> bool {

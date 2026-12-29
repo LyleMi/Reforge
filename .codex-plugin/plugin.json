@@ -14,7 +14,7 @@
   "interface": {
     "displayName": "Reforge",
     "shortDescription": "Structural drift, architecture contracts, and diff checks",
-    "longDescription": "Run Reforge check, map, comments, hook, summary, and Codebase analysis to inspect schema 28 Issues, Evidence, architecture contracts, anti-gaming guards, and coverage limitations.",
+    "longDescription": "Run Reforge check, hook, summary, and Codebase analysis to inspect schema 28 Issues, Evidence, architecture contracts, anti-gaming guards, and coverage limitations.",
     "developerName": "Reforge contributors",
     "category": "Developer Tools",
     "capabilities": ["Read"],

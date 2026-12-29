@@ -18,8 +18,9 @@ impl IgnorePolicy {
         } else {
             root
         };
-        for parent in directory.ancestors() {
-            policy.observe_directory(parent, git_ignore)?;
+        policy.observe_directory(directory, git_ignore)?;
+        for parent in directory.ancestors().skip(1) {
+            policy.observe_ancestor_directory(parent, git_ignore)?;
         }
         if git_ignore {
             policy.observe_git_excludes(directory)?;
@@ -28,9 +29,17 @@ impl IgnorePolicy {
     }
 
     pub(super) fn observe_directory(&mut self, directory: &Path, git_ignore: bool) -> Result<()> {
-        self.observe_file(directory.join(".ignore"))?;
+        self.observe_file(directory.join(".ignore"), false)?;
         if git_ignore {
-            self.observe_file(directory.join(".gitignore"))?;
+            self.observe_file(directory.join(".gitignore"), false)?;
+        }
+        Ok(())
+    }
+
+    fn observe_ancestor_directory(&mut self, directory: &Path, git_ignore: bool) -> Result<()> {
+        self.observe_file(directory.join(".ignore"), true)?;
+        if git_ignore {
+            self.observe_file(directory.join(".gitignore"), true)?;
         }
         Ok(())
     }
@@ -41,31 +50,34 @@ impl IgnorePolicy {
         if in_git_repo
             && let Some(path) = git_path(&directory, &["rev-parse", "--git-path", "info/exclude"])
         {
-            self.observe_file(path)?;
+            self.observe_file(path, true)?;
         }
         if let Some(path) = git_path(
             &directory,
             &["config", "--path", "--get", "core.excludesFile"],
         ) {
-            self.observe_file(path)?;
+            self.observe_file(path, true)?;
         } else if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".config"))
+            })
         {
-            self.observe_file(config.join("git/ignore"))?;
+            self.observe_file(config.join("git/ignore"), true)?;
         }
         Ok(())
     }
 
-    fn observe_file(&mut self, path: PathBuf) -> Result<()> {
-        if self.files.contains_key(&path) {
+    fn observe_file(&mut self, path: PathBuf, allow_permission_denied: bool) -> Result<()> {
+        if self.files.contains_key(&path) || path.is_dir() {
             return Ok(());
         }
         match fs::read(&path) {
             Ok(contents) => {
                 self.files.insert(path, Sha256::digest(contents).to_vec());
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if is_ignorable_policy_error(error.kind(), allow_permission_denied) => {}
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!("failed to fingerprint ignore policy {}", path.display())
@@ -94,7 +106,7 @@ impl IgnorePolicy {
 
 fn stable_policy_path(root: &Path, path: &Path) -> String {
     if let Ok(relative) = path.strip_prefix(root) {
-        return format!("root/{}", relative.to_string_lossy());
+        return format!("root/{}", crate::pathing::display_path(relative));
     }
     if let Some(parent) = path.parent()
         && let Ok(relative_root) = root.strip_prefix(parent)
@@ -109,6 +121,13 @@ fn stable_policy_path(root: &Path, path: &Path) -> String {
         "external/{}",
         path.file_name().unwrap_or_default().to_string_lossy()
     )
+}
+
+fn is_ignorable_policy_error(kind: std::io::ErrorKind, allow_permission_denied: bool) -> bool {
+    matches!(
+        kind,
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::IsADirectory
+    ) || (allow_permission_denied && kind == std::io::ErrorKind::PermissionDenied)
 }
 
 fn git_path(directory: &Path, args: &[&str]) -> Option<PathBuf> {
@@ -154,6 +173,13 @@ mod tests {
         assert_eq!(
             policy("first").digest(Path::new("/first/project")),
             policy("second").digest(Path::new("/second/project"))
+        );
+        assert_eq!(
+            stable_policy_path(
+                Path::new(r"C:\repo"),
+                Path::new(r"C:\repo\crates\a\.gitignore")
+            ),
+            "root/crates/a/.gitignore"
         );
     }
 }

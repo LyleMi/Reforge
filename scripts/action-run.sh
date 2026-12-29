@@ -6,10 +6,6 @@ set -euo pipefail
 # expression/shell injection.
 
 ACTION_SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd -P)"
-ANALYSIS_CODEBASE="codebase"
-FLAG_REPRODUCIBLE="--reproducible"
-FLAG_ANALYSIS="--analysis"
-GIT_REV_PARSE="rev-parse"
 
 die() { printf '::error::%s\n' "$*" >&2; exit 1; }
 warn() { printf '::warning::%s\n' "$*" >&2; }
@@ -103,10 +99,10 @@ target_path="${INPUT_PATH:-.}"
 config_path="$(trim "${INPUT_CONFIG:-}")"
 diff_range="$(trim "${INPUT_DIFF:-}")"
 
-analysis_raw="$(to_lower "$(trim "${INPUT_ANALYSIS:-$ANALYSIS_CODEBASE}")")"
-[ -n "$analysis_raw" ] || analysis_raw="$ANALYSIS_CODEBASE"
+analysis_raw="$(to_lower "$(trim "${INPUT_ANALYSIS:-codebase}")")"
+[ -n "$analysis_raw" ] || analysis_raw="codebase"
 case "$analysis_raw" in
-    "$ANALYSIS_CODEBASE") ;;
+    codebase) ;;
     *) die "Unsupported analysis '$analysis_raw' (expected 'codebase')" ;;
 esac
 
@@ -140,10 +136,8 @@ release_base_url="$(trim "${INPUT_RELEASE_BASE_URL:-}")"
 release_base_url="${release_base_url%/}"
 [ -z "$extra_args_raw" ] || split_extra_args "$extra_args_raw"
 
-FLAG_OUTPUT_FILE="--output-file"
-
 validate_check_extra_args() {
-    if extra_args_has_flag "--output" || extra_args_has_flag "$FLAG_OUTPUT_FILE"; then
+    if extra_args_has_flag "--output" || extra_args_has_flag "--output-file"; then
         die "Do not pass '--output' or '--output-file' in extra-args in check mode; use the 'json-file' input instead"
     fi
     if [ -n "$diff_range" ] && (extra_args_has_flag "--diff" || extra_args_has_flag "--staged" || extra_args_has_flag "--files"); then
@@ -167,7 +161,7 @@ validate_analyze_extra_args() {
 }
 
 validate_extra_args_collisions() {
-    if extra_args_has_flag "$FLAG_ANALYSIS"; then
+    if extra_args_has_flag "--analysis"; then
         die "Use the 'analysis' input instead of passing '--analysis' in extra-args"
     fi
     if [ -n "$config_path" ] && extra_args_has_flag "--config"; then
@@ -265,7 +259,7 @@ resolve_git_worktree_dir() {
     local git_dir="$target_path"
     [ -f "$git_dir" ] && git_dir="$(dirname "$git_dir")"
     command -v git >/dev/null 2>&1 && [ -d "$git_dir" ] || return 1
-    git -C "$git_dir" "$GIT_REV_PARSE" --show-toplevel >/dev/null 2>&1 || return 1
+    git -C "$git_dir" rev-parse --show-toplevel >/dev/null 2>&1 || return 1
     printf '%s' "$git_dir"
 }
 
@@ -292,7 +286,7 @@ resolve_check_diff_strategy() {
         die "Pull request base SHA is unavailable. Configure actions/checkout with 'fetch-depth: 0' and pass an explicit 'diff' input if event metadata is omitted."
     fi
 
-    if ! git -C "$git_dir" "$GIT_REV_PARSE" --verify -q HEAD >/dev/null 2>&1 \
+    if ! git -C "$git_dir" rev-parse --verify -q HEAD >/dev/null 2>&1 \
         && ! git -C "$git_dir" diff --cached --quiet 2>/dev/null; then
         resolved_staged=1
         info "No HEAD commit found; falling back to --staged scope."
@@ -307,14 +301,14 @@ emitted_sarif=""
 
 append_analysis_flags() {
     case "$analysis_raw" in
-        "$ANALYSIS_CODEBASE") cmd_args+=("$FLAG_ANALYSIS" "$ANALYSIS_CODEBASE") ;;
+        codebase) cmd_args+=("--analysis" "codebase") ;;
     esac
 }
 
 run_check_mode() {
     resolve_check_diff_strategy
     cmd_args=("$reforge_bin" "check" "$target_path")
-    extra_args_has_flag "$FLAG_REPRODUCIBLE" || cmd_args+=("$FLAG_REPRODUCIBLE")
+    extra_args_has_flag "--reproducible" || cmd_args+=("--reproducible")
     [ -z "$config_path" ] || cmd_args+=("--config" "$config_path")
     if [ -n "$resolved_diff" ]; then
         cmd_args+=("--diff" "$resolved_diff")
@@ -326,7 +320,7 @@ run_check_mode() {
     if is_enabled "$allow_config_changes" && ! extra_args_has_flag "--allow-config-changes"; then
         cmd_args+=("--allow-config-changes")
     fi
-    cmd_args+=("--output" "json" "$FLAG_OUTPUT_FILE" "$json_file")
+    cmd_args+=("--output" "json" "--output-file" "$json_file")
     for extra in ${EXTRA_ARGS_ARR[@]+"${EXTRA_ARGS_ARR[@]}"}; do cmd_args+=("$extra"); done
 
     info "Running: reforge check ${target_path} (analysis=${analysis_raw})"
@@ -358,15 +352,15 @@ verify_analyze_sidecar() {
 
 run_analyze_mode() {
     cmd_args=("$reforge_bin" "analyze" "$target_path")
-    extra_args_has_flag "$FLAG_REPRODUCIBLE" || cmd_args+=("$FLAG_REPRODUCIBLE")
+    extra_args_has_flag "--reproducible" || cmd_args+=("--reproducible")
     [ -z "$config_path" ] || cmd_args+=("--config" "$config_path")
     append_analysis_flags
     [ -z "$baseline_path" ] || cmd_args+=("--baseline" "$baseline_path")
 
-    if extra_args_has_flag "--output" || extra_args_has_flag "$FLAG_OUTPUT_FILE"; then
+    if extra_args_has_flag "--output" || extra_args_has_flag "--output-file"; then
         cmd_args+=("--json-output" "$json_file")
     else
-        cmd_args+=("--output" "json" "$FLAG_OUTPUT_FILE" "$json_file")
+        cmd_args+=("--output" "json" "--output-file" "$json_file")
     fi
 
     append_analyze_sidecar_flag "$sarif_file" "--sarif-output"
@@ -402,7 +396,7 @@ if [ -s "$json_file" ]; then
         "$reforge_bin" "summary"
         "--input" "$json_file"
         "--mode" "$action_mode"
-        "$FLAG_OUTPUT_FILE" "$summary_md_file"
+        "--output-file" "$summary_md_file"
         "--findings-count-file" "$meta_file"
         "--exit-code" "$raw_exit_code"
         "--analysis" "$analysis_raw"

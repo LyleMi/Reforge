@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineState, Issue, REPORT_SCHEMA_VERSION,
-    ReportProvenance, comparison_entry, coverage_is_downgraded, validate_baseline_comparison,
-    validate_coverage, validate_issues, validate_namespace, validate_provenance,
-    validate_rule_provenance, validate_suppression,
+    ReportProvenance, check_schema_version, comparison_entry, coverage_is_downgraded,
+    validate_baseline_comparison, validate_coverage, validate_issues, validate_namespace,
+    validate_provenance, validate_suppression,
 };
 #[cfg(test)]
 use crate::{AnalysisProvenance, RuleProvenance, stable_id};
@@ -114,18 +114,7 @@ impl Report {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.schema_version < REPORT_SCHEMA_VERSION {
-            bail!(
-                "older Reforge report schema {} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; regenerate the report with this version of Reforge",
-                self.schema_version
-            );
-        }
-        if self.schema_version > REPORT_SCHEMA_VERSION {
-            bail!(
-                "newer Reforge report schema {} is unsupported; expected schema {REPORT_SCHEMA_VERSION}; upgrade Reforge to read this report",
-                self.schema_version
-            );
-        }
+        check_schema_version(u64::from(self.schema_version))?;
         validate_namespace("producer name", &self.producer.name)?;
         validate_provenance(&self.provenance, &self.coverage)?;
         validate_suppression(&self.suppression)?;
@@ -134,13 +123,6 @@ impl Report {
         }
         validate_coverage(&self.coverage)?;
         validate_issues(&self.issues, &self.coverage)?;
-        for rule in self
-            .issues
-            .iter()
-            .flat_map(|issue| issue.evidence.iter().map(|evidence| evidence.rule.as_str()))
-        {
-            validate_rule_provenance(&self.provenance, rule)?;
-        }
         validate_baseline_comparison(&self.baseline_comparison, &self.issues)?;
         if self.summary != ReportSummary::from_contents(&self.coverage, &self.issues) {
             bail!("report summary does not match coverage and issue contents");
@@ -191,22 +173,22 @@ impl Report {
             .collect::<BTreeMap<_, _>>();
         let mut issues = BTreeMap::new();
         for after in &self.issues {
-            let state = match previous.remove(after.id.as_str()) {
+            let (previous_issue, state) = match previous.remove(after.id.as_str()) {
                 Some(before) if after.content_fingerprint == before.content_fingerprint => {
-                    BaselineState::Unchanged
+                    (Some(before), BaselineState::Unchanged)
                 }
-                Some(_) => BaselineState::Updated,
-                None => BaselineState::New,
+                Some(before) => (Some(before), BaselineState::Updated),
+                None => (None, BaselineState::New),
             };
             issues.insert(
                 after.id.clone(),
-                comparison_entry(self, baseline, after, state),
+                comparison_entry(self, baseline, after, previous_issue, state),
             );
         }
         for (id, before) in previous {
             issues.insert(
                 id.to_owned(),
-                comparison_entry(self, baseline, before, BaselineState::Absent),
+                comparison_entry(self, baseline, before, None, BaselineState::Absent),
             );
         }
         Ok(BaselineComparison { issues })

@@ -283,3 +283,135 @@ class Worker {
         );
     }
 }
+
+#[test]
+fn unicode_comments_typed_python_wrappers_mut_refs_and_method_imports_behave_accurately() {
+    let root = Path::new(".");
+    let py_src = SourceFile::new(
+        "src/service.py",
+        r#"
+def _typed_forward(user_id: int, limit: int) -> int:
+    return compute_real(user_id, limit)
+
+def entry(user_id: int, limit: int) -> int:
+    return _typed_forward(user_id, limit)
+
+def golf_call(x: int) -> int: return compute_something_very_long_with_parens(x, 1, 2, 3, 4)
+
+def swallow_cjk():
+    try:
+        do_work()
+    except Exception:
+        # 兼容外部接口返回空结果时的降级处理
+        return None
+"#,
+    );
+    let rs_src = SourceFile::new(
+        "src/lib.rs",
+        r#"
+// 第三方回调接口要求必须保留此未使用的字段定义
+#[allow(dead_code)]
+fn cjk_reasoned() {}
+
+fn forward_mut(buf: &mut Vec<u8>) {
+    write_real(buf);
+}
+
+pub fn call_mut(buf: &mut Vec<u8>, validator: &Validator) {
+    forward_mut(buf);
+    validator.require("schema");
+    // 尽力清理临时缓存，忽略失败
+    let _ = flush_cache();
+}
+"#,
+    );
+    let ts_src = SourceFile::new(
+        "src/rules.ts",
+        r#"
+// eslint-disable-next-line eqeqeq
+export const ok = a == b;
+"#,
+    );
+    let sources = vec![py_src, rs_src, ts_src];
+    let parsed = crate::index::parse_source_files(&sources).unwrap();
+    let facts = extract_workspace_facts(root, &parsed, &sources);
+
+    assert!(
+        facts.gaming.iter().any(|g| g.path == "src/service.py"
+            && g.kind == gaming::GamingKind::TrivialWrapper
+            && g.symbol.as_deref() == Some("_typed_forward")),
+        "typed Python wrapper must be detected: {:#?}",
+        facts.gaming
+    );
+    assert!(
+        facts.gaming.iter().any(|g| g.path == "src/service.py"
+            && g.kind == gaming::GamingKind::LineGolf),
+        "single-line Python function with parens in body must be detected: {:#?}",
+        facts.gaming
+    );
+    assert!(
+        facts.gaming.iter().all(|g| !(g.path == "src/service.py"
+            && g.kind == gaming::GamingKind::SilentSwallow)),
+        "CJK substantive comment must excuse Python except: {:#?}",
+        facts.gaming
+    );
+    assert!(
+        facts.gaming.iter().any(|g| g.path == "src/lib.rs"
+            && g.kind == gaming::GamingKind::TrivialWrapper
+            && g.symbol.as_deref() == Some("forward_mut")),
+        "Rust &mut forwarding wrapper must be detected: {:#?}",
+        facts.gaming
+    );
+    assert!(
+        facts.gaming.iter().all(|g| !(g.path == "src/lib.rs"
+            && matches!(
+                g.kind,
+                gaming::GamingKind::UnreasonedWaiver | gaming::GamingKind::SilentSwallow
+            ))),
+        "CJK rationale comments (preceding & waiver) must be accepted: {:#?}",
+        facts.gaming
+    );
+    assert!(
+        facts.gaming.iter().all(|g| g.path != "src/rules.ts"),
+        "single-word ESLint core rule eqeqeq must be accepted: {:#?}",
+        facts.gaming
+    );
+    assert!(
+        facts.layer_facts["src/lib.rs"].imports.is_empty(),
+        "Rust method call validator.require(...) must not be treated as an import: {:#?}",
+        facts.layer_facts["src/lib.rs"].imports
+    );
+}
+
+#[test]
+fn detects_ts_single_line_functions_with_return_types_and_accepts_generic_rust_drop() {
+    let sources = vec![
+        SourceFile::new(
+            "src/golf.ts",
+            concat!(
+                "export function calculate(value: number): number { const next = value + 1; return next * 2; }\n",
+                "export function wrap(x: number): { a: number; b: string } { const a = x + 1; return { a, b: \"ok\" }; }\n",
+                "export function sig(x: number): { a: number; b: string };\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/drop_ok.rs",
+            "pub fn release(f: std::fs::File) {\n    let _ = std::mem::drop::<std::fs::File>(f);\n}\n",
+        ),
+    ];
+    let parsed = crate::index::parse_source_files(&sources).unwrap();
+    let facts = extract_workspace_facts(Path::new("."), &parsed, &sources);
+
+    let golf_lines: Vec<usize> = facts
+        .gaming
+        .iter()
+        .filter(|g| g.path == "src/golf.ts" && g.kind == gaming::GamingKind::LineGolf)
+        .map(|g| g.line)
+        .collect();
+    assert_eq!(golf_lines, vec![1, 2], "{:#?}", facts.gaming);
+    assert!(
+        facts.gaming.iter().all(|g| g.path != "src/drop_ok.rs"),
+        "generic std::mem::drop::<std::fs::File> must not trigger SilentSwallow: {:#?}",
+        facts.gaming
+    );
+}

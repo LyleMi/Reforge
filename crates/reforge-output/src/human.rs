@@ -184,21 +184,27 @@ fn write_human_suppressions(writer: &mut impl Write, report: &Report) -> Result<
 fn format_measurement(measurement: &reforge_schema::Measurement) -> String {
     let value = format_number(measurement.value);
     match measurement.threshold {
-        Some(threshold) => format!(
-            "{}={value} {} (threshold: {})",
-            measurement.name,
-            measurement.unit,
-            format_number(threshold)
-        ),
+        Some(threshold) => {
+            let formatted = format_number(threshold);
+            let limit = match measurement.comparison {
+                Some(reforge_schema::ThresholdComparison::Lt) => format!("< {formatted}"),
+                _ => formatted,
+            };
+            format!(
+                "{}={value} {} (threshold: {limit})",
+                measurement.name, measurement.unit,
+            )
+        }
         None => format!("{}={value} {}", measurement.name, measurement.unit),
     }
 }
 
 fn format_number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e15 {
-        format!("{value:.0}")
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    if normalized.fract() == 0.0 && normalized.abs() < 1e15 {
+        format!("{normalized:.0}")
     } else {
-        format!("{value}")
+        format!("{normalized}")
     }
 }
 

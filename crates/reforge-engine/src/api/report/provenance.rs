@@ -200,7 +200,36 @@ fn normalized_codebase_config_values(args: &EffectiveConfig) -> Vec<String> {
 
 fn normalized_architecture_policy(arch: &crate::config::ArchitectureConfig) -> String {
     let mut normalized = arch.clone();
+    // Surface ratchets are evaluated only by `reforge check`, not `reforge analyze`.
+    normalized.ratchets = Default::default();
+    for layer in &mut normalized.layers {
+        layer.from.sort();
+        layer.forbid_import.sort();
+        layer.forbid_call.sort();
+        layer.exempt.sort();
+    }
     normalized.layers.sort_by(|a, b| a.name.cmp(&b.name));
+    for cap in &mut normalized.capabilities {
+        cap.owner_paths.sort();
+        cap.scope.sort();
+        cap.exempt.sort();
+        cap.forbid_imports.sort();
+        cap.forbid_calls.sort();
+        for pattern in &mut cap.forbid_ast_patterns {
+            match pattern {
+                crate::config::CapabilityAstPatternConfig::DelimiterScannerLoop {
+                    literals,
+                    ..
+                } => literals.sort(),
+                crate::config::CapabilityAstPatternConfig::LinePrefixParser {
+                    prefixes, ..
+                } => prefixes.sort(),
+                crate::config::CapabilityAstPatternConfig::UntypedKeyAccess { keys, .. } => {
+                    keys.sort()
+                }
+            }
+        }
+    }
     normalized.capabilities.sort_by(|a, b| a.name.cmp(&b.name));
     serde_json::to_string(&normalized).unwrap_or_default()
 }

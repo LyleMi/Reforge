@@ -116,12 +116,13 @@ mod tests {
         std::fs::write(root.join("main.py"), "pass\n").unwrap();
         let mut args = crate::execution::EffectiveConfig::defaults_for_path(root.clone());
         args.filters.ignore_paths = vec!["cases/**".into()];
-        let plan = super::super::collect_source_scan_plan(&root, &args).unwrap();
+        let empty_overrides = std::collections::BTreeMap::new();
+        let plan = super::super::collect_source_scan_plan(&root, &args, &empty_overrides).unwrap();
         assert_eq!(plan.source_files, vec![root.join("main.py")]);
         assert_eq!(plan.directories_scanned, 1);
         args.filters.ignore_paths = vec!["*.py".into()];
         assert!(
-            super::super::collect_source_scan_plan(&root.join("main.py"), &args)
+            super::super::collect_source_scan_plan(&root.join("main.py"), &args, &empty_overrides)
                 .unwrap()
                 .source_files
                 .is_empty()

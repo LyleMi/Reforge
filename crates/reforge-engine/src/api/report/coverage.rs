@@ -30,12 +30,8 @@ fn configured_analysis_coverage(
     config: &Config,
     analysis: Analysis,
 ) -> AnalysisCoverage {
-    let mut coverage = analysis_coverage_entry(
-        run,
-        &config.enabled,
-        analysis,
-        language_coverage(run, analysis),
-    );
+    let mut coverage =
+        analysis_coverage_entry(run, &config.enabled, analysis, language_coverage(run));
     for spec in crate::manifest::rule_registry()
         .iter()
         .filter(|spec| spec.analysis == analysis.as_str())
@@ -74,7 +70,7 @@ fn analysis_coverage_entry(
     languages: BTreeMap<String, LanguageCoverage>,
 ) -> AnalysisCoverage {
     let limitations = match analysis {
-        Analysis::Codebase => codebase_limitations(run, &languages),
+        Analysis::Codebase => codebase_limitations(run),
     };
     let status = if limitations.is_empty() {
         CoverageStatus::Observed
@@ -108,7 +104,7 @@ fn unified_rule(kind: Rule) -> String {
     kind.rule_id().to_owned()
 }
 
-fn language_coverage(run: &RunResult, analysis: Analysis) -> BTreeMap<String, LanguageCoverage> {
+fn language_coverage(run: &RunResult) -> BTreeMap<String, LanguageCoverage> {
     let mut languages = BTreeMap::<String, LanguageCoverage>::new();
     for file in &run.raw_metrics.files {
         if let Some(language) = language_for_path(&file.path) {
@@ -126,27 +122,12 @@ fn language_coverage(run: &RunResult, analysis: Analysis) -> BTreeMap<String, La
         }
     }
     for (language, coverage) in &mut languages {
-        apply_language_status(run, analysis, language, coverage);
+        apply_language_status(run, language, coverage);
     }
     languages
 }
 
-fn apply_language_status(
-    run: &RunResult,
-    analysis: Analysis,
-    language: &str,
-    coverage: &mut LanguageCoverage,
-) {
-    if analysis == Analysis::Codebase && !codebase_ast_supports(language) {
-        coverage.status = CoverageStatus::Partial;
-        coverage.limitations.push(CoverageLimitation {
-            code: "unsupported_language".into(),
-            count: coverage.files.max(1),
-            message: format!(
-                "{language} is not parsed for AST-level Codebase analysis; only file and dependency rules apply"
-            ),
-        });
-    }
+fn apply_language_status(run: &RunResult, language: &str, coverage: &mut LanguageCoverage) {
     let parse_failures = run
         .parse_failures
         .iter()
@@ -177,56 +158,18 @@ fn parse_failure(count: usize) -> CoverageLimitation {
     }
 }
 
-fn codebase_ast_supports(_language: &str) -> bool {
-    true
-}
-
 pub(super) fn language_for_path(path: &str) -> Option<&'static str> {
     crate::lang::language_name_for_path(Path::new(path))
 }
 
-fn structure_limitations(
-    run: &RunResult,
-    parse_language_supported: impl Fn(&str) -> bool,
-) -> Vec<CoverageLimitation> {
+fn codebase_limitations(run: &RunResult) -> Vec<CoverageLimitation> {
     let mut limitations = Vec::new();
     limitations.extend(crate::model::source_failure_limitations(
         run.source_failures.iter(),
     ));
-    let parse_failures = run
-        .parse_failures
-        .iter()
-        .filter(|failure| parse_language_supported(&failure.language))
-        .count();
+    let parse_failures = run.parse_failures.len();
     if parse_failures > 0 {
         limitations.push(parse_failure(parse_failures));
-    }
-    limitations
-}
-
-fn codebase_limitations(
-    run: &RunResult,
-    languages: &BTreeMap<String, LanguageCoverage>,
-) -> Vec<CoverageLimitation> {
-    let mut limitations = structure_limitations(run, codebase_ast_supports);
-    let mut unsupported_files = 0;
-    let mut unsupported_langs = Vec::new();
-    for (language, receipt) in languages {
-        if !codebase_ast_supports(language) {
-            unsupported_files += receipt.files.max(1);
-            unsupported_langs.push(language.as_str());
-        }
-    }
-    if unsupported_files > 0 {
-        limitations.push(CoverageLimitation {
-            code: "unsupported_language".into(),
-            count: unsupported_files,
-            message: format!(
-                "Codebase AST analysis does not support {} source file(s) in: {}",
-                unsupported_files,
-                unsupported_langs.join(", ")
-            ),
-        });
     }
     limitations
 }
