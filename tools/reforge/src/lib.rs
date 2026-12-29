@@ -13,11 +13,9 @@ use reforge_schema::Report;
 use serde::Serialize;
 
 mod check;
-mod comments;
 mod configuration;
 mod gate;
 mod hook;
-mod map;
 mod summary;
 use configuration::*;
 
@@ -27,7 +25,7 @@ const CONFIG_NAME: &str = "reforge.toml";
 #[command(
     name = "reforge",
     version,
-    about = "Analyze code through complementary Codebase and Dataflow analyses"
+    about = "Analyze code quality and architectural guardrails across source trees"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -38,10 +36,6 @@ struct Cli {
 enum Command {
     /// Check changed files against repository structure and emit actionable hints.
     Check(check::CheckCommand),
-    /// Export deterministic architectural truth tables (resources, routes, vocabularies, topology).
-    Map(map::MapCommand),
-    /// Pick comments or preview and apply explicitly selected comment cleanup.
-    Comments(comments::CommentsCommand),
     /// Analyze a source tree and emit one combined report.
     Analyze(AnalyzeCommand),
     /// List rules and their analysis ownership.
@@ -77,7 +71,7 @@ pub(crate) struct ScopeArgs {
 
 impl ScopeArgs {
     pub(crate) fn engine_config_from(&self, value: &toml::Value) -> Result<Config> {
-        let mut config = Config::parse_toml(&toml::to_string(value)?)?;
+        let mut config = Config::from_toml_value(value)?;
         config.apply_scope_overrides(
             self.include_hidden,
             self.include_generated,
@@ -99,19 +93,13 @@ impl ScopeArgs {
         }
         Ok(config)
     }
-
-    pub(crate) fn load_engine_config(&self) -> Result<Config> {
-        let (_, value) = load_config(self.config.as_deref(), &self.path)?;
-        validate_config(&value)?;
-        self.engine_config_from(&value)
-    }
 }
 
 #[derive(Debug, Args)]
 struct AnalyzeCommand {
     #[command(flatten)]
     scope: ScopeArgs,
-    /// Select a core analysis. Repeat to combine analyses.
+    /// Select the core analysis (`codebase`).
     #[arg(long, value_enum)]
     analysis: Vec<AnalysisArg>,
     /// Override a nested configuration key. Repeat as needed.
@@ -127,9 +115,6 @@ struct AnalyzeCommand {
     /// Write the SARIF 2.1.0 report to an additional file from the same scan.
     #[arg(long)]
     sarif_output: Option<PathBuf>,
-    /// Write the standalone HTML report to an additional file from the same scan.
-    #[arg(long)]
-    html_output: Option<PathBuf>,
     #[arg(long)]
     baseline: Option<PathBuf>,
     #[arg(long, value_enum, requires_if("new", "baseline"))]
@@ -143,9 +128,6 @@ struct AnalyzeCommand {
     /// Write Codebase raw metrics to a separate JSON sidecar.
     #[arg(long)]
     metrics_output: Option<PathBuf>,
-    /// Write the complete Dataflow IR to a separate JSON sidecar.
-    #[arg(long)]
-    flow_ir_output: Option<PathBuf>,
     /// Write every source-read and syntax failure with its path to a JSON sidecar.
     #[arg(long)]
     diagnostics_output: Option<PathBuf>,
@@ -212,14 +194,12 @@ struct ConfigShow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum AnalysisArg {
     Codebase,
-    Dataflow,
 }
 
 impl From<AnalysisArg> for Analysis {
     fn from(value: AnalysisArg) -> Self {
         match value {
             AnalysisArg::Codebase => Analysis::Codebase,
-            AnalysisArg::Dataflow => Analysis::Dataflow,
         }
     }
 }
@@ -227,7 +207,6 @@ impl From<AnalysisArg> for Analysis {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum FormatArg {
     Human,
-    Html,
     Json,
     Sarif,
 }
@@ -339,8 +318,6 @@ where
 fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
     match cli.command {
         Command::Check(command) => check::run(command),
-        Command::Map(command) => map::run(command).map_err(CliError::Runtime),
-        Command::Comments(command) => comments::run(command).map_err(CliError::Runtime),
         Command::Analyze(command) => analyze(command),
         Command::Rules(command) => rules(command).map_err(CliError::Runtime),
         Command::Init(command) => init(command).map_err(CliError::Runtime),
@@ -411,9 +388,6 @@ fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>)>
     let engine_config = command
         .scope
         .engine_config_with_analyses(&config, &command.analysis)?;
-    if command.flow_ir_output.is_some() && !engine_config.enabled().contains(&Analysis::Dataflow) {
-        bail!("--flow-ir-output requires the dataflow analysis");
-    }
     let loaded_baseline = command.baseline.as_deref().map(load_report).transpose()?;
     let mut report = run_analysis(command, engine_config)?;
     let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
@@ -424,7 +398,6 @@ fn write_sidecar_outputs(command: &AnalyzeCommand, report: &Report) -> Result<()
     for (destination, format) in [
         (command.json_output.as_deref(), OutputFormat::Json),
         (command.sarif_output.as_deref(), OutputFormat::Sarif),
-        (command.html_output.as_deref(), OutputFormat::Html),
     ] {
         if let Some(path) = destination {
             write_destination(Some(path), report, format)?;
@@ -439,7 +412,6 @@ fn run_analysis(command: &AnalyzeCommand, config: Config) -> Result<Report> {
         config,
         reproducible: command.reproducible,
         metrics_output: command.metrics_output.clone(),
-        flow_ir_output: command.flow_ir_output.clone(),
         diagnostics_output: command.diagnostics_output.clone(),
     })
 }
@@ -507,16 +479,16 @@ fn gate_failures(report: &Report, gate: Option<GateArg>) -> Result<usize> {
 
 fn rules(command: RulesCommand) -> Result<()> {
     let analyses = if command.analysis.is_empty() {
-        BTreeSet::from([Analysis::Codebase, Analysis::Dataflow])
+        BTreeSet::from([Analysis::Codebase])
     } else {
         command.analysis.iter().copied().map(Into::into).collect()
     };
     let mut entries = api::rules(&analyses);
     if command.analysis.is_empty() {
         entries.extend(check::check_local_rule_entries());
-        entries.sort_by(|left, right| left["rule"].as_str().cmp(&right["rule"].as_str()));
+        entries.sort_by(|left, right| left.rule.cmp(&right.rule));
     }
-    render_values(&entries, command.output)
+    render_rules(&entries, command.output)
 }
 
 fn init(command: InitCommand) -> Result<()> {
@@ -583,7 +555,6 @@ impl From<FormatArg> for OutputFormat {
     fn from(value: FormatArg) -> Self {
         match value {
             FormatArg::Human => Self::Human,
-            FormatArg::Html => Self::Html,
             FormatArg::Json => Self::Json,
             FormatArg::Sarif => Self::Sarif,
         }

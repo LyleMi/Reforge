@@ -43,16 +43,6 @@ fn analyze(root: &std::path::Path, analysis: Option<&str>, output: &std::path::P
     );
 }
 
-fn issue_ids(path: &std::path::Path) -> std::collections::BTreeSet<String> {
-    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    report["issues"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|issue| issue["id"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 #[test]
 fn help_exposes_the_single_analysis_vocabulary() {
     let output = binary().arg("--help").output().unwrap();
@@ -61,49 +51,11 @@ fn help_exposes_the_single_analysis_vocabulary() {
     for command in ["analyze", "rules", "init", "config"] {
         assert!(help.contains(command));
     }
-    assert!(help.contains("Codebase and Dataflow"));
+    assert!(help.contains("Analyze code quality"));
     let analyze_help = binary().args(["analyze", "--help"]).output().unwrap();
     let analyze_help = String::from_utf8(analyze_help.stdout).unwrap();
     assert!(analyze_help.contains("--analysis"));
     assert!(!analyze_help.contains(&["--le", "ns"].concat()));
-}
-
-#[test]
-fn combined_issue_set_is_the_union_and_inventory_is_not_duplicated() {
-    let root = fixture("union");
-    let codebase = root.join("codebase.json");
-    let dataflow = root.join("dataflow.json");
-    let combined = root.join("combined.json");
-    analyze(&root, Some("codebase"), &codebase);
-    analyze(&root, Some("dataflow"), &dataflow);
-    let result = binary()
-        .args([
-            "analyze",
-            root.to_str().unwrap(),
-            "--analysis",
-            "codebase",
-            "--analysis",
-            "dataflow",
-            "--output",
-            "json",
-            "--output-file",
-            combined.to_str().unwrap(),
-            "--reproducible",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let mut expected = issue_ids(&codebase);
-    expected.extend(issue_ids(&dataflow));
-    assert_eq!(issue_ids(&combined), expected);
-    let report: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&combined).unwrap()).unwrap();
-    assert_eq!(report["summary"]["scanned_files"], 1);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -114,7 +66,7 @@ fn default_report_contains_only_codebase_coverage() {
     let report: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
     assert!(report["coverage"]["codebase"].is_object());
-    assert!(report["coverage"]["dataflow"].is_null());
+    assert_eq!(report["coverage"].as_object().unwrap().len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -158,15 +110,10 @@ fn reproducible_json_is_byte_identical() {
 }
 
 #[test]
-fn all_four_report_formats_are_emitted_from_the_same_command() {
+fn all_three_report_formats_are_emitted_from_the_same_command() {
     let root = fixture("formats");
     let schema_label = format!("schema {}", reforge_schema::REPORT_SCHEMA_VERSION);
-    for (format, extension) in [
-        ("human", "txt"),
-        ("html", "html"),
-        ("json", "json"),
-        ("sarif", "sarif"),
-    ] {
+    for (format, extension) in [("human", "txt"), ("json", "json"), ("sarif", "sarif")] {
         let destination = root.join(format!("report.{extension}"));
         let output = binary()
             .args([
@@ -198,41 +145,18 @@ fn all_four_report_formats_are_emitted_from_the_same_command() {
                     );
                 }
             }
-            "html" => assert!(String::from_utf8_lossy(&bytes).contains("<title>Reforge report")),
             "human" => assert!(String::from_utf8_lossy(&bytes).contains(&schema_label)),
             _ => unreachable!(),
         }
     }
-    // Removed YAML output format must be rejected with exit code 2.
-    let yaml_rejected = binary()
-        .args(["analyze", root.to_str().unwrap(), "--output", "yaml"])
-        .output()
-        .unwrap();
-    assert_eq!(yaml_rejected.status.code(), Some(2));
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn baseline_with_a_different_analysis_set_is_compared_per_analysis() {
-    let root = fixture("baseline");
-    let baseline = root.join("codebase.json");
-    analyze(&root, Some("codebase"), &baseline);
-    let output = binary()
-        .args([
-            "analyze",
-            root.to_str().unwrap(),
-            "--analysis",
-            "dataflow",
-            "--baseline",
-            baseline.to_str().unwrap(),
-            "--output",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["baseline_comparison"]["issues"].is_object());
+    // Removed YAML and HTML output formats must be rejected with exit code 2.
+    for removed in ["yaml", "html"] {
+        let rejected = binary()
+            .args(["analyze", root.to_str().unwrap(), "--output", removed])
+            .output()
+            .unwrap();
+        assert_eq!(rejected.status.code(), Some(2), "{removed}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -275,18 +199,18 @@ fn config_show_reports_effective_value_sources() {
             "--output",
             "json",
             "--set",
-            "dataflow.search.max-path-steps=22",
+            "codebase.min-duplicate-file-lines=25",
         ])
         .output()
         .unwrap();
     assert!(output.status.success());
     let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(view["values"]["dataflow"]["search"]["max-path-steps"], 22);
+    assert_eq!(view["values"]["codebase"]["min-duplicate-file-lines"], 25);
     assert_eq!(
-        view["sources"]["dataflow.search.max-path-steps"],
+        view["sources"]["codebase.min-duplicate-file-lines"],
         "cli --set"
     );
-    assert_eq!(view["values"]["codebase"]["max-file-lines"], 800);
+    assert_eq!(view["values"]["codebase"]["max-file-lines"], 2000);
     assert_eq!(
         view["sources"]["codebase.max-file-lines"],
         "balanced preset (built-in default)"
@@ -482,7 +406,7 @@ fn explicit_gate_compares_only_selected_evidence_in_aggregated_issues() {
 }
 
 #[test]
-fn glob_exclusions_apply_to_both_analyses_and_reject_invalid_patterns() {
+fn glob_exclusions_apply_to_codebase_analysis_and_reject_invalid_patterns() {
     let root = fixture("glob-scope");
     std::fs::create_dir_all(root.join("cases/deep")).unwrap();
     std::fs::write(root.join("cases/deep/bad.rs"), [0xff]).unwrap();
@@ -492,20 +416,16 @@ fn glob_exclusions_apply_to_both_analyses_and_reject_invalid_patterns() {
         "version = 2\n[scope]\nignore-paths = ['cases/**', '**/generated.*']\n",
     )
     .unwrap();
-    let result = binary()
-        .args([
-            "analyze",
-            root.to_str().unwrap(),
-            "--analysis",
-            "codebase",
-            "--analysis",
-            "dataflow",
-            "--output",
-            "json",
-            "--reproducible",
-        ])
-        .output()
-        .unwrap();
+    let args = [
+        "analyze",
+        root.to_str().unwrap(),
+        "--analysis",
+        "codebase",
+        "--output",
+        "json",
+        "--reproducible",
+    ];
+    let result = binary().args(args).output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -513,9 +433,7 @@ fn glob_exclusions_apply_to_both_analyses_and_reject_invalid_patterns() {
     );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["summary"]["scanned_files"], 1);
-    for analysis in ["codebase", "dataflow"] {
-        assert_eq!(report["coverage"][analysis]["scanned_files"], 1);
-    }
+    assert_eq!(report["coverage"]["codebase"]["scanned_files"], 1);
     let result = binary()
         .args([
             "analyze",
@@ -527,5 +445,38 @@ fn glob_exclusions_apply_to_both_analyses_and_reject_invalid_patterns() {
         .unwrap();
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("invalid glob"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn removed_dataflow_cli_and_config_are_rejected() {
+    let root = fixture("dataflow-removed");
+    let cli_out = binary()
+        .args(["analyze", root.to_str().unwrap(), "--analysis", "dataflow"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(2));
+    let cli_err = String::from_utf8_lossy(&cli_out.stderr);
+    assert!(
+        cli_err.contains("dataflow") && cli_err.contains("possible value"),
+        "expected clap invalid value error for --analysis dataflow: {cli_err}"
+    );
+
+    std::fs::write(
+        root.join("reforge.toml"),
+        "version = 2\n[analysis]\nenabled = [\"dataflow\"]\n",
+    )
+    .unwrap();
+    let cfg_out = binary()
+        .args(["analyze", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(cfg_out.status.code(), Some(2));
+    let cfg_err = String::from_utf8_lossy(&cfg_out.stderr);
+    assert!(
+        cfg_err.contains("analysis.enabled") && cfg_err.contains("must be codebase"),
+        "expected config rejection error for analysis.enabled = [\"dataflow\"]: {cfg_err}"
+    );
+
     std::fs::remove_dir_all(root).unwrap();
 }

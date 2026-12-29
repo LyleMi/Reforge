@@ -48,6 +48,30 @@ pub(crate) fn parse_source_files(files: &[SourceFile]) -> Result<Vec<ParsedSourc
 }
 
 pub(crate) fn parse_source_file(file: SourceFile) -> Result<Option<ParsedSourceFile>> {
+    parse_source_file_with_options(file, false)
+}
+
+/// Leniently parse an already-loaded `SourceFile` without rejecting syntax
+/// errors, preserving its normalized `display_path`.
+pub(crate) fn parse_source_file_lenient(file: SourceFile) -> Option<ParsedSourceFile> {
+    parse_source_file_with_options(file, true).ok().flatten()
+}
+
+/// Leniently parse a source buffer without rejecting syntax errors so partial
+/// snippets and edited diff hunks can still resolve spans and comments.
+pub(crate) fn parse_source_lenient(path: &Path, source: &str) -> Option<ParsedSourceFile> {
+    let file = SourceFile {
+        path: path.to_path_buf(),
+        display_path: crate::pathing::display_path(path),
+        source: Arc::from(source),
+    };
+    parse_source_file_lenient(file)
+}
+
+fn parse_source_file_with_options(
+    file: SourceFile,
+    allow_errors: bool,
+) -> Result<Option<ParsedSourceFile>> {
     let Some(adapter) = adapter_for_source(&file.path, &file.source) else {
         return Ok(None);
     };
@@ -75,7 +99,7 @@ pub(crate) fn parse_source_file(file: SourceFile) -> Result<Option<ParsedSourceF
         return Ok(None);
     };
 
-    if tree.root_node().has_error() {
+    if !allow_errors && tree.root_node().has_error() {
         return Ok(None);
     }
 
@@ -157,7 +181,7 @@ mod tests {
             "src/auth_spec.rb",
             "src/auth.test.ts",
             "src/auth.spec.tsx",
-            "src/detectors/data_flow/tests.rs",
+            "src/detectors/drift/tests.rs",
             "src/FooTest.java",
             "src/FooTests.cs",
             "src/FooSpec.scala",
@@ -187,5 +211,18 @@ mod tests {
                 "expected non-test path: {path}"
             );
         }
+    }
+
+    #[test]
+    fn parse_source_lenient_accepts_partial_syntax_while_strict_rejects_it() {
+        let broken = "fn broken(x: usize) {\n    if x > 0 {\n        return;\n";
+        assert!(
+            parse_source_file(SourceFile::new("broken.rs", broken))
+                .unwrap()
+                .is_none()
+        );
+        let parsed = parse_source_lenient(Path::new("broken.rs"), broken).unwrap();
+        assert_eq!(parsed.family, LanguageFamily::Rust);
+        assert!(parsed.tree.root_node().has_error());
     }
 }

@@ -37,9 +37,16 @@ fn init_default_agent_guard_profile_does_not_weaken_check() {
         "{}",
         String::from_utf8_lossy(&init_out.stderr)
     );
+    let generated_toml: toml::Value =
+        toml::from_str(&std::fs::read_to_string(ws.join("reforge.toml")).unwrap()).unwrap();
+    assert_eq!(
+        generated_toml["rules"]["enable"].as_array().unwrap().len(),
+        11,
+        "default agent-guard profile must expand to all 11 deterministic stable rules"
+    );
     ws.commit_all("add generated reforge.toml");
 
-    // Introduce `redefined_name` (one of the 15 Agent Guard rules, NOT in the 4 starter rules).
+    // Introduce `redefined_name` (in `agent-guard` and the 12 default check rules, NOT in the 4 starter rules).
     ws.write(
         "src/app.py",
         "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
@@ -48,7 +55,7 @@ fn init_default_agent_guard_profile_does_not_weaken_check() {
     assert_eq!(
         check_out.status.code(),
         Some(1),
-        "reforge init default profile must NOT weaken check below 15 Agent Guard rules: {check_json}"
+        "reforge init default agent-guard profile (13 stable rules) must NOT weaken check below its 12 default deterministic check rules: {check_json}"
     );
     assert!(
         check_json["findings"]
@@ -308,41 +315,113 @@ reason = "intentional"
     assert!(check_summary.contains("**Suppressions:** `1`"));
     assert!(check_summary.contains("**Config changes allowed:** `true`"));
 
-    // Analyze summary with stale `unused_config_suppressions` (Schema 28 field).
-    let analyze_json = serde_json::json!({
-        "schema_version": reforge_schema::REPORT_SCHEMA_VERSION,
-        "summary": { "issue_count": 1, "evidence_count": 1, "scanned_files": 3 },
-        "suppression": {
-            "evidence_count": 1,
-            "by_rule": { "reforge.codebase.redefined_name": 1 },
-            "unused_config_suppressions": ["reforge.codebase.dependency_hub @ old/file.rs"]
+    // Analyze summary with stale `unused_config_suppressions` (Schema 28 report).
+    let mut evidence = reforge_schema::Evidence::new(
+        "reforge.codebase.redefined_name",
+        "redef:src/new_bad.py:dup",
+        "duplicate definition",
+    );
+    evidence.locations.push(reforge_schema::Location {
+        path: "src/new_bad.py".into(),
+        line: Some(4),
+        symbol: None,
+    });
+    let issue = reforge_schema::Issue::new(reforge_schema::IssueInput {
+        kind: reforge_schema::IssueKind::Advisory,
+        analysis: "codebase".into(),
+        family: "reforge.codebase.redefined_name".into(),
+        subject: reforge_schema::Subject::File {
+            entity: reforge_schema::EntityRef::new("file:src/new_bad.py", "src/new_bad.py", None),
         },
-        "coverage": {
-            "codebase": {
-                "status": "partial",
-                "scanned_files": 3,
-                "languages": {
-                    "python": { "status": "partial", "files": 3, "limitations": [{"code": "parse_failure", "count": 1}] }
+        title: "Redefined name".into(),
+        guidance: "Remove duplicate definitions.".into(),
+        evidence: vec![evidence],
+    });
+    let coverage = std::collections::BTreeMap::from([(
+        "codebase".into(),
+        reforge_schema::AnalysisCoverage {
+            status: reforge_schema::CoverageStatus::Partial,
+            scanned_files: 3,
+            languages: std::collections::BTreeMap::from([(
+                "python".into(),
+                reforge_schema::LanguageCoverage {
+                    status: reforge_schema::CoverageStatus::Partial,
+                    files: 3,
+                    functions: 4,
+                    capabilities: std::collections::BTreeMap::new(),
+                    limitations: vec![reforge_schema::CoverageLimitation {
+                        code: "parse_failure".into(),
+                        count: 1,
+                        message: "source files could not be parsed".into(),
+                    }],
                 },
-                "rules": {},
-                "limitations": [{"code": "parse_failure", "count": 1}]
-            }
+            )]),
+            rules: std::collections::BTreeMap::from([(
+                "reforge.codebase.redefined_name".into(),
+                reforge_schema::RuleExecution {
+                    status: reforge_schema::CoverageStatus::Partial,
+                    maturity: reforge_schema::RuleMaturity::Stable,
+                    enabled_source: reforge_schema::RuleActivation::Enable,
+                    observations: Vec::new(),
+                    limitations: vec![reforge_schema::CoverageLimitation {
+                        code: "parse_failure".into(),
+                        count: 1,
+                        message: "source files could not be parsed".into(),
+                    }],
+                },
+            )]),
+            limitations: vec![reforge_schema::CoverageLimitation {
+                code: "parse_failure".into(),
+                count: 1,
+                message: "source files could not be parsed".into(),
+            }],
         },
-        "issues": [{
-            "kind": "advisory",
-            "family": "reforge.codebase.redefined_name",
-            "title": "Redefined name",
-            "subject": { "kind": "file", "entity": { "path": "src/new_bad.py" } },
-            "evidence": [{
-                "rule": "reforge.codebase.redefined_name",
-                "message": "duplicate definition",
-                "locations": [{ "path": "src/new_bad.py", "line": 4 }]
-            }]
-        }]
+    )]);
+    let analyze_report = reforge_schema::Report::new(reforge_schema::ReportInput {
+        producer: reforge_schema::Producer {
+            name: "reforge.analyze".into(),
+            version: "0.5.0".into(),
+            revision: None,
+        },
+        target: reforge_schema::Target {
+            root: "/work".into(),
+            workspace_identity: "rw5-summary-test".into(),
+            source_revision: None,
+        },
+        provenance: reforge_schema::ReportProvenance {
+            identity_scheme: reforge_schema::IDENTITY_SCHEME.into(),
+            scope_digest: "scope7-summary".into(),
+            analyses: std::collections::BTreeMap::from([(
+                "codebase".into(),
+                reforge_schema::AnalysisProvenance {
+                    config_digest: "cfg7-codebase".into(),
+                    policy_digest: "pol7-codebase".into(),
+                },
+            )]),
+            rules: std::collections::BTreeMap::from([(
+                "reforge.codebase.redefined_name".into(),
+                reforge_schema::RuleProvenance {
+                    semantic_version: "1.0.0".into(),
+                    evaluation_digest: "eval7-redefined".into(),
+                },
+            )]),
+        },
+        suppression: reforge_schema::SuppressionSummary {
+            evidence_count: 1,
+            by_rule: std::collections::BTreeMap::from([(
+                "reforge.codebase.redefined_name".into(),
+                1,
+            )]),
+            unused_config_suppressions: vec![
+                "reforge.codebase.dependency_hub @ old/file.rs".into(),
+            ],
+        },
+        coverage,
+        issues: vec![issue],
     });
     let analyze_path = ws.write(
         "out/analyze.json",
-        &serde_json::to_string_pretty(&analyze_json).unwrap(),
+        &serde_json::to_string_pretty(&analyze_report).unwrap(),
     );
     let sum_analyze = binary()
         .args([
@@ -353,8 +432,6 @@ reason = "intentional"
             "analyze",
             "--sarif-file",
             "out/report.sarif",
-            "--html-file",
-            "out/report.html",
         ])
         .output()
         .unwrap();
@@ -366,7 +443,6 @@ reason = "intentional"
     assert!(analyze_md.contains("### Stale suppressions"));
     assert!(analyze_md.contains("reforge.codebase.dependency_hub @ old/file.rs"));
     assert!(analyze_md.contains("out/report.sarif"));
-    assert!(analyze_md.contains("out/report.html"));
 
     // Invalid JSON input must exit 2.
     let invalid_path = ws.write("out/bad.json", "{not valid json");
@@ -384,12 +460,7 @@ reason = "intentional"
 }
 
 #[test]
-fn rules_map_and_comments_ux_improvements_work_end_to_end() {
-    let ws = TestWorkspace::new("ux-polish");
-    ws.write("src/app.py", "# remove me\ndef ok():\n    return 1\n");
-    ws.write("ignored/skip.py", "def skip():\n    return 2\n");
-
-    // 1. `reforge rules` exposes all 4 check-local rules when `--analysis` is omitted.
+fn rules_command_exposes_check_local_rules_end_to_end() {
     let rules_out = binary()
         .args(["rules", "--output", "json"])
         .output()
@@ -407,99 +478,4 @@ fn rules_map_and_comments_ux_improvements_work_end_to_end() {
             "reforge rules must expose {local_rule}"
         );
     }
-
-    // 2. `reforge map` supports `--set` and emits a coverage receipt in JSON and Markdown.
-    let map_json_out = binary()
-        .args([
-            "map",
-            ws.to_str().unwrap(),
-            "--set",
-            "scope.ignore-paths=['ignored/**']",
-            "--output",
-            "json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        map_json_out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&map_json_out.stderr)
-    );
-    let map_json: serde_json::Value = serde_json::from_slice(&map_json_out.stdout).unwrap();
-    assert_eq!(map_json["summary"]["scanned_files"], 1);
-    assert_eq!(map_json["coverage"]["status"], "observed");
-    assert_eq!(map_json["coverage"]["analyzed_files"], 1);
-    assert_eq!(map_json["coverage"]["discovered_files"], 1);
-
-    let map_md_out = binary()
-        .args(["map", ws.to_str().unwrap(), "--output", "markdown"])
-        .output()
-        .unwrap();
-    assert_eq!(map_md_out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&map_md_out.stdout).contains("**Coverage**: `observed`"));
-
-    // 3. `reforge comments` creates missing parent directories for `--output-file` and does not write output if `apply` fails.
-    let nested_pick = ws.join("nested/sub/picked.json");
-    let pick_out = binary()
-        .args([
-            "comments",
-            "pick",
-            ws.to_str().unwrap(),
-            "--output",
-            "json",
-            "--output-file",
-            nested_pick.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        pick_out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&pick_out.stderr)
-    );
-    assert!(nested_pick.is_file());
-
-    let plan_file = ws.join("nested/plan.json");
-    let plan_out = binary()
-        .args([
-            "comments",
-            "clean",
-            ws.to_str().unwrap(),
-            "--contains",
-            "remove me",
-            "--output",
-            "json",
-            "--output-file",
-            plan_file.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(plan_out.status.code(), Some(0));
-
-    // Mutate file so saved plan becomes stale, then `--apply --output-file` must fail WITHOUT creating output file.
-    ws.write(
-        "src/app.py",
-        "# changed concurrently\ndef ok():\n    return 1\n",
-    );
-    let failed_apply_out = ws.join("nested/should-not-exist.diff");
-    let stale_apply = binary()
-        .args([
-            "comments",
-            "clean",
-            ws.to_str().unwrap(),
-            "--plan",
-            plan_file.to_str().unwrap(),
-            "--apply",
-            "--output-file",
-            failed_apply_out.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(stale_apply.status.code(), Some(2));
-    assert!(
-        !failed_apply_out.exists(),
-        "output-file must NOT be written when comments clean --apply fails"
-    );
 }

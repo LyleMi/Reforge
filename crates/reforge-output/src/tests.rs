@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use reforge_schema::{
     AnalysisCoverage, AnalysisProvenance, BaselineComparison, BaselineEntry, BaselineState,
-    CapabilityReceipt, CoverageLimitation, CoverageStatus, EntityRef, Evidence, FlowEndpoint,
-    FlowResolution, FlowStep, FlowWitness, IDENTITY_SCHEME, Issue, IssueInput, IssueKind,
-    LanguageCoverage, Location, Measurement, Producer, REPORT_SCHEMA_VERSION, ReportInput,
-    ReportProvenance, RuleActivation, RuleExecution, RuleMaturity, RuleProvenance, Subject,
-    SuppressionSummary, Target,
+    CapabilityReceipt, CoverageLimitation, CoverageStatus, EntityRef, Evidence, IDENTITY_SCHEME,
+    Issue, IssueInput, IssueKind, LanguageCoverage, Location, Measurement, Producer,
+    REPORT_SCHEMA_VERSION, ReportInput, ReportProvenance, RuleActivation, RuleExecution,
+    RuleMaturity, RuleProvenance, Subject, SuppressionSummary, Target, ThresholdComparison,
 };
 
 use super::*;
@@ -74,10 +73,6 @@ fn infers_extensions_without_yaml() {
     assert_eq!(
         OutputFormat::infer(None, Some(Path::new("report.json"))),
         OutputFormat::Json
-    );
-    assert_eq!(
-        OutputFormat::infer(None, Some(Path::new("report.html"))),
-        OutputFormat::Html
     );
     assert_eq!(
         OutputFormat::infer(None, Some(Path::new("report.yml"))),
@@ -192,12 +187,11 @@ fn set_single_baseline(report: &mut Report, state: BaselineState, reason: Option
 }
 
 #[test]
-fn sarif_omits_missing_and_unknown_baseline_states_and_empty_code_flows() {
+fn sarif_omits_missing_and_unknown_baseline_states() {
     let mut report = report_with_issue();
     let without_baseline = sarif(&report);
     let first_result = &without_baseline["runs"][0]["results"][0];
     assert!(first_result.get("baselineState").is_none());
-    assert!(first_result.get("codeFlows").is_none());
 
     set_single_baseline(&mut report, BaselineState::Unknown, Some("scope_changed"));
     let unknown = sarif(&report);
@@ -351,11 +345,11 @@ fn human_output_summarizes_disabled_rules_without_losing_machine_coverage() {
 }
 
 #[test]
-fn human_output_renders_locations_measurements_and_witness_summary() {
+fn human_output_renders_locations_and_measurements() {
     let mut evidence = Evidence::new(
-        "reforge.dataflow.excessive_relay",
-        "flow:relay:src:sink",
-        "value relayed across 4 functions",
+        "reforge.codebase.long_function",
+        "fn:src/a.rs:entry",
+        "function has 120 lines",
     );
     evidence.locations.push(Location {
         path: "src/a.rs".into(),
@@ -363,57 +357,34 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
         symbol: Some("entry".into()),
     });
     evidence.measurements.push(Measurement {
-        name: "flow.function_hops".into(),
-        value: 4.0,
-        threshold: Some(3.0),
-        unit: "hops".into(),
-    });
-    evidence.witness = Some(FlowWitness {
-        source: FlowEndpoint {
-            path: "src/a.rs".into(),
-            symbol: "entry".into(),
-            language: "rust".into(),
-            line: Some(12),
-        },
-        sink: FlowEndpoint {
-            path: "src/d.rs".into(),
-            symbol: "sink".into(),
-            language: "rust".into(),
-            line: Some(40),
-        },
-        ordered_steps: vec![FlowStep {
-            path: "src/b.rs".into(),
-            symbol: "relay".into(),
-            line: Some(20),
-            operation: "argument_to_parameter".into(),
-            resolution: FlowResolution::Exact,
-        }],
-        function_hops: 4,
-        module_hops: 3,
-        resolution: FlowResolution::Exact,
+        name: "function.loc".into(),
+        value: 120.0,
+        threshold: Some(80.0),
+        comparison: Some(ThresholdComparison::Gt),
+        unit: "lines".into(),
     });
     let coverage = BTreeMap::from([(
-        "dataflow".into(),
+        "codebase".into(),
         AnalysisCoverage {
             status: CoverageStatus::Observed,
             scanned_files: 2,
             languages: BTreeMap::new(),
             rules: BTreeMap::from([(
-                "reforge.dataflow.excessive_relay".into(),
-                active_rule(RuleMaturity::Preview),
+                "reforge.codebase.long_function".into(),
+                active_rule(RuleMaturity::Stable),
             )]),
             limitations: Vec::new(),
         },
     )]);
     let issues = vec![Issue::new(IssueInput {
         kind: IssueKind::Advisory,
-        analysis: "dataflow".into(),
-        family: "reforge.dataflow.dataflow_ownership".into(),
+        analysis: "codebase".into(),
+        family: "reforge.codebase.function_readability".into(),
         subject: Subject::Symbol {
             entity: EntityRef::new("sym:entry", "src/a.rs", Some("entry".into())),
         },
-        title: "Excessive relay".into(),
-        guidance: "Assign an owner".into(),
+        title: "Long function".into(),
+        guidance: "Extract helpers".into(),
         evidence: vec![evidence],
     })];
     let report = Report::new(ReportInput {
@@ -438,15 +409,7 @@ fn human_output_renders_locations_measurements_and_witness_summary() {
     let output = String::from_utf8(output).unwrap();
 
     assert!(output.contains("locations: src/a.rs:12 (entry)"));
-    assert!(output.contains("measurements: flow.function_hops=4 hops (threshold: 3)"));
-    assert!(output.contains("witness: src/a.rs:12::entry (rust) -> src/d.rs:40::sink (rust)"));
-    assert!(output.contains("1 steps, 4 function hops, 3 module hops"));
-
-    let sarif_out = sarif(&report);
-    let code_flows = sarif_out["runs"][0]["results"][0]["codeFlows"]
-        .as_array()
-        .unwrap();
-    assert_eq!(code_flows.len(), 1);
+    assert!(output.contains("measurements: function.loc=120 lines (threshold: 80)"));
 }
 
 #[path = "tests/format_tests.rs"]

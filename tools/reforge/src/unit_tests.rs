@@ -213,12 +213,6 @@ fn distributed_agent_contracts_use_current_schema_versions() {
             || action_sh.contains(&format!(":-{expected_tag}")),
         "scripts/action-run.sh fallback version must match {expected_tag}"
     );
-    let action_ps1 = read_workspace_file(&root, "scripts/action-run.ps1");
-    assert!(
-        action_ps1.contains(&format!("\"{expected_tag}\""))
-            || action_ps1.contains(&format!("'{expected_tag}'")),
-        "scripts/action-run.ps1 fallback version must match {expected_tag}"
-    );
 
     let schema_phrase = format!("report schema `{schema_version}`");
     for rel in [
@@ -239,10 +233,10 @@ fn distributed_agent_contracts_use_current_schema_versions() {
 #[test]
 fn nested_override_updates_effective_value() {
     let mut value: toml::Value = toml::from_str(default_config()).unwrap();
-    apply_override(&mut value, "dataflow.search.max-path-steps=24").unwrap();
+    apply_override(&mut value, "codebase.max-file-lines=700").unwrap();
     assert_eq!(
-        value_at(&value, "dataflow.search.max-path-steps").and_then(toml::Value::as_integer),
-        Some(24)
+        value_at(&value, "codebase.max-file-lines").and_then(toml::Value::as_integer),
+        Some(700)
     );
 }
 
@@ -279,25 +273,12 @@ fn config_show_materializes_all_preset_threshold_sources() {
     sources.insert("codebase.preset".into(), "cli --set".into());
     materialize_preset_thresholds(&mut value, &mut sources).unwrap();
     for (key, expected) in [
-        ("codebase.max-file-lines", 600),
-        ("codebase.max-dir-files", 30),
-        ("codebase.min-similar-functions", 2),
-        ("codebase.min-function-tokens", 60),
-        ("codebase.max-function-lines", 60),
-        ("codebase.max-function-complexity", 12),
-        ("codebase.max-nesting-depth", 3),
-        ("codebase.max-function-parameters", 4),
-        ("codebase.max-type-lines", 200),
-        ("codebase.max-type-members", 25),
-        ("codebase.max-imports", 25),
-        ("codebase.max-public-items", 20),
-        ("codebase.max-functions-per-file", 35),
-        ("codebase.max-functions-per-100-lines", 10),
-        ("codebase.max-small-function-ratio", 65),
-        ("codebase.min-module-functions", 16),
-        ("codebase.min-clustered-function-percent", 40),
-        ("codebase.min-repeated-literal-occurrences", 8),
-        ("codebase.min-data-clump-occurrences", 3),
+        ("codebase.max-file-lines", 1_200),
+        ("codebase.max-function-lines", 150),
+        ("codebase.max-function-complexity", 25),
+        ("codebase.max-nesting-depth", 6),
+        ("codebase.max-type-lines", 400),
+        ("codebase.max-type-members", 50),
     ] {
         assert_eq!(
             value_at(&value, key).and_then(toml::Value::as_integer),
@@ -310,144 +291,6 @@ fn config_show_materializes_all_preset_threshold_sources() {
             "{key}"
         );
     }
-    assert_eq!(
-        value_at(&value, "codebase.function-similarity").and_then(toml::Value::as_float),
-        Some(0.80)
-    );
-    assert_eq!(
-        sources
-            .get("codebase.function-similarity")
-            .map(String::as_str),
-        Some("strict preset (cli --set)")
-    );
-}
-
-#[test]
-fn baseline_identity_includes_selected_analyses() {
-    let suffix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "reforge-baseline-identity-{}-{suffix}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(root.join("src/application")).unwrap();
-    std::fs::create_dir_all(root.join("src/adapters")).unwrap();
-    std::fs::write(
-        root.join("src/lib.rs"),
-        "pub mod application;\npub mod transport;\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("src/transport.rs"),
-        "pub fn send(payload: String) { drop(payload); }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("src/application/mod.rs"),
-        "pub fn handle(req: String) { crate::transport::send(req); }\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("src/dup.py"),
-        "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
-    )
-    .unwrap();
-
-    let run = |analyses: &[Analysis]| -> Report {
-        let raw: toml::Value = toml::from_str(
-            r#"version = 2
-[rules]
-enable = ["reforge.codebase.redefined_name", "reforge.dataflow.adapter_flow_bypass"]
-[codebase]
-churn = "off"
-[[dataflow.policies]]
-name = "http-client"
-language = "rust"
-protected-paths = ["src/application/**"]
-adapter-paths = ["src/adapters/**"]
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send"
-"#,
-        )
-        .unwrap();
-        let mut defaults: toml::Value = toml::from_str(default_config()).unwrap();
-        merge_config(&mut defaults, raw);
-        let mut config = Config::parse_toml(&toml::to_string(&defaults).unwrap()).unwrap();
-        config
-            .set_enabled(analyses.iter().copied().collect())
-            .unwrap();
-        api::analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config,
-            reproducible: true,
-            metrics_output: None,
-            flow_ir_output: None,
-            diagnostics_output: None,
-        })
-        .unwrap()
-    };
-
-    let codebase_only = run(&[Analysis::Codebase]);
-    let dataflow_only = run(&[Analysis::Dataflow]);
-    let combined = run(&[Analysis::Codebase, Analysis::Dataflow]);
-    let _ = std::fs::remove_dir_all(&root);
-
-    assert_eq!(
-        codebase_only
-            .provenance
-            .analyses
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        vec!["codebase"]
-    );
-    assert_eq!(
-        dataflow_only
-            .provenance
-            .analyses
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        vec!["dataflow"]
-    );
-    assert_eq!(
-        combined
-            .provenance
-            .analyses
-            .keys()
-            .cloned()
-            .collect::<Vec<_>>(),
-        vec!["codebase", "dataflow"]
-    );
-    assert_ne!(codebase_only.provenance, dataflow_only.provenance);
-    assert_ne!(codebase_only.provenance, combined.provenance);
-
-    let comparison = compare_reports(&combined, &codebase_only).unwrap();
-    let codebase_issue = combined
-        .issues
-        .iter()
-        .find(|issue| issue.analysis == "codebase")
-        .expect("codebase issue should exist");
-    let dataflow_issue = combined
-        .issues
-        .iter()
-        .find(|issue| issue.analysis == "dataflow")
-        .expect("dataflow issue should exist");
-    assert_eq!(
-        comparison.issues[&codebase_issue.id].state,
-        reforge_schema::BaselineState::Unchanged
-    );
-    assert_eq!(
-        comparison.issues[&dataflow_issue.id].state,
-        reforge_schema::BaselineState::Unknown
-    );
-    assert_eq!(
-        comparison.issues[&dataflow_issue.id].reason.as_deref(),
-        Some("analysis_not_evaluated")
-    );
 }
 
 #[test]
@@ -491,7 +334,7 @@ fn config_uses_analysis_enabled_and_rejects_removed_lenses() {
 }
 
 #[test]
-fn cli_defaults_enable_a_small_preview_starter_set() {
+fn cli_defaults_enable_a_deterministic_stable_starter_set() {
     let defaults: toml::Value = toml::from_str(default_config()).unwrap();
     let enabled = value_at(&defaults, "rules.enable")
         .and_then(toml::Value::as_array)
@@ -506,7 +349,7 @@ fn cli_defaults_enable_a_small_preview_starter_set() {
             "reforge.codebase.large_file",
             "reforge.codebase.long_function",
             "reforge.codebase.dependency_cycle",
-            "reforge.codebase.similar_functions",
+            "reforge.codebase.duplicate_file",
         ]
     );
 }
@@ -514,22 +357,18 @@ fn cli_defaults_enable_a_small_preview_starter_set() {
 #[test]
 fn config_rejects_nested_unknown_keys() {
     let mut value: toml::Value = toml::from_str(default_config()).unwrap();
-    apply_override(&mut value, "dataflow.search.max-path-stepz=2").unwrap();
+    apply_override(&mut value, "codebase.max-file-linez=2").unwrap();
     let error = validate_config(&value).unwrap_err().to_string();
-    assert!(error.contains("dataflow.search.max-path-stepz"));
+    assert!(error.contains("codebase.max-file-linez"));
 }
 
 #[test]
 fn config_rejects_invalid_nested_types_and_ranges() {
     for (override_value, expected) in [
         ("scope.include-hidden='yes'", "scope.include-hidden"),
-        ("scope.ignore-paths=[1]", "scope.ignore-paths[0]"),
+        ("scope.ignore-paths=[1]", "scope.ignore-paths"),
         ("codebase.preset='fast'", "codebase.preset"),
-        (
-            "codebase.function-similarity=1.2",
-            "codebase.function-similarity",
-        ),
-        ("dataflow.fan-out.min-sinks=0", "dataflow.fan-out.min-sinks"),
+        ("codebase.max-file-lines=0", "codebase.max-file-lines"),
     ] {
         let mut value: toml::Value = toml::from_str(default_config()).unwrap();
         apply_override(&mut value, override_value).unwrap();
@@ -558,11 +397,11 @@ reason = "test"
 fn discovered_config_overlays_built_in_defaults() {
     let mut defaults: toml::Value = toml::from_str(default_config()).unwrap();
     let configured: toml::Value =
-        toml::from_str("version = 2\n[dataflow.search]\nmax-path-steps = 22\n").unwrap();
+        toml::from_str("version = 2\n[codebase]\nmin-duplicate-file-lines = 30\n").unwrap();
     merge_config(&mut defaults, configured.clone());
     assert_eq!(
-        value_at(&defaults, "dataflow.search.max-path-steps").and_then(toml::Value::as_integer),
-        Some(22)
+        value_at(&defaults, "codebase.min-duplicate-file-lines").and_then(toml::Value::as_integer),
+        Some(30)
     );
     assert_eq!(
         value_at(&defaults, "codebase.preset").and_then(toml::Value::as_str),
@@ -572,14 +411,14 @@ fn discovered_config_overlays_built_in_defaults() {
     let effective = effective_config_with_preset(&configured).unwrap();
     assert_eq!(
         value_at(&effective, "codebase.max-file-lines").and_then(toml::Value::as_integer),
-        Some(800)
+        Some(2_000)
     );
 }
 
 #[test]
 fn removed_mode_and_packs_are_rejected() {
     for input in [
-        "version = 2\n[dataflow]\nmode = 'observe'\n",
+        "version = 2\n[dataflow.search]\nmax-path-steps = 24\n",
         "version = 2\n[packs.unity]\nmode = 'on'\n",
     ] {
         let value: toml::Value = toml::from_str(input).unwrap();

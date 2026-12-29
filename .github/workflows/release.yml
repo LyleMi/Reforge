@@ -45,8 +45,7 @@ jobs:
           foreach ($manifest in @(
             ".codex-plugin/plugin.json",
             ".claude-plugin/plugin.json",
-            ".antigravity-plugin/plugin.json",
-            "web/report-app/package.json"
+            ".antigravity-plugin/plugin.json"
           )) {
             if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
               throw "missing required manifest: $manifest"
@@ -111,10 +110,6 @@ jobs:
           if (-not $actionRunSh.Contains("printf 'v$packageVersion'")) {
             throw "scripts/action-run.sh fallback version does not match v$packageVersion"
           }
-          $actionRunPs1 = Get-Content -LiteralPath "scripts/action-run.ps1" -Raw
-          if (-not $actionRunPs1.Contains("return `"v$packageVersion`"")) {
-            throw "scripts/action-run.ps1 fallback version does not match v$packageVersion"
-          }
 
           $templatePath = "skills/SKILL.template.md"
           if (-not (Test-Path -LiteralPath $templatePath -PathType Leaf)) {
@@ -170,10 +165,10 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Run lean default tests
-        run: cargo test --locked --workspace --no-default-features
+      - name: Run tests
+        run: cargo test --locked --workspace --all-targets
 
   msrv:
     name: release msrv gate (1.88)
@@ -190,7 +185,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Check workspace on MSRV
-        run: cargo check --locked --workspace --all-targets --all-features
+        run: cargo check --locked --workspace --all-targets
 
   self-audit:
     name: release self-audit gate
@@ -252,11 +247,8 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests (all features)
-        run: cargo test --locked --workspace --all-targets --all-features
-
-      - name: Run tests (lean default)
-        run: cargo test --locked --workspace --no-default-features
+      - name: Run tests
+        run: cargo test --locked --workspace --all-targets
 
       - name: Build core binary
         run: cargo build --locked --release -p reforge-cli

@@ -3,26 +3,25 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-mod git;
 mod parser;
 mod paths;
-pub(crate) use git::{
-    ConfigRevisions, git_status_porcelain, read_config_revisions, try_resolve_git_root,
-};
-use git::{git_has_head, git_object_exists, resolve_git_root, run_git_scoped, run_git_with_paths};
-use parser::parse_unified_diff;
-use paths::normalize_explicit_path;
-pub(crate) use paths::{canonicalize_clean, resolve_best_effort, strip_verbatim_prefix};
 
-pub(super) fn normalize_rel_path(path: &str) -> String {
-    let mut normalized = path.replace('\\', "/");
-    while let Some(stripped) = normalized.strip_prefix("./") {
-        normalized = stripped.to_string();
-    }
-    while normalized.len() > 1 && normalized.ends_with('/') {
-        normalized.pop();
-    }
-    normalized
+use parser::parse_unified_diff;
+pub(super) use paths::normalize_rel_path;
+pub(crate) use paths::{
+    canonicalize_clean, git_status_porcelain, resolve_best_effort, strip_verbatim_prefix,
+    try_resolve_git_root,
+};
+use paths::{
+    git_has_head, git_merge_base, git_object_exists, git_show, join_scan_relative,
+    normalize_explicit_path, relative_to_base, resolve_git_root, run_git_scoped,
+    run_git_with_paths, strip_scan_prefix,
+};
+
+pub(crate) struct ConfigRevisions {
+    pub(crate) old_text: Option<String>,
+    pub(crate) new_text: Option<String>,
+    pub(crate) git_rel: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +51,19 @@ pub(super) struct ChangedFile {
 }
 
 impl ChangedFile {
+    pub(super) fn empty(path: String, is_new: bool) -> Self {
+        Self {
+            path,
+            is_new,
+            is_deleted: false,
+            net_lines: 0,
+            ranges: Vec::new(),
+            added_lines: Vec::new(),
+            removed_lines: Vec::new(),
+            has_hunk_data: false,
+        }
+    }
+
     pub(super) fn touches_span(&self, start: usize, end: usize, margin: usize) -> bool {
         if self.is_new || !self.has_hunk_data {
             return true;
@@ -100,6 +112,7 @@ impl DiffSource {
 pub(super) struct DiffScope {
     pub(super) source_label: String,
     pub(super) diff_source: DiffSource,
+    pub(super) scan_root: Option<PathBuf>,
     pub(super) files: BTreeMap<String, ChangedFile>,
 }
 
@@ -133,21 +146,6 @@ impl DiffScope {
 
     pub(super) fn has_new_file_in_dir(&self, dir_path: &str) -> bool {
         self.has_file_in_dir(dir_path, true)
-    }
-}
-
-impl ChangedFile {
-    pub(super) fn empty(path: String, is_new: bool) -> Self {
-        Self {
-            path,
-            is_new,
-            is_deleted: false,
-            net_lines: 0,
-            ranges: Vec::new(),
-            added_lines: Vec::new(),
-            removed_lines: Vec::new(),
-            has_hunk_data: false,
-        }
     }
 }
 
@@ -268,6 +266,7 @@ pub(super) fn collect_diff_scope(
     Ok(DiffScope {
         source_label: plan.label,
         diff_source,
+        scan_root: Some(canonical_root),
         files,
     })
 }
@@ -358,8 +357,8 @@ fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<Dif
     };
     let files = if let Some(git_root) = git_root.as_deref().filter(|_| has_head) {
         collect_explicit_files_with_git(git_root, &canonical_root, &rels)?
-    } else if let Some(git_root) = git_root.as_deref() {
-        collect_explicit_files_unborn(git_root, &canonical_root, &rels)
+    } else if git_root.is_some() {
+        collect_explicit_files_unborn(&canonical_root, &rels)
     } else {
         rels.into_iter()
             .map(|rel| (rel.clone(), ChangedFile::empty(rel, false)))
@@ -368,12 +367,12 @@ fn collect_explicit_files(root: &Path, explicit_files: &[PathBuf]) -> Result<Dif
     Ok(DiffScope {
         source_label: "explicit-files".to_string(),
         diff_source: DiffSource::ExplicitFiles { git_root, has_head },
+        scan_root: Some(canonical_root),
         files,
     })
 }
 
 fn collect_explicit_files_unborn(
-    _git_root: &Path,
     canonical_root: &Path,
     rels: &[String],
 ) -> BTreeMap<String, ChangedFile> {
@@ -444,38 +443,63 @@ fn resolve_explicit_git_entry(
     Ok(ChangedFile::empty(rel.to_string(), false))
 }
 
-fn join_scan_relative(scan_relative: &str, rel: &str) -> String {
-    if scan_relative.is_empty() {
-        rel.to_string()
-    } else {
-        format!("{scan_relative}/{rel}")
-    }
+pub(crate) fn read_config_revisions(
+    source: &DiffSource,
+    config_path: &Path,
+) -> Option<ConfigRevisions> {
+    let git_root = reforge_engine::api::strip_verbatim_prefix(source.git_root()?);
+    let resolved_cfg = resolve_best_effort(config_path);
+    let git_rel = normalize_rel_path(&resolved_cfg.strip_prefix(&git_root).ok()?.to_string_lossy());
+    let (old_text, new_text) = match source {
+        DiffSource::WorkingTree { has_head, .. } | DiffSource::ExplicitFiles { has_head, .. } => (
+            has_head
+                .then(|| git_show(&git_root, &format!("HEAD:{git_rel}")))
+                .flatten(),
+            std::fs::read_to_string(&resolved_cfg).ok(),
+        ),
+        DiffSource::Staged { has_head, .. } => (
+            has_head
+                .then(|| git_show(&git_root, &format!("HEAD:{git_rel}")))
+                .flatten(),
+            git_show(&git_root, &format!(":{git_rel}")),
+        ),
+        DiffSource::DiffRef { reference, .. } => {
+            read_diff_ref_revisions(&git_root, reference, &git_rel, &resolved_cfg)
+        }
+        DiffSource::None => return None,
+    };
+    Some(ConfigRevisions {
+        old_text,
+        new_text,
+        git_rel,
+    })
 }
 
-fn relative_to_base(path: &Path, base: &Path) -> String {
-    path.strip_prefix(base)
-        .ok()
-        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default()
-}
-
-pub(super) fn strip_scan_prefix(git_relative: &str, scan_relative: &str) -> Option<String> {
-    let normalized = normalize_rel_path(git_relative);
-    if scan_relative.is_empty() {
-        return Some(normalized);
-    }
-    let scan_norm = normalize_rel_path(scan_relative);
-    let prefix = format!("{scan_norm}/");
-    if let Some(rest) = normalized.strip_prefix(&prefix) {
-        return Some(normalize_rel_path(rest));
-    }
-    if normalized == scan_norm {
-        return Some(
-            Path::new(&normalized)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or(normalized),
+fn read_diff_ref_revisions(
+    git_root: &Path,
+    reference: &str,
+    git_rel: &str,
+    resolved_cfg: &Path,
+) -> (Option<String>, Option<String>) {
+    if let Some((left, right)) = reference.split_once("...") {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        let base = git_merge_base(git_root, left, right).unwrap_or_else(|| left.to_string());
+        return (
+            git_show(git_root, &format!("{base}:{git_rel}")),
+            git_show(git_root, &format!("{right}:{git_rel}")),
         );
     }
-    None
+    if let Some((left, right)) = reference.split_once("..") {
+        let left = if left.is_empty() { "HEAD" } else { left };
+        let right = if right.is_empty() { "HEAD" } else { right };
+        return (
+            git_show(git_root, &format!("{left}:{git_rel}")),
+            git_show(git_root, &format!("{right}:{git_rel}")),
+        );
+    }
+    (
+        git_show(git_root, &format!("{reference}:{git_rel}")),
+        std::fs::read_to_string(resolved_cfg).ok(),
+    )
 }

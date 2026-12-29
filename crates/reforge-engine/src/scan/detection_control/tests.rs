@@ -1,23 +1,23 @@
 use super::*;
-use crate::evidence_analysis::DetectedEvidenceInput;
-use crate::model::{DetectedMeasurement, MetricId};
+use crate::model::{DetectedMeasurement, DetectedSubject, MetricId};
 
 fn large_file_detection(path: &str, line: usize) -> DetectedEvidence {
-    DetectedEvidence::from(
-        DetectedEvidenceInput::new(
-            Rule::LargeFile,
-            path,
-            Some(line),
-            "large file",
-            vec![DetectedMeasurement::threshold(
-                MetricId::FileLoc,
-                900,
-                800,
-                "lines",
-            )],
-        )
-        .with_file_subject(),
-    )
+    DetectedEvidence {
+        semantic_anchor: format!("file:{path}"),
+        kind: Rule::LargeFile,
+        subject: DetectedSubject::File,
+        language: "rust".into(),
+        path: path.into(),
+        line: Some(line),
+        metrics: vec![DetectedMeasurement::threshold(
+            MetricId::FileLoc,
+            900,
+            800,
+            "lines",
+        )],
+        message: "large file".into(),
+        related_locations: Vec::new(),
+    }
 }
 
 #[test]
@@ -53,9 +53,14 @@ fn reads_in_memory_sources_ignores_strings_and_matches_comments() {
         large_file_detection("src/LeanBlock.lean", 1),
     ];
 
-    let telemetry =
-        apply_detection_controls(&mut detections, &sources, Path::new("/nonexistent"), &[])
-            .unwrap();
+    let telemetry = apply_detection_controls(
+        &mut detections,
+        &sources,
+        &[],
+        Path::new("/nonexistent"),
+        &[],
+    )
+    .unwrap();
     assert_eq!(telemetry.suppression_summary.suppressed_count, 4);
     assert_eq!(detections.len(), 1);
     assert_eq!(detections[0].path, "src/string_only.rs");
@@ -68,9 +73,15 @@ fn rejects_unknown_inline_rule_names_even_without_detections_in_file() {
         "// reforge:ignore-file largefile\nfn f() {}\n",
     )];
     let mut detections = Vec::new();
-    let err = apply_detection_controls(&mut detections, &sources, Path::new("/nonexistent"), &[])
-        .unwrap_err()
-        .to_string();
+    let err = apply_detection_controls(
+        &mut detections,
+        &sources,
+        &[],
+        Path::new("/nonexistent"),
+        &[],
+    )
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("unknown detection kind 'largefile'"), "{err}");
 }
 
@@ -98,6 +109,7 @@ fn tracks_stale_unused_config_suppressions_and_omits_matched_ones() {
     let telemetry = apply_detection_controls(
         &mut detections,
         &sources,
+        &[],
         Path::new("/nonexistent"),
         &config_suppressions,
     )

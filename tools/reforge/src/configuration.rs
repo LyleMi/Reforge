@@ -1,11 +1,18 @@
-use super::*;
-
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use reforge_schema::{ANALYSIS_CODEBASE, ANALYSIS_DATAFLOW};
+use anyhow::{Context, Result, bail};
+use reforge_engine::api::{self, Config};
+use reforge_schema::ANALYSIS_CODEBASE;
+
+use super::{
+    CONFIG_NAME, ConfigCommand, ConfigSubcommand, EffectiveConfigView, InitProfile, TextFormatArg,
+    write_text_output,
+};
 
 pub(crate) fn validate_config(value: &toml::Value) -> Result<()> {
-    Config::parse_toml(&toml::to_string(value)?)?;
+    Config::from_toml_value(value)?;
     Ok(())
 }
 
@@ -28,7 +35,7 @@ pub(super) fn config(command: ConfigCommand) -> Result<()> {
                 load_config_parts(show.source.config.as_deref(), &show.source.path)?;
             let mut sources = effective_sources(&value, path.as_deref(), configured.as_ref());
             for item in &show.overrides {
-                let key = item.split_once('=').context("--set expects key=value")?.0;
+                let key = override_key(item).context("--set expects key=value")?;
                 apply_override(&mut value, item)?;
                 sources.insert(key.into(), "cli --set".into());
             }
@@ -51,6 +58,7 @@ pub(super) fn preset_thresholds(preset: &str) -> api::PresetDefaults {
         .unwrap_or_else(|| api::preset_defaults("balanced").expect("balanced preset must exist"))
 }
 
+#[cfg(test)]
 pub(super) fn effective_config_with_preset(raw: &toml::Value) -> Result<toml::Value> {
     let mut effective: toml::Value =
         toml::from_str(default_config()).expect("built-in configuration must be valid");
@@ -81,15 +89,6 @@ pub(super) fn materialize_preset_thresholds(
             set_nested_value(value, key, toml::Value::Integer(threshold))?;
             sources.insert(key.into(), source.clone());
         }
-    }
-    let sim_key = "codebase.function-similarity";
-    if value_at(value, sim_key).is_none() {
-        set_nested_value(
-            value,
-            sim_key,
-            toml::Value::Float(thresholds.function_similarity),
-        )?;
-        sources.insert(sim_key.into(), source);
     }
     Ok(())
 }
@@ -131,12 +130,6 @@ pub(super) fn init_config(profile: InitProfile) -> String {
     let selected = profile_rules_for(profile_name).expect("built-in init profile must exist");
     value["rules"]["enable"] =
         toml::Value::Array(selected.into_iter().map(toml::Value::String).collect());
-    if matches!(profile, InitProfile::Full) {
-        value["analysis"]["enabled"] = toml::Value::Array(vec![
-            toml::Value::String(ANALYSIS_CODEBASE.into()),
-            toml::Value::String(ANALYSIS_DATAFLOW.into()),
-        ]);
-    }
     toml::to_string_pretty(&value).expect("init config must serialize as TOML")
 }
 
@@ -210,7 +203,7 @@ pub(super) fn discover_config(target: &Path) -> Option<PathBuf> {
         directory = std::env::current_dir().ok()?.join(directory);
     }
     if let Ok(canonical) = std::fs::canonicalize(&directory) {
-        directory = strip_windows_verbatim(canonical);
+        directory = api::strip_verbatim_prefix(&canonical);
     }
     loop {
         let candidate = directory.join(CONFIG_NAME);
@@ -227,15 +220,8 @@ pub(super) fn discover_config(target: &Path) -> Option<PathBuf> {
     }
 }
 
-fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc}"));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
-    }
-    path
+pub(super) fn override_key(item: &str) -> Option<&str> {
+    item.split_once('=').map(|(key, _)| key.trim())
 }
 
 pub(super) fn apply_override(root: &mut toml::Value, input: &str) -> Result<()> {
@@ -314,77 +300,55 @@ fn visit_leaf_paths(value: &toml::Value, prefix: &str, visitor: &mut impl FnMut(
     }
 }
 
-pub(super) fn render_values(values: &[serde_json::Value], format: TextFormatArg) -> Result<()> {
+pub(super) fn render_rules(entries: &[api::RuleMetadata], format: TextFormatArg) -> Result<()> {
     let rendered = match format {
-        TextFormatArg::Json => serde_json::to_string_pretty(values)?,
+        TextFormatArg::Json => serde_json::to_string_pretty(entries)?,
         TextFormatArg::Human => {
             let mut out = String::new();
-            for entry in values {
-                let subjects = entry["subjects"]
-                    .as_array()
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| value.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
+            for entry in entries {
+                let subjects = entry.subjects.join(", ");
+                let languages = entry
+                    .languages
+                    .iter()
+                    .map(|(language, capability)| {
+                        let maturity = rule_maturity_label(capability.maturity);
+                        let capabilities = capability.capabilities.join("+");
+                        format!("{language}={maturity}[{capabilities}]")
                     })
-                    .unwrap_or_default();
-                let languages = entry["languages"]
-                    .as_object()
-                    .map(|values| {
-                        values
-                            .iter()
-                            .map(|(language, capability)| {
-                                let maturity = capability["maturity"].as_str().unwrap_or("unknown");
-                                let capabilities = capability["capabilities"]
-                                    .as_array()
-                                    .map(|values| {
-                                        values
-                                            .iter()
-                                            .filter_map(|value| value.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join("+")
-                                    })
-                                    .unwrap_or_default();
-                                format!("{language}={maturity}[{capabilities}]")
-                            })
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 use std::fmt::Write as _;
                 let _ = writeln!(
                     out,
                     "{}\n  analysis: {}\n  family: {}\n  subjects: {}\n  maturity: {}\n  semantic version: {}\n  validation basis: {}\n  default enabled: {}\n  enforceable: {}\n  observation: {} ({})\n  description: {}\n  guidance: {}\n  languages: {}\n  measurements: {}\n",
-                    entry["rule"].as_str().unwrap_or_default(),
-                    entry["analysis"].as_str().unwrap_or_default(),
-                    entry["family"].as_str().unwrap_or_default(),
+                    entry.rule,
+                    entry.analysis,
+                    entry.family,
                     subjects,
-                    entry["maturity"].as_str().unwrap_or_default(),
-                    entry["semantic_version"].as_str().unwrap_or_default(),
-                    entry["validation_basis"].as_str().unwrap_or_default(),
-                    entry["default_enabled"].as_bool().unwrap_or_default(),
-                    entry["enforceable"].as_bool().unwrap_or_default(),
-                    entry["observation"]["source"].as_str().unwrap_or_default(),
-                    entry["observation"]["unit"].as_str().unwrap_or_default(),
-                    entry["description"].as_str().unwrap_or_default(),
-                    entry["guidance"].as_str().unwrap_or_default(),
+                    rule_maturity_label(entry.maturity),
+                    entry.semantic_version,
+                    entry.validation_basis,
+                    entry.default_enabled,
+                    entry.enforceable,
+                    entry.observation.source,
+                    entry.observation.unit,
+                    entry.description,
+                    entry.guidance,
                     languages,
-                    entry["measurements"]
-                        .as_array()
-                        .map(|values| values
-                            .iter()
-                            .filter_map(|value| value.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", "))
-                        .unwrap_or_default(),
+                    entry.measurements.join(", "),
                 );
             }
             out
         }
     };
     write_text_output(None, &rendered)
+}
+
+fn rule_maturity_label(maturity: api::RuleMaturity) -> &'static str {
+    match maturity {
+        api::RuleMaturity::Preview => "preview",
+        api::RuleMaturity::Stable => "stable",
+    }
 }
 
 pub(super) fn render_config_view(view: &EffectiveConfigView, format: TextFormatArg) -> Result<()> {

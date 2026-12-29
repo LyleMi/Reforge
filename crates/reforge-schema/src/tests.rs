@@ -112,6 +112,13 @@ fn compact_round_trip_and_old_field_rejection() {
             .insert(field.into(), serde_json::json!({}));
         assert!(serde_json::from_value::<Report>(value).is_err());
     }
+
+    let mut with_witness = serde_json::to_value(&report).unwrap();
+    with_witness["issues"][0]["evidence"][0]
+        .as_object_mut()
+        .unwrap()
+        .insert("witness".into(), serde_json::json!({}));
+    assert!(serde_json::from_value::<Report>(with_witness).is_err());
 }
 
 #[test]
@@ -346,7 +353,7 @@ fn coverage_round_trip_rejects_the_transitional_rule_shape() {
 #[test]
 fn issue_analysis_must_name_coverage() {
     let mut value = large_file_report();
-    value.issues[0].analysis = "dataflow".into();
+    value.issues[0].analysis = "acme.security".into();
     assert!(
         value
             .validate()
@@ -354,16 +361,6 @@ fn issue_analysis_must_name_coverage() {
             .to_string()
             .contains("absent from coverage")
     );
-}
-
-#[test]
-fn dataflow_evidence_identity_includes_policy_source_and_sink() {
-    let rule = "reforge.dataflow.adapter_flow_bypass";
-    let first = Evidence::new(rule, "flow:http:source-a:sink-a", "bypass");
-    let different_source = Evidence::new(rule, "flow:http:source-b:sink-a", "bypass");
-    let different_sink = Evidence::new(rule, "flow:http:source-a:sink-b", "bypass");
-    assert_ne!(first.id, different_source.id);
-    assert_ne!(first.id, different_sink.id);
 }
 
 #[test]

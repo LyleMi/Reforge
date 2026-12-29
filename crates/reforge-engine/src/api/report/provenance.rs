@@ -1,14 +1,15 @@
-use super::*;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::api::config::{Analysis, Config};
+use crate::execution::EffectiveConfig;
+use crate::model::RunResult;
 
 pub(super) fn report_provenance(
     run: &RunResult,
     config: &Config,
 ) -> reforge_schema::ReportProvenance {
-    let effective = crate::scan::config::effective_scan_config_with(
-        &config.effective_config(PathBuf::from("."), true),
-        Some(&config.engine),
-    )
-    .expect("validated config must resolve effective settings");
+    let effective = config.resolved_config(PathBuf::from("."), true);
     reforge_schema::ReportProvenance {
         identity_scheme: reforge_schema::IDENTITY_SCHEME.into(),
         scope_digest: provenance_digest("scope", &scope_values(run, config, &effective)),
@@ -20,7 +21,7 @@ pub(super) fn report_provenance(
 fn scope_values(
     run: &RunResult,
     config: &Config,
-    effective: &crate::scan::config::ResolvedConfig,
+    effective: &crate::config::ResolvedConfig,
 ) -> Vec<String> {
     let mut values = vec![
         format!("include_hidden={}", config.scope.include_hidden),
@@ -62,7 +63,7 @@ fn scope_values(
 
 fn analysis_provenance(
     config: &Config,
-    effective: &crate::scan::config::ResolvedConfig,
+    effective: &crate::config::ResolvedConfig,
 ) -> BTreeMap<String, reforge_schema::AnalysisProvenance> {
     config
         .enabled
@@ -71,11 +72,9 @@ fn analysis_provenance(
             let analysis_name = analysis.as_str();
             let config_values = match *analysis {
                 Analysis::Codebase => normalized_codebase_config_values(&effective.args),
-                Analysis::Dataflow => normalized_dataflow_config_values(&effective.data_flow),
             };
             let policy_value = match *analysis {
                 Analysis::Codebase => normalized_architecture_policy(&effective.architecture),
-                Analysis::Dataflow => normalized_dataflow_policies(&effective.data_flow),
             };
             let enforced_for_analysis = config
                 .rules
@@ -105,9 +104,9 @@ fn analysis_provenance(
 
 fn rule_provenance(
     config: &Config,
-    effective: &crate::scan::config::ResolvedConfig,
+    effective: &crate::config::ResolvedConfig,
 ) -> BTreeMap<String, reforge_schema::RuleProvenance> {
-    crate::detectors::manifest::rule_registry()
+    crate::manifest::rule_registry()
         .iter()
         .filter(|spec| {
             config
@@ -123,7 +122,7 @@ fn rule_provenance(
                     .to_string(),
                 config.rule_enforced(&spec.rule).to_string(),
             ];
-            eval_parts.extend(effective_rule_parameters(spec.kind, effective));
+            eval_parts.extend(effective_rule_parameters(spec.config_binding, effective));
             (
                 spec.rule.clone(),
                 reforge_schema::RuleProvenance {
@@ -139,187 +138,71 @@ fn rule_provenance(
 /// Unrelated keys (such as `codebase.churn` or thresholds of other rules) never
 /// perturb this rule's evaluation digest.
 fn effective_rule_parameters(
-    kind: Rule,
-    effective: &crate::scan::config::ResolvedConfig,
+    binding: crate::model::RuleConfigBinding,
+    effective: &crate::config::ResolvedConfig,
 ) -> Vec<String> {
-    match kind {
-        Rule::ArchitectureContract => {
-            vec![normalized_architecture_policy(&effective.architecture)]
-        }
-        Rule::AdapterFlowBypass | Rule::ExcessiveRelay | Rule::FlowFanOut => {
-            dataflow_rule_parameters(kind, &effective.data_flow)
-        }
-        _ => codebase_rule_parameters(kind, &effective.args),
+    use crate::model::RuleConfigBinding as B;
+    match binding {
+        B::None => Vec::new(),
+        B::Architecture => vec![normalized_architecture_policy(&effective.architecture)],
+        _ => codebase_rule_parameters(binding, &effective.args),
     }
 }
 
-fn dataflow_rule_parameters(kind: Rule, df: &crate::scan::config::DataFlowConfig) -> Vec<String> {
-    let mut params = normalized_dataflow_search_values(df);
-    match kind {
-        Rule::AdapterFlowBypass => params.push(normalized_dataflow_policies(df)),
-        Rule::ExcessiveRelay => params.extend([
-            format!("min_function_hops={}", df.min_function_hops),
-            format!("min_module_hops={}", df.min_module_hops),
-            format!("min_relay_percent={}", df.min_relay_percent),
-        ]),
-        Rule::FlowFanOut => params.extend([
-            format!("min_sinks={}", df.min_sinks),
-            format!("min_modules={}", df.min_modules),
-        ]),
-        _ => {}
-    }
-    params
-}
-
-fn codebase_rule_parameters(kind: Rule, args: &EffectiveConfig) -> Vec<String> {
-    match kind {
-        Rule::LargeFile => vec![format!("max_file_lines={}", args.max_file_lines)],
-        Rule::LargeDirectory | Rule::DirectoryDrift | Rule::GenericBucketDrift => {
-            vec![format!("max_dir_files={}", args.max_dir_files)]
-        }
-        Rule::DuplicateFile => vec![format!(
+fn codebase_rule_parameters(
+    binding: crate::model::RuleConfigBinding,
+    args: &EffectiveConfig,
+) -> Vec<String> {
+    use crate::model::RuleConfigBinding as B;
+    let thresholds = &args.thresholds;
+    match binding {
+        B::LargeFile => vec![format!("max_file_lines={}", thresholds.max_file_lines)],
+        B::DuplicateFile => vec![format!(
             "min_duplicate_file_lines={}",
             args.min_duplicate_file_lines
         )],
-        Rule::SimilarFunctions => vec![
-            format!("min_similar_functions={}", args.min_similar_functions),
-            format!("min_function_tokens={}", args.min_function_tokens),
-            format!("function_similarity={:.6}", args.function_similarity),
-        ],
-        Rule::LongFunction => vec![format!("max_function_lines={}", args.max_function_lines)],
-        Rule::ComplexFunction => vec![format!(
+        B::LongFunction => vec![format!(
+            "max_function_lines={}",
+            thresholds.max_function_lines
+        )],
+        B::ComplexFunction => vec![format!(
             "max_function_complexity={}",
-            args.max_function_complexity
+            thresholds.max_function_complexity
         )],
-        Rule::DeepNesting => vec![format!("max_nesting_depth={}", args.max_nesting_depth)],
-        Rule::ManyParameters => vec![format!(
-            "max_function_parameters={}",
-            args.max_function_parameters
+        B::DeepNesting => vec![format!(
+            "max_nesting_depth={}",
+            thresholds.max_nesting_depth
         )],
-        Rule::LargeType => vec![
-            format!("max_type_lines={}", args.max_type_lines),
-            format!("max_type_members={}", args.max_type_members),
+        B::LargeType => vec![
+            format!("max_type_lines={}", thresholds.max_type_lines),
+            format!("max_type_members={}", thresholds.max_type_members),
         ],
-        Rule::LargePublicSurface => vec![format!("max_public_items={}", args.max_public_items)],
-        Rule::ImportHeavyFile => vec![format!("max_imports={}", args.max_imports)],
-        Rule::FunctionProliferation => vec![
-            format!(
-                "max_functions_per_file={}",
-                args.function_proliferation.max_functions_per_file
-            ),
-            format!(
-                "max_functions_per_100_lines={}",
-                args.function_proliferation.max_functions_per_100_lines
-            ),
-            format!(
-                "max_small_function_ratio={}",
-                args.function_proliferation.max_small_function_ratio
-            ),
-        ],
-        Rule::LowModuleCohesion => vec![
-            format!("min_module_functions={}", args.min_module_functions),
-            format!(
-                "min_clustered_function_percent={}",
-                args.min_clustered_function_percent
-            ),
-        ],
-        Rule::RepeatedLiteral | Rule::RepeatedErrorPattern | Rule::ConfigKeyDrift => vec![format!(
-            "min_repeated_literal_occurrences={}",
-            args.min_repeated_literal_occurrences
-        )],
-        Rule::DataClump
-        | Rule::TestDuplication
-        | Rule::ParallelImplementation
-        | Rule::ShadowedAbstraction
-        | Rule::DuplicateTypeShape
-        | Rule::FixtureFactoryDrift => vec![format!(
-            "min_data_clump_occurrences={}",
-            args.min_data_clump_occurrences
-        )],
         _ => Vec::new(),
     }
 }
 
 fn normalized_codebase_config_values(args: &EffectiveConfig) -> Vec<String> {
     // Excludes churn fields since churn does not govern any analysis rule.
+    let thresholds = &args.thresholds;
     vec![
-        format!("max_file_lines={}", args.max_file_lines),
+        format!("max_file_lines={}", thresholds.max_file_lines),
         format!("min_duplicate_file_lines={}", args.min_duplicate_file_lines),
-        format!("max_dir_files={}", args.max_dir_files),
-        format!("min_similar_functions={}", args.min_similar_functions),
-        format!("min_function_tokens={}", args.min_function_tokens),
-        format!("function_similarity={:.6}", args.function_similarity),
-        format!("max_function_lines={}", args.max_function_lines),
-        format!("max_function_complexity={}", args.max_function_complexity),
-        format!("max_nesting_depth={}", args.max_nesting_depth),
-        format!("max_function_parameters={}", args.max_function_parameters),
-        format!("max_type_lines={}", args.max_type_lines),
-        format!("max_type_members={}", args.max_type_members),
-        format!("max_imports={}", args.max_imports),
-        format!("max_public_items={}", args.max_public_items),
+        format!("max_function_lines={}", thresholds.max_function_lines),
         format!(
-            "max_functions_per_file={}",
-            args.function_proliferation.max_functions_per_file
+            "max_function_complexity={}",
+            thresholds.max_function_complexity
         ),
-        format!(
-            "max_functions_per_100_lines={}",
-            args.function_proliferation.max_functions_per_100_lines
-        ),
-        format!(
-            "max_small_function_ratio={}",
-            args.function_proliferation.max_small_function_ratio
-        ),
-        format!("min_module_functions={}", args.min_module_functions),
-        format!(
-            "min_clustered_function_percent={}",
-            args.min_clustered_function_percent
-        ),
-        format!(
-            "min_repeated_literal_occurrences={}",
-            args.min_repeated_literal_occurrences
-        ),
-        format!(
-            "min_data_clump_occurrences={}",
-            args.min_data_clump_occurrences
-        ),
+        format!("max_nesting_depth={}", thresholds.max_nesting_depth),
+        format!("max_type_lines={}", thresholds.max_type_lines),
+        format!("max_type_members={}", thresholds.max_type_members),
     ]
 }
 
-fn normalized_dataflow_search_values(df: &crate::scan::config::DataFlowConfig) -> Vec<String> {
-    vec![
-        format!("max_function_hops={}", df.max_function_hops),
-        format!("max_path_steps={}", df.max_path_steps),
-        format!("max_module_hops={}", df.max_module_hops),
-        format!("max_paths_per_source={}", df.max_paths_per_source),
-        format!("max_sinks_per_source={}", df.max_sinks_per_source),
-        format!("work_budget={}", df.work_budget),
-    ]
-}
-
-fn normalized_dataflow_config_values(df: &crate::scan::config::DataFlowConfig) -> Vec<String> {
-    let mut values = normalized_dataflow_search_values(df);
-    values.extend([
-        format!("min_function_hops={}", df.min_function_hops),
-        format!("min_module_hops={}", df.min_module_hops),
-        format!("min_relay_percent={}", df.min_relay_percent),
-        format!("min_sinks={}", df.min_sinks),
-        format!("min_modules={}", df.min_modules),
-    ]);
-    values
-}
-
-fn normalized_architecture_policy(arch: &crate::scan::config::ArchitectureConfig) -> String {
+fn normalized_architecture_policy(arch: &crate::config::ArchitectureConfig) -> String {
     let mut normalized = arch.clone();
     normalized.layers.sort_by(|a, b| a.name.cmp(&b.name));
-    normalized.owners.sort_by(|a, b| a.name.cmp(&b.name));
-    normalized.effects.sort_by(|a, b| a.name.cmp(&b.name));
+    normalized.capabilities.sort_by(|a, b| a.name.cmp(&b.name));
     serde_json::to_string(&normalized).unwrap_or_default()
-}
-
-fn normalized_dataflow_policies(df: &crate::scan::config::DataFlowConfig) -> String {
-    let mut boundaries = df.boundaries.clone();
-    boundaries.sort_by(|a, b| a.name.cmp(&b.name));
-    serde_json::to_string(&boundaries).unwrap_or_default()
 }
 
 fn provenance_digest(label: &str, values: &[String]) -> String {
@@ -346,7 +229,6 @@ mod tests {
             summary: crate::model::RunSummary {
                 scanned_files: 0,
                 detected_evidence_count: 0,
-                similar_function_group_count: 0,
                 duration_ms: 0,
                 churn: crate::model::ChurnSummary {
                     mode: crate::execution::ChurnMode::Off,
@@ -360,7 +242,6 @@ mod tests {
             stats: crate::model::RunStats::default(),
             raw_metrics: crate::model::RawMetrics::default(),
             suppression_summary: crate::model::SuppressionSummary::default(),
-            flow_analysis: crate::model::FlowAnalysisSummary::default(),
             parse_failures: Vec::new(),
             source_failures: Vec::new(),
             rule_execution: BTreeMap::new(),
@@ -387,11 +268,11 @@ mod tests {
     fn provenance_ignores_churn_and_hashes_normalized_per_rule_config() {
         let run = dummy_run();
         let baseline = Config::parse_toml(
-            "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[codebase]\npreset = \"balanced\"\nchurn = \"auto\"\n",
+            "version = 2\n[analysis]\nenabled = [\"codebase\"]\n[codebase]\npreset = \"balanced\"\nchurn = \"auto\"\n",
         )
         .unwrap();
         let with_churn_off_and_explicit_default = Config::parse_toml(
-            "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[codebase]\nmax-file-lines = 800\nchurn = \"off\"\nchurn-window-days = 30\n",
+            "version = 2\n[analysis]\nenabled = [\"codebase\"]\n[codebase]\nmax-file-lines = 2000\nchurn = \"off\"\nchurn-window-days = 30\n",
         )
         .unwrap();
 
@@ -400,7 +281,7 @@ mod tests {
         assert_eq!(p_base, p_same);
 
         let changed_file_limit = Config::parse_toml(
-            "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[codebase]\nmax-file-lines = 500\n",
+            "version = 2\n[analysis]\nenabled = [\"codebase\"]\n[codebase]\nmax-file-lines = 500\n",
         )
         .unwrap();
         let p_file = report_provenance(&run, &changed_file_limit);
@@ -412,30 +293,65 @@ mod tests {
             p_base.rules["reforge.codebase.long_function"],
             p_file.rules["reforge.codebase.long_function"]
         );
-        assert_eq!(p_base.analyses["dataflow"], p_file.analyses["dataflow"]);
     }
 
     #[test]
-    fn codebase_enforced_rules_do_not_perturb_dataflow_policy_digest() {
+    fn architecture_capabilities_perturb_and_normalize_policy_digest() {
         let run = dummy_run();
         let base =
-            Config::parse_toml("version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n")
-                .unwrap();
-        let mut with_enforced = base.clone();
-        with_enforced
-            .rules
-            .enforced
-            .insert("reforge.codebase.large_file".into());
+            Config::parse_toml("version = 2\n[analysis]\nenabled = [\"codebase\"]\n").unwrap();
+        let order_a = Config::parse_toml(
+            r#"
+version = 2
+[analysis]
+enabled = ["codebase"]
+
+[[architecture.capabilities]]
+name = "alpha"
+owner-paths = ["src/a/**"]
+forbid-calls = ["raw_parse"]
+
+[[architecture.capabilities]]
+name = "beta"
+owner-paths = ["src/b/**"]
+forbid-ast-patterns = [
+  { kind = "untyped-key-access", keys = ["k1", "k2", "k3"], min-keys = 3 },
+]
+"#,
+        )
+        .unwrap();
+        let order_b = Config::parse_toml(
+            r#"
+version = 2
+[analysis]
+enabled = ["codebase"]
+
+[[architecture.capabilities]]
+name = "beta"
+owner-paths = ["src/b/**"]
+forbid-ast-patterns = [
+  { kind = "untyped-key-access", keys = ["k1", "k2", "k3"], min-keys = 3 },
+]
+
+[[architecture.capabilities]]
+name = "alpha"
+owner-paths = ["src/a/**"]
+forbid-calls = ["raw_parse"]
+"#,
+        )
+        .unwrap();
 
         let p_base = report_provenance(&run, &base);
-        let p_enforced = report_provenance(&run, &with_enforced);
+        let p_a = report_provenance(&run, &order_a);
+        let p_b = report_provenance(&run, &order_b);
         assert_ne!(
             p_base.analyses["codebase"].policy_digest,
-            p_enforced.analyses["codebase"].policy_digest
+            p_a.analyses["codebase"].policy_digest
         );
-        assert_eq!(
-            p_base.analyses["dataflow"].policy_digest,
-            p_enforced.analyses["dataflow"].policy_digest
+        assert_ne!(
+            p_base.rules["reforge.codebase.architecture_contract"].evaluation_digest,
+            p_a.rules["reforge.codebase.architecture_contract"].evaluation_digest
         );
+        assert_eq!(p_a, p_b);
     }
 }

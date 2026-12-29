@@ -51,7 +51,7 @@ fn custom_config_filename_is_accepted_without_basename_restriction() {
     );
     let view: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
     assert_eq!(view["values"]["codebase"]["preset"], "strict");
-    assert_eq!(view["values"]["codebase"]["max-function-lines"], 60);
+    assert_eq!(view["values"]["codebase"]["max-function-lines"], 150);
 
     let analyzed = binary()
         .args([
@@ -146,15 +146,10 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
 
     let json_a = ws.join("out-a/report.json");
     let sarif_a = ws.join("out-a/report.sarif");
-    let html_a = ws.join("out-a/report.html");
     let json_b = ws.join("out-b/report.json");
     let sarif_b = ws.join("out-b/report.sarif");
-    let html_b = ws.join("out-b/report.html");
 
-    let run = |json: &std::path::Path,
-               sarif: &std::path::Path,
-               html: &std::path::Path,
-               extra: &[&str]| {
+    let run = |json: &std::path::Path, sarif: &std::path::Path, extra: &[&str]| {
         binary()
             .args([
                 "analyze",
@@ -165,8 +160,6 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
                 json.to_str().unwrap(),
                 "--sarif-output",
                 sarif.to_str().unwrap(),
-                "--html-output",
-                html.to_str().unwrap(),
                 "--reproducible",
             ])
             .args(extra)
@@ -174,7 +167,7 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
             .unwrap()
     };
 
-    let first = run(&json_a, &sarif_a, &html_a, &[]);
+    let first = run(&json_a, &sarif_a, &[]);
     assert!(
         first.status.success(),
         "{}",
@@ -185,16 +178,14 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
             .contains(&format!("schema {}", reforge_schema::REPORT_SCHEMA_VERSION))
     );
 
-    let second = run(&json_b, &sarif_b, &html_b, &[]);
+    let second = run(&json_b, &sarif_b, &[]);
     assert!(second.status.success());
 
-    // All three sidecar formats must be valid and byte-identical under --reproducible.
+    // Sidecar formats must be valid and byte-identical under --reproducible.
     let json_bytes_a = std::fs::read(&json_a).unwrap();
     let sarif_bytes_a = std::fs::read(&sarif_a).unwrap();
-    let html_bytes_a = std::fs::read(&html_a).unwrap();
     assert_eq!(json_bytes_a, std::fs::read(&json_b).unwrap());
     assert_eq!(sarif_bytes_a, std::fs::read(&sarif_b).unwrap());
-    assert_eq!(html_bytes_a, std::fs::read(&html_b).unwrap());
 
     let parsed_json: serde_json::Value = serde_json::from_slice(&json_bytes_a).unwrap();
     assert_eq!(
@@ -208,16 +199,13 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
         parsed_sarif["runs"][0]["results"].as_array().unwrap().len(),
         1
     );
-    assert!(String::from_utf8_lossy(&html_bytes_a).contains("<title>Reforge report"));
 
     // Sidecars must still be emitted even when a gate fails.
     let json_gate = ws.join("gate/report.json");
     let sarif_gate = ws.join("gate/report.sarif");
-    let html_gate = ws.join("gate/report.html");
     let gated = run(
         &json_gate,
         &sarif_gate,
-        &html_gate,
         &[
             "--gate",
             "all",
@@ -228,7 +216,6 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
     assert!(!gated.status.success());
     assert!(json_gate.is_file());
     assert!(sarif_gate.is_file());
-    assert!(html_gate.is_file());
 }
 
 #[test]
@@ -253,20 +240,14 @@ fn config_show_reflects_all_preset_driven_thresholds() {
     );
     let view: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let codebase = &view["values"]["codebase"];
-    assert_eq!(codebase["max-dir-files"], 60);
-    assert_eq!(codebase["max-function-lines"], 120);
-    assert_eq!(codebase["max-function-complexity"], 20);
-    assert_eq!(codebase["max-nesting-depth"], 5);
-    assert_eq!(codebase["max-type-lines"], 400);
-    assert_eq!(codebase["min-module-functions"], 30);
-    assert_eq!(codebase["min-clustered-function-percent"], 60);
-    assert_eq!(codebase["function-similarity"], 0.9);
+    assert_eq!(codebase["max-file-lines"], 3000);
+    assert_eq!(codebase["max-function-lines"], 350);
+    assert_eq!(codebase["max-function-complexity"], 50);
+    assert_eq!(codebase["max-nesting-depth"], 8);
+    assert_eq!(codebase["max-type-lines"], 900);
+    assert_eq!(codebase["max-type-members"], 100);
     assert_eq!(
         view["sources"]["codebase.max-function-lines"],
-        "relaxed preset (cli --set)"
-    );
-    assert_eq!(
-        view["sources"]["codebase.function-similarity"],
         "relaxed preset (cli --set)"
     );
 }

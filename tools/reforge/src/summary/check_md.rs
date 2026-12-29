@@ -1,55 +1,20 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+
+use crate::check::{CheckCoverageSummary, CheckFinding, CheckOutput, UnknownBaselineEntry};
 
 use super::{
-    LimitationJson, LocationJson, MAX_LIST_ITEMS, MAX_TABLE_ITEMS, SummaryCommand, SuppressionJson,
-    append_stale_suppressions_section, append_suppression_bullets, fmt_location,
-    format_limitation_map, md_cell, merge_limitation_counts, status_label,
+    MAX_LIST_ITEMS, MAX_TABLE_ITEMS, SummaryCommand, append_stale_suppressions_section,
+    append_suppression_bullets, format_limitation_map, md_cell, merge_limitation_counts,
+    status_label,
 };
-
-#[derive(Debug, Deserialize)]
-struct CheckReportJson {
-    status: String,
-    scope: String,
-    changed_files: Vec<String>,
-    finding_count: usize,
-    #[serde(default)]
-    skipped_preexisting: usize,
-    #[serde(default)]
-    config_changes_allowed: bool,
-    #[serde(default)]
-    unknown_baseline: Vec<UnknownBaselineJson>,
-    #[serde(default)]
-    coverage: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
-    suppression: Option<SuppressionJson>,
-    findings: Vec<CheckFindingJson>,
-}
-
-#[derive(Debug, Deserialize)]
-struct UnknownBaselineJson {
-    issue_id: String,
-    reason: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct CheckFindingJson {
-    rule: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    changed_locations: Vec<LocationJson>,
-}
 
 pub(super) fn render_check_summary(
     raw_json: &str,
     cmd: &SummaryCommand,
 ) -> Result<(usize, String)> {
-    let report: CheckReportJson = serde_json::from_str(raw_json)
+    let report: CheckOutput = serde_json::from_str(raw_json)
         .context("input JSON is not a valid `reforge check` report")?;
     let exit_code = cmd.exit_code.unwrap_or_else(|| {
         if report.status == "pass"
@@ -101,7 +66,7 @@ pub(super) fn render_check_summary(
     Ok((report.finding_count, format!("{}\n", lines.join("\n"))))
 }
 
-fn append_check_findings_table(lines: &mut Vec<String>, findings: &[CheckFindingJson]) {
+fn append_check_findings_table(lines: &mut Vec<String>, findings: &[CheckFinding]) {
     if findings.is_empty() {
         return;
     }
@@ -115,7 +80,7 @@ fn append_check_findings_table(lines: &mut Vec<String>, findings: &[CheckFinding
         let loc = finding
             .changed_locations
             .first()
-            .map(fmt_location)
+            .map(|loc| loc.display())
             .unwrap_or_else(|| "-".to_string());
         let msg = if finding.message.is_empty() {
             finding.title.as_str()
@@ -139,7 +104,7 @@ fn append_check_findings_table(lines: &mut Vec<String>, findings: &[CheckFinding
     lines.push(String::new());
 }
 
-fn append_unknown_baseline_section(lines: &mut Vec<String>, entries: &[UnknownBaselineJson]) {
+fn append_unknown_baseline_section(lines: &mut Vec<String>, entries: &[UnknownBaselineEntry]) {
     if entries.is_empty() {
         return;
     }
@@ -156,7 +121,7 @@ fn append_unknown_baseline_section(lines: &mut Vec<String>, entries: &[UnknownBa
 
 fn append_check_coverage_section(
     lines: &mut Vec<String>,
-    coverage: &BTreeMap<String, serde_json::Value>,
+    coverage: &BTreeMap<String, CheckCoverageSummary>,
 ) {
     lines.extend(["### Coverage receipts".to_string(), String::new()]);
     if coverage.is_empty() {
@@ -172,46 +137,67 @@ fn append_check_coverage_section(
         "| --- | --- | --- | --- | --- |".to_string(),
     ]);
     for (analysis, cov) in coverage {
-        let status = cov
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown");
-        let scanned_files = cov
-            .get("scanned_files")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let lang_entries = cov
-            .get("languages")
-            .and_then(serde_json::Value::as_object)
-            .map(|langs| {
-                langs
-                    .iter()
-                    .map(|(lang, st)| {
-                        format!(
-                            "`{}` ({})",
-                            md_cell(lang),
-                            md_cell(st.as_str().unwrap_or("unknown"))
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "none".to_string());
+        let lang_entries = if cov.languages.is_empty() {
+            "none".to_string()
+        } else {
+            cov.languages
+                .iter()
+                .map(|(lang, status)| format!("`{}` ({})", md_cell(lang), md_cell(status.as_str())))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let mut lims = BTreeMap::<String, usize>::new();
-        if let Some(arr) = cov.get("limitations")
-            && let Ok(parsed) = serde_json::from_value::<Vec<LimitationJson>>(arr.clone())
-        {
-            merge_limitation_counts(&mut lims, &parsed);
-        }
+        merge_limitation_counts(&mut lims, &cov.limitations);
         lines.push(format!(
             "| `{}` | `{}` | {} | {} | {} |",
             md_cell(analysis),
-            md_cell(status),
-            scanned_files,
+            md_cell(cov.status.as_str()),
+            cov.scanned_files,
             lang_entries,
             format_limitation_map(&lims)
         ));
     }
     lines.push(String::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::summary::SummaryMode;
+
+    #[test]
+    fn deserializes_minimal_check_output_without_optional_fields() {
+        let minimal_json = r#"{
+            "status": "fail",
+            "scope": "working-tree",
+            "changed_files": ["src/app.py"],
+            "finding_count": 1,
+            "findings": [
+                {
+                    "rule": "reforge.codebase.redefined_name",
+                    "message": "duplicate definition",
+                    "changed_locations": [{ "path": "src/app.py", "line": 4 }]
+                }
+            ]
+        }"#;
+        let cmd = SummaryCommand {
+            input: PathBuf::from("check.json"),
+            mode: SummaryMode::Check,
+            output_file: None,
+            append: false,
+            findings_count_file: None,
+            exit_code: None,
+            advisory: false,
+            analysis: None,
+            sarif_file: None,
+        };
+        let (count, md) = render_check_summary(minimal_json, &cmd).unwrap();
+        assert_eq!(count, 1);
+        assert!(md.contains("## Reforge (`check`)"));
+        assert!(md.contains("`reforge.codebase.redefined_name`"));
+        assert!(md.contains("`src/app.py:4`"));
+        assert!(md.contains("duplicate definition"));
+    }
 }

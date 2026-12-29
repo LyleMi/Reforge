@@ -1,5 +1,8 @@
-use super::*;
-use reforge_schema::{BaselineState, CoverageStatus, Issue, IssueKind, RuleActivation};
+use std::collections::BTreeSet;
+
+use reforge_schema::{BaselineState, CoverageStatus, Issue, IssueKind, Report, RuleActivation};
+
+use super::GateArg;
 
 /// Explicit repository acceptance rules can include preview advisories. This
 /// does not promote them to calibrated policy issues or change report kinds.

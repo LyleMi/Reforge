@@ -1,4 +1,6 @@
-use super::*;
+use serde::{Deserialize, Serialize};
+
+use super::MetricId;
 
 macro_rules! define_rules {
     ($($variant:ident => ($name:literal, $full:literal)),+ $(,)?) => {
@@ -35,48 +37,16 @@ macro_rules! define_rules {
 
 define_rules!(
     LargeFile => ("large_file", "reforge.codebase.large_file"),
-    LargeDirectory => ("large_directory", "reforge.codebase.large_directory"),
-    DebtMarker => ("debt_marker", "reforge.codebase.debt_marker"),
-    CommentHygiene => ("comment_hygiene", "reforge.codebase.comment_hygiene"),
-    SimilarFunctions => ("similar_functions", "reforge.codebase.similar_functions"),
     LongFunction => ("long_function", "reforge.codebase.long_function"),
     ComplexFunction => ("complex_function", "reforge.codebase.complex_function"),
     DeepNesting => ("deep_nesting", "reforge.codebase.deep_nesting"),
-    ManyParameters => ("many_parameters", "reforge.codebase.many_parameters"),
     LargeType => ("large_type", "reforge.codebase.large_type"),
-    LargePublicSurface => ("large_public_surface", "reforge.codebase.large_public_surface"),
-    ImportHeavyFile => ("import_heavy_file", "reforge.codebase.import_heavy_file"),
-    FunctionProliferation => ("function_proliferation", "reforge.codebase.function_proliferation"),
-    LowModuleCohesion => ("low_module_cohesion", "reforge.codebase.low_module_cohesion"),
     RedefinedName => ("redefined_name", "reforge.codebase.redefined_name"),
     DuplicateFile => ("duplicate_file", "reforge.codebase.duplicate_file"),
-    UnusedFunction => ("unused_function", "reforge.codebase.unused_function"),
-    RepeatedLiteral => ("repeated_literal", "reforge.codebase.repeated_literal"),
-    RepeatedErrorPattern => ("repeated_error_pattern", "reforge.codebase.repeated_error_pattern"),
-    TestDuplication => ("test_duplication", "reforge.codebase.test_duplication"),
-    HappyPathOnlyTests => ("happy_path_only_tests", "reforge.codebase.happy_path_only_tests"),
-    FileNamingDrift => ("file_naming_drift", "reforge.codebase.file_naming_drift"),
-    DirectoryDrift => ("directory_drift", "reforge.codebase.directory_drift"),
-    DataClump => ("data_clump", "reforge.codebase.data_clump"),
-    ParallelImplementation => ("parallel_implementation", "reforge.codebase.parallel_implementation"),
-    ShadowedAbstraction => ("shadowed_abstraction", "reforge.codebase.shadowed_abstraction"),
-    DuplicateTypeShape => ("duplicate_type_shape", "reforge.codebase.duplicate_type_shape"),
-    ConfigKeyDrift => ("config_key_drift", "reforge.codebase.config_key_drift"),
-    FixtureFactoryDrift => ("fixture_factory_drift", "reforge.codebase.fixture_factory_drift"),
-    GenericBucketDrift => ("generic_bucket_drift", "reforge.codebase.generic_bucket_drift"),
-    AdapterBoundaryBypass => ("adapter_boundary_bypass", "reforge.codebase.adapter_boundary_bypass"),
-    AdapterFlowBypass => ("adapter_flow_bypass", "reforge.dataflow.adapter_flow_bypass"),
-    ExcessiveRelay => ("excessive_relay", "reforge.dataflow.excessive_relay"),
-    FlowFanOut => ("flow_fan_out", "reforge.dataflow.flow_fan_out"),
-    StaleCompatibilityPath => ("stale_compatibility_path", "reforge.codebase.stale_compatibility_path"),
     DependencyCycle => ("dependency_cycle", "reforge.codebase.dependency_cycle"),
-    DependencyHub => ("dependency_hub", "reforge.codebase.dependency_hub"),
-    VocabularyDrift => ("vocabulary_drift", "reforge.codebase.vocabulary_drift"),
-    SplitResourceOwnership => ("split_resource_ownership", "reforge.codebase.split_resource_ownership"),
-    IgnoredBoundaryInput => ("ignored_boundary_input", "reforge.codebase.ignored_boundary_input"),
-    DeviantEntryGuard => ("deviant_entry_guard", "reforge.codebase.deviant_entry_guard"),
     AntiGaming => ("anti_gaming", "reforge.codebase.anti_gaming"),
     ArchitectureContract => ("architecture_contract", "reforge.codebase.architecture_contract"),
+    ArtificialFragmentation => ("artificial_fragmentation", "reforge.codebase.artificial_fragmentation"),
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -111,7 +81,6 @@ pub enum ObservationSource {
     Types,
     FunctionPairs,
     DependencyNodes,
-    DataflowSources,
 }
 
 impl ObservationSource {
@@ -124,7 +93,6 @@ impl ObservationSource {
             Self::Types => "types",
             Self::FunctionPairs => "function_pairs",
             Self::DependencyNodes => "dependency_nodes",
-            Self::DataflowSources => "dataflow_sources",
         }
     }
 
@@ -137,7 +105,6 @@ impl ObservationSource {
             Self::Types => "types_analyzed",
             Self::FunctionPairs => "function_pairs_compared",
             Self::DependencyNodes => "dependency_nodes_analyzed",
-            Self::DataflowSources => "dataflow_sources_evaluated",
         }
     }
 
@@ -150,7 +117,6 @@ impl ObservationSource {
             Self::Types => "type",
             Self::FunctionPairs => "function_pair",
             Self::DependencyNodes => "dependency_node",
-            Self::DataflowSources => "dataflow_source",
         }
     }
 }
@@ -163,6 +129,9 @@ pub struct RelatedLocation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_key: Option<String>,
 }
+
+pub const UNIT_FILES: &str = "files";
+pub(crate) const PERCENT_SCALE: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DetectedMeasurement {
@@ -207,7 +176,7 @@ mod tests {
             let serde_name = serde_json::to_value(kind).unwrap();
             assert_eq!(serde_name.as_str(), Some(kind.as_str()), "{kind:?}");
             assert_eq!(Rule::from_name(kind.as_str()), Some(kind), "{kind:?}");
-            let spec = crate::detectors::manifest::rule_registry()
+            let spec = crate::manifest::rule_registry()
                 .iter()
                 .find(|entry| entry.kind == kind)
                 .unwrap();

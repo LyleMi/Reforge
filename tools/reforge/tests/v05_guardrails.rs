@@ -102,19 +102,6 @@ name = "core-no-web"
 from = ["src/core/**"]
 forbid-import = ["src/web", "src/cli"]
 exempt = []
-
-[[dataflow.policies]]
-name = "http-client"
-language = "rust"
-protected-paths = ["src/app/**"]
-adapter-paths = ["src/adapters/**"]
-exempt-paths = []
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send"
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send_raw"
 "#;
     let gutted_cfg = r#"version = 2
 [rules]
@@ -127,16 +114,6 @@ name = "core-no-web"
 from = ["src/core/**"]
 forbid-import = ["src/web"]
 exempt = ["src/core/hack.rs"]
-
-[[dataflow.policies]]
-name = "http-client"
-language = "rust"
-protected-paths = ["src/app/**"]
-adapter-paths = ["src/adapters/**"]
-exempt-paths = ["src/app/bypass.rs"]
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send"
 "#;
     ws.write("reforge.toml", strong_cfg);
     ws.write("configs/weaker.toml", gutted_cfg);
@@ -148,14 +125,7 @@ symbol = "crate::transport::send"
     let (files_out, files_json) = ws.check_json(&["--files", "src/app.py"]);
     assert_eq!(files_out.status.code(), Some(1));
     let msgs = finding_messages(&files_json);
-    for expected in [
-        "core-no-web",
-        "src/cli",
-        "src/core/hack.rs",
-        "http-client",
-        "src/app/bypass.rs",
-        "crate::transport::send_raw",
-    ] {
+    for expected in ["core-no-web", "src/cli", "src/core/hack.rs"] {
         assert!(
             msgs.iter().any(|m| m.contains(expected)),
             "expected gutted contract `{expected}` via --files: {msgs:?}"

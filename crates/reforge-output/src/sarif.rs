@@ -196,10 +196,6 @@ fn sarif_result(report: &Report, issue: &Issue) -> serde_json::Value {
     if !related_locations.is_empty() {
         result["relatedLocations"] = serde_json::Value::Array(related_locations);
     }
-    let code_flows = sarif_code_flows(&ordered_evidence);
-    if !code_flows.is_empty() {
-        result["codeFlows"] = serde_json::Value::Array(code_flows);
-    }
     if let Some(state) = baseline.and_then(sarif_baseline_state) {
         result["baselineState"] = state.into();
     }
@@ -239,7 +235,7 @@ fn sarif_properties(
         .into_iter()
         .collect::<Vec<_>>();
     let mut properties = serde_json::json!({
-        "kind": format!("{:?}", issue.kind).to_ascii_lowercase(),
+        "kind": issue.kind.as_str(),
         "family": issue.family
     });
     if !secondary_rules.is_empty() {
@@ -251,32 +247,6 @@ fn sarif_properties(
     properties
 }
 
-fn sarif_code_flows(ordered_evidence: &[&Evidence]) -> Vec<serde_json::Value> {
-    ordered_evidence
-        .iter()
-        .filter_map(|evidence| evidence.witness.as_ref())
-        .filter(|witness| !witness.ordered_steps.is_empty())
-        .map(|witness| {
-            serde_json::json!({
-                "threadFlows": [{
-                    "locations": witness.ordered_steps.iter().map(|step| serde_json::json!({
-                        "location": {
-                            "physicalLocation": physical_location(&step.path, step.line),
-                            "message": { "text": step.operation }
-                        }
-                    })).collect::<Vec<_>>()
-                }]
-            })
-        })
-        .collect()
-}
-
 fn sarif_baseline_state(entry: &BaselineEntry) -> Option<&'static str> {
-    match entry.state {
-        BaselineState::New => Some("new"),
-        BaselineState::Unchanged => Some("unchanged"),
-        BaselineState::Updated => Some("updated"),
-        BaselineState::Absent => Some("absent"),
-        BaselineState::Unknown => None,
-    }
+    (entry.state != BaselineState::Unknown).then(|| entry.state.as_str())
 }

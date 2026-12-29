@@ -30,15 +30,15 @@ For full coding-agent plugins, native Stop hooks (`reforge hook stop`), and CI w
 ## Initialize & analyze
 
 ```sh
-reforge init --profile agent-guard                                       # default guardrail profile (also: starter, full)
-reforge analyze . --reproducible                                         # Codebase analysis
-reforge analyze . --analysis dataflow --output json --reproducible       # Dataflow only
-reforge analyze . --analysis codebase --analysis dataflow --reproducible # Combined (shared index)
+reforge init --profile agent-guard                             # default for `reforge init`: 13 stable deterministic guardrails (also: starter, full)
+reforge analyze . --reproducible                               # Codebase analysis
+reforge analyze . --output json --output-file report.json --reproducible
 ```
 
+- **Profiles:** `agent-guard` (default for `reforge init`; `reforge check` without `reforge.toml` runs its 12 non-contract rules) enables all 13 `stable` deterministic circuit-breaker, topology, contract, and anti-gaming guardrails (zero `preview` heuristic noise for clean convergence in automated hooks/loops); `starter` (default for `reforge analyze` when `reforge.toml` or `[rules]` is omitted) enables 4 core `stable` rules; `full` adds the 19 `preview` advisories for deep manual audits.
 - **Formats:** `--output human|html|json|sarif`, `--output-file PATH`, plus optional single-scan multi-format sidecars (`--json-output PATH`, `--sarif-output PATH`, `--html-output PATH`) to emit multiple formats from one workspace scan.
 - **Step summary:** `reforge summary --input report.json --mode analyze|check` renders Markdown summaries with findings, coverage receipts, and suppression/stale-suppression disclosures.
-- **Debug sidecars (opt-in):** `--metrics-output metrics.json`, `--flow-ir-output flow-ir.json`, `--diagnostics-output diagnostics.json`.
+- **Debug sidecars (opt-in):** `--metrics-output metrics.json`, `--diagnostics-output diagnostics.json`.
 - **Inspect & override:** `reforge config {validate,show}`, `reforge rules --output json`, `--set key=value` (strictly validated TOML literals).
 - **Comments:** `reforge comments pick . --candidates` and `reforge comments clean . --text '...' [--apply | --all --apply]` ([comments.md](comments.md)).
 - **Exit codes:** `0` pass/clean, `1` findings or gate failure, `2` CLI usage error, invalid `reforge.toml`, missing files, or git/IO error.
@@ -64,8 +64,8 @@ reforge map . --output json --output-file map.json
 
 ## Reading reports
 
-- `issues` is the sole decision unit (Schema 28): each `Issue` pairs a typed `subject` with `evidence` (rule ID, measurements, locations, optional ordered Dataflow witness). Reforge emits no health score, severity, priority, or defect probability.
-- Inspect `coverage` (analysis status, per-language receipts, limitations, rule executions) and `suppression` (including `by_rule` and `unused_config_suppressions`) before interpreting zero Issues; Dataflow never renders partial/unresolved paths as exact.
+- `issues` is the sole decision unit (Schema 28): each `Issue` pairs a typed `subject` with `evidence` (rule ID, measurements, locations). Reforge emits no health score, severity, priority, or defect probability.
+- Inspect `coverage` (analysis status, per-language receipts, limitations, rule executions) and `suppression` (including `by_rule` and `unused_config_suppressions`) before interpreting zero Issues.
 
 ## Baselines and CI gates
 
@@ -78,7 +78,7 @@ reforge analyze . --output json --output-file current.json \
 
 - `--gate new`: fails on `new`, `updated`, or `unknown` policy Issues.
 - `--gate all`: fails on every current policy Issue.
-- Fourteen deterministic core rules are `stable` and eligible for `rules.enforce` (`policy` Issues); the remaining 29 heuristic/drift/similarity/dataflow rules stay `preview` (`advisory` Issues unless explicitly gated via `--gate-rule`). Invoking `--gate` with zero enforceable rules and no `--gate-rule` fails explicitly rather than passing silently.
+- Thirteen deterministic core rules are `stable` and eligible for `rules.enforce` (`policy` Issues); the remaining 19 heuristic/drift/similarity rules stay `preview` (`advisory` Issues unless explicitly gated via `--gate-rule`). Invoking `--gate` with zero enforceable rules and no `--gate-rule` fails explicitly rather than passing silently.
 
 ### Explicit repository acceptance rules
 
@@ -100,4 +100,3 @@ reforge analyze . --output json --output-file current.json \
 - **Stale suppressions:** check `suppression.unused_config_suppressions` in JSON/human/HTML/summary output and remove obsolete `[[suppressions]]` entries from `reforge.toml`.
 - **Zero Issues:** verify `coverage`, enabled rules, and capability limitations before assuming clean code.
 - **Incompatible baseline/report:** Schema 28 rejects older Schema 27 reports; regenerate baselines with the v0.5.0 CLI.
-- **Rejected Dataflow policy:** confirm a single supported language and that each sink `symbol` resolves cleanly (or uses `path = "*"` / `"external"` for external/library call targets).

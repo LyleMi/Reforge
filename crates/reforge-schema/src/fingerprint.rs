@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 
-use crate::{Evidence, FlowWitness, Issue, IssueKind, Location, Measurement, Subject};
+use crate::{Evidence, Issue, Location, Measurement, Subject, ThresholdComparison};
 
 pub fn issue_id(family: &str, subject: &Subject) -> String {
     stable_id("ri7", [family, &subject.identity()])
@@ -12,12 +12,8 @@ pub fn evidence_id(rule: &str, semantic_anchor: &str) -> String {
 
 pub fn content_fingerprint(issue: &Issue) -> String {
     let mut digest = Sha256::new();
-    let kind = match issue.kind {
-        IssueKind::Advisory => "advisory",
-        IssueKind::Policy => "policy",
-    };
     for part in [
-        kind,
+        issue.kind.as_str(),
         &issue.analysis,
         &issue.family,
         &issue.subject.identity(),
@@ -35,9 +31,6 @@ fn hash_evidence(digest: &mut Sha256, evidence: &Evidence) {
     hash_part(digest, &format!("message:{}", evidence.message));
     hash_locations(digest, &evidence.locations);
     hash_measurements(digest, &evidence.measurements);
-    if let Some(witness) = &evidence.witness {
-        hash_witness(digest, witness);
-    }
 }
 
 fn hash_locations(digest: &mut Sha256, locations: &[Location]) {
@@ -68,52 +61,23 @@ fn hash_measurements(digest: &mut Sha256, measurements: &[Measurement]) {
                     .unwrap_or(f64::NAN)
                     .total_cmp(&right.threshold.unwrap_or(f64::NAN))
             })
+            .then(left.comparison.cmp(&right.comparison))
     });
     for measurement in ordered {
         let threshold = measurement
             .threshold
             .map(|value| value.to_string())
             .unwrap_or_default();
+        let comparison = measurement
+            .comparison
+            .map_or("", ThresholdComparison::as_str);
         hash_part(
             digest,
             &format!(
-                "measurement:{}:{}:{threshold}:{}",
+                "measurement:{}:{}:{threshold}:{comparison}:{}",
                 measurement.name, measurement.value, measurement.unit
             ),
         );
-    }
-}
-
-fn hash_witness(digest: &mut Sha256, witness: &FlowWitness) {
-    let function_hops = witness.function_hops.to_string();
-    let module_hops = witness.module_hops.to_string();
-    let source_path = canonical_path(&witness.source.path);
-    let sink_path = canonical_path(&witness.sink.path);
-    for part in [
-        "flow",
-        source_path.as_str(),
-        witness.source.symbol.as_str(),
-        witness.source.language.as_str(),
-        sink_path.as_str(),
-        witness.sink.symbol.as_str(),
-        witness.sink.language.as_str(),
-        function_hops.as_str(),
-        module_hops.as_str(),
-        witness.resolution.as_str(),
-    ] {
-        hash_part(digest, part);
-    }
-    for step in &witness.ordered_steps {
-        let step_path = canonical_path(&step.path);
-        for part in [
-            "step",
-            step_path.as_str(),
-            step.symbol.as_str(),
-            step.operation.as_str(),
-            step.resolution.as_str(),
-        ] {
-            hash_part(digest, part);
-        }
     }
 }
 

@@ -57,15 +57,6 @@ impl TestWorkspace {
         let parsed = serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
         (output, parsed)
     }
-
-    pub fn map_json(&self) -> (Output, serde_json::Value) {
-        let output = binary()
-            .args(["map", self.path.to_str().unwrap(), "--output", "json"])
-            .output()
-            .unwrap();
-        let parsed = serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
-        (output, parsed)
-    }
 }
 
 impl Deref for TestWorkspace {

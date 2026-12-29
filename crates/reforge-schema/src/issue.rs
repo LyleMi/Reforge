@@ -108,6 +108,43 @@ pub struct Location {
     pub symbol: Option<String>,
 }
 
+impl Location {
+    pub fn display(&self) -> String {
+        let base = match self.line {
+            Some(line) => format!("{}:{line}", self.path),
+            None => self.path.clone(),
+        };
+        match &self.symbol {
+            Some(symbol) if !symbol.is_empty() => format!("{base} ({symbol})"),
+            _ => base,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThresholdComparison {
+    Gt,
+    Gte,
+    Lt,
+}
+
+impl ThresholdComparison {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gt => "gt",
+            Self::Gte => "gte",
+            Self::Lt => "lt",
+        }
+    }
+}
+
+impl std::fmt::Display for ThresholdComparison {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measurement {
@@ -115,59 +152,9 @@ pub struct Measurement {
     pub value: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<ThresholdComparison>,
     pub unit: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FlowResolution {
-    Exact,
-    Modeled,
-    Unresolved,
-    Unsupported,
-}
-
-impl FlowResolution {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Exact => "exact",
-            Self::Modeled => "modeled",
-            Self::Unresolved => "unresolved",
-            Self::Unsupported => "unsupported",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FlowEndpoint {
-    pub path: String,
-    pub symbol: String,
-    pub language: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FlowStep {
-    pub path: String,
-    pub symbol: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub line: Option<usize>,
-    pub operation: String,
-    pub resolution: FlowResolution,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FlowWitness {
-    pub source: FlowEndpoint,
-    pub sink: FlowEndpoint,
-    pub ordered_steps: Vec<FlowStep>,
-    pub function_hops: usize,
-    pub module_hops: usize,
-    pub resolution: FlowResolution,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,8 +167,6 @@ pub struct Evidence {
     pub measurements: Vec<Measurement>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locations: Vec<Location>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub witness: Option<FlowWitness>,
 }
 
 impl Evidence {
@@ -193,7 +178,6 @@ impl Evidence {
             message: message.into(),
             measurements: Vec::new(),
             locations: Vec::new(),
-            witness: None,
         }
     }
 }
@@ -217,6 +201,21 @@ pub struct Issue {
 pub enum IssueKind {
     Advisory,
     Policy,
+}
+
+impl IssueKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Policy => "policy",
+        }
+    }
+}
+
+impl std::fmt::Display for IssueKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

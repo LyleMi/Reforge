@@ -28,7 +28,7 @@ Reforge replaces black-box scores and noisy heuristics with inspectable observat
   <div class="feature-card evidence">
     <span class="feature-number">02</span>
     <h3>Inspect exact evidence first</h3>
-    <p>Every Issue links to rule ID, source locations, measurements, and ordered Dataflow witnesses when applicable—never an opaque score.</p>
+    <p>Every Issue links to rule ID, source locations, and measurements—never an opaque score.</p>
   </div>
   <div class="feature-card coverage">
     <span class="feature-number">03</span>
@@ -53,12 +53,6 @@ Reforge replaces black-box scores and noisy heuristics with inspectable observat
     <a href="analyses.html">Codebase analysis →</a>
   </div>
   <div class="analysis-card">
-    <div class="analysis-label">Dataflow</div>
-    <h3>Exact value-path checks</h3>
-    <p>Opt-in Flow IR analysis for adapter boundary bypasses (local and external sinks), relay chains, and fan-out with ordered witnesses and honest partial-coverage receipts.</p>
-    <a href="dataflow.html">Dataflow analysis →</a>
-  </div>
-  <div class="analysis-card">
     <div class="analysis-label">Integrations</div>
     <h3>Coding agents &amp; GitHub Actions</h3>
     <p>Plug into Antigravity (<code>agy</code>), Claude Code, OpenAI Codex, DeepSeek Harness (<code>dsh</code>), and GitHub Actions with verified offline binaries and native <code>reforge summary</code>.</p>
@@ -73,5 +67,5 @@ Findings are evidence-backed review prompts—no health score, severity theater,
 <div class="next-links">
   <a href="user-guide.html"><strong>Install &amp; run</strong><span>CLI setup, check/map/hook/summary/comments, baselines, and gates</span></a>
   <a href="integrations.html"><strong>Agent &amp; CI integrations</strong><span>Antigravity, Claude Code, Codex, DeepSeek Harness, and GitHub Actions</span></a>
-  <a href="rule-cards.html"><strong>Rule reference</strong><span>All 43 rules, stable vs. preview maturity, capabilities, and legitimate exceptions</span></a>
+  <a href="rule-cards.html"><strong>Rule reference</strong><span>All 32 Codebase rules plus 4 diff-check guards, stable vs. preview maturity, capabilities, and legitimate exceptions</span></a>
 </div>

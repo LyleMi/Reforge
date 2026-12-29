@@ -1,6 +1,16 @@
-use crate::evidence_analysis::DetectedEvidenceInput;
+use std::collections::BTreeMap;
+use std::path::Path;
 
-use super::*;
+use anyhow::Result;
+
+use crate::config::ArchitectureConfig;
+use crate::detectors::{
+    StructureOptions, collect_raw_structure_metrics, scan_parsed_dependency_graph_report,
+};
+use crate::execution::EffectiveConfig;
+
+use super::progress::ProgressSink;
+use super::{ExecutionPlan, WorkspaceIndex};
 
 mod parallel;
 use parallel::{StageSelection, run_parallel_stages};
@@ -8,8 +18,7 @@ use parallel::{StageSelection, run_parallel_stages};
 pub(super) struct ScanSignalContext<'a> {
     pub(super) root: &'a Path,
     pub(super) args: &'a EffectiveConfig,
-    pub(super) data_flow: &'a config::DataFlowConfig,
-    pub(super) architecture: &'a config::ArchitectureConfig,
+    pub(super) architecture: &'a ArchitectureConfig,
     pub(super) plan: ExecutionPlan,
     pub(super) progress: &'a mut dyn ProgressSink,
     pub(super) scan: &'a mut WorkspaceIndex,
@@ -28,17 +37,80 @@ impl ScanSignalContext<'_> {
             run_serial_stages(self, stages)?;
         }
 
-        // Run similarity after the parallel stage pool so its internal worker pool
-        // never oversubscribes OS threads.
-        if self.plan.wants(Rule::SimilarFunctions) {
-            scan_similarity_signals(self)?;
+        // Run macro-architecture rules after the parallel stage pool so
+        // `ctx.scan.dependency_graph` is already populated without duplicate building.
+        if self
+            .plan
+            .wants_any(crate::detectors::macro_architecture::RULES)
+        {
+            scan_macro_architecture_signals(self);
+        }
+
+        if self.plan.collect_raw_metrics {
+            merge_structure_raw_metrics(self.scan);
         }
 
         Ok(())
     }
 }
 
+/// Enrich outline metrics in-place with detailed structural metrics when
+/// `--metrics-output` is requested without altering function or type counts.
+fn merge_structure_raw_metrics(scan: &mut WorkspaceIndex) {
+    let structure_metrics = collect_raw_structure_metrics(&scan.parsed_sources);
+    let mut file_by_path = BTreeMap::new();
+    let mut fn_by_key = BTreeMap::new();
+    let mut type_by_key = BTreeMap::new();
+
+    for metric in structure_metrics {
+        for function in metric.functions {
+            fn_by_key.insert(
+                (function.path.clone(), function.line, function.name.clone()),
+                (
+                    function.complexity,
+                    function.nesting_depth,
+                    function.parameter_count,
+                ),
+            );
+        }
+        for ty in metric.types {
+            type_by_key.insert((ty.path.clone(), ty.line, ty.name.clone()), ty.member_count);
+        }
+        file_by_path.insert(metric.path, (metric.imports, metric.public_items));
+    }
+
+    for file_metric in &mut scan.raw_metrics.files {
+        if let Some(&(imports, public_items)) = file_by_path.get(&file_metric.path) {
+            file_metric.imports = imports;
+            file_metric.public_items = public_items;
+        }
+    }
+    for function in &mut scan.raw_metrics.functions {
+        if let Some(&(complexity, nesting_depth, parameter_count)) =
+            fn_by_key.get(&(function.path.clone(), function.line, function.name.clone()))
+        {
+            function.complexity = complexity;
+            function.nesting_depth = nesting_depth;
+            function.parameter_count = parameter_count;
+        }
+    }
+    for ty in &mut scan.raw_metrics.types {
+        if let Some(&member_count) = type_by_key.get(&(ty.path.clone(), ty.line, ty.name.clone())) {
+            ty.member_count = member_count;
+        }
+    }
+}
+
 fn run_serial_stages(ctx: &mut ScanSignalContext<'_>, stages: StageSelection) -> Result<()> {
+    if stages.file_hygiene {
+        ctx.scan
+            .detections
+            .extend(crate::detectors::file_hygiene::scan_file_hygiene(
+                &ctx.scan.codebase_sources,
+                ctx.args.thresholds.max_file_lines,
+                |rule| ctx.plan.wants(rule),
+            ));
+    }
     if stages.structure {
         scan_structural_signals(ctx)?;
     }
@@ -50,43 +122,12 @@ fn run_serial_stages(ctx: &mut ScanSignalContext<'_>, stages: StageSelection) ->
                 ctx.args.min_duplicate_file_lines,
             ));
     }
-    if stages.comment_hygiene {
-        ctx.scan
-            .detections
-            .extend(comment_hygiene_detections(&ctx.scan.parsed_sources));
-    }
-    if stages.unused {
-        scan_unused_function_signals(ctx);
-    }
     if stages.dep_graph {
         scan_dependency_graph_signals(ctx);
-    }
-    if stages.drift {
-        scan_concept_drift_signals(ctx);
     }
     if stages.agent_signals {
         scan_agent_signals(ctx);
     }
-    if stages.dataflow {
-        scan_data_flow_signals(ctx)?;
-    }
-    Ok(())
-}
-
-fn scan_data_flow_signals(ctx: &mut ScanSignalContext<'_>) -> Result<()> {
-    ctx.progress.report(&format!(
-        "Analyzing exact and conservative Dataflow paths in {} parsed files",
-        ctx.scan.parsed_sources.len()
-    ));
-    let mut flow = crate::detectors::data_flow::scan_data_flow_with_ir(
-        ctx.root,
-        &ctx.scan.parsed_sources,
-        &ctx.scan.parse_failures,
-        ctx.data_flow,
-        ctx.plan.materialize_flow_ir,
-    )?;
-    ctx.scan.detections.append(&mut flow.detections);
-    ctx.scan.flow_analysis = flow.summary;
     Ok(())
 }
 
@@ -95,24 +136,15 @@ fn scan_dependency_graph_signals(ctx: &mut ScanSignalContext<'_>) {
         "Analyzing dependency graph in {} files",
         ctx.scan.codebase_sources.len()
     ));
-    let dependency_scan = scan_dependency_graph_report(&ctx.scan.codebase_sources, ctx.root);
+    let dependency_scan = scan_parsed_dependency_graph_report(
+        &ctx.scan.codebase_sources,
+        &ctx.scan.parsed_sources,
+        ctx.root,
+    );
     ctx.scan.unresolved_dependency_edges = dependency_scan.unresolved_edges;
     ctx.scan.unresolved_dependency_edges_by_file = dependency_scan.unresolved_by_file;
     ctx.scan.dependency_graph = dependency_scan.snapshot;
     ctx.scan.detections.extend(dependency_scan.detections);
-}
-
-fn scan_concept_drift_signals(ctx: &mut ScanSignalContext<'_>) {
-    ctx.progress.report(&format!(
-        "Analyzing concept drift signals in {} files",
-        ctx.scan.codebase_sources.len()
-    ));
-    let options = build_drift_options(ctx.args);
-    ctx.scan.detections.extend(scan_concept_drift_selected(
-        &ctx.scan.codebase_sources,
-        &options,
-        |rule| ctx.plan.wants(rule),
-    ));
 }
 
 fn scan_agent_signals(ctx: &mut ScanSignalContext<'_>) {
@@ -120,7 +152,7 @@ fn scan_agent_signals(ctx: &mut ScanSignalContext<'_>) {
         "Analyzing semantic and contract signals in {} files",
         ctx.scan.codebase_sources.len()
     ));
-    let facts = crate::detectors::facts::extract_workspace_facts(
+    let facts = crate::facts::extract_workspace_facts(
         ctx.root,
         &ctx.scan.parsed_sources,
         &ctx.scan.codebase_sources,
@@ -128,8 +160,6 @@ fn scan_agent_signals(ctx: &mut ScanSignalContext<'_>) {
     ctx.scan
         .detections
         .extend(crate::detectors::agent_signals::scan_agent_signals(
-            ctx.root,
-            &ctx.scan.codebase_sources,
             &facts,
             ctx.architecture,
             |rule| ctx.plan.wants(rule),
@@ -151,133 +181,46 @@ fn scan_structural_signals(ctx: &mut ScanSignalContext<'_>) -> Result<()> {
     Ok(())
 }
 
-fn scan_unused_function_signals(ctx: &mut ScanSignalContext<'_>) {
+fn scan_macro_architecture_signals(ctx: &mut ScanSignalContext<'_>) {
     ctx.progress.report(&format!(
-        "Analyzing unused functions in {} files",
+        "Analyzing macro-architecture signals in {} files",
         ctx.scan.parsed_sources.len()
     ));
-    let options = UnusedFunctionOptions {
-        include_tests: false,
-    };
-    ctx.scan.detections.extend(scan_parsed_unused_functions(
-        &ctx.scan.parsed_sources,
-        &options,
-    ));
-}
-
-fn scan_similarity_signals(ctx: &mut ScanSignalContext<'_>) -> Result<usize> {
-    ctx.progress.report(&format!(
-        "Analyzing similar functions in {} files",
-        ctx.scan.parsed_sources.len()
-    ));
-    let similarity_options = SimilarFunctionOptions {
-        min_group_size: ctx.args.min_similar_functions,
-        min_tokens: ctx.args.min_function_tokens,
-        threshold: ctx.args.function_similarity,
-        include_test_similarity: false,
-    };
-    let mut similarity_progress = ScanSimilarityProgress {
-        progress: ctx.progress,
-    };
-    let similarity_scan = scan_parsed_similar_functions_report_with_progress(
-        &ctx.scan.parsed_sources,
-        &similarity_options,
-        &mut similarity_progress,
-    )?;
-    ctx.scan.stats.function_candidates = similarity_scan.candidate_count;
-    ctx.scan.similarity_comparisons = similarity_scan.comparison_stats;
-    ctx.scan.detections.extend(similarity_scan.detections);
-    Ok(ctx
-        .scan
-        .detections
-        .iter()
-        .filter(|detection| detection.kind == Rule::SimilarFunctions)
-        .count())
+    ctx.scan.detections.extend(
+        crate::detectors::macro_architecture::scan_macro_architecture(
+            ctx.root,
+            &ctx.scan.parsed_sources,
+            &ctx.scan.dependency_graph,
+            |rule| ctx.plan.wants(rule),
+        ),
+    );
 }
 
 fn build_structure_options(args: &EffectiveConfig) -> StructureOptions {
     StructureOptions {
-        max_function_lines: args.max_function_lines,
-        max_function_complexity: args.max_function_complexity,
-        max_nesting_depth: args.max_nesting_depth,
-        max_function_parameters: args.max_function_parameters,
-        max_type_lines: args.max_type_lines,
-        max_type_members: args.max_type_members,
-        max_imports: args.max_imports,
-        max_public_items: args.max_public_items,
-        max_functions_per_file: args.function_proliferation.max_functions_per_file,
-        max_functions_per_100_lines: args.function_proliferation.max_functions_per_100_lines,
-        max_small_function_ratio: args.function_proliferation.max_small_function_ratio,
-        min_module_functions: args.min_module_functions,
-        min_clustered_function_percent: args.min_clustered_function_percent,
-        min_repeated_literal_occurrences: args.min_repeated_literal_occurrences,
-        min_data_clump_occurrences: args.min_data_clump_occurrences,
-        max_dir_files: args.max_dir_files,
+        max_function_lines: args.thresholds.max_function_lines,
+        max_function_complexity: args.thresholds.max_function_complexity,
+        max_nesting_depth: args.thresholds.max_nesting_depth,
+        max_type_lines: args.thresholds.max_type_lines,
+        max_type_members: args.thresholds.max_type_members,
         include_test_structure: false,
     }
-}
-
-fn build_drift_options(args: &EffectiveConfig) -> ConceptDriftOptions {
-    ConceptDriftOptions {
-        min_repeated_occurrences: args.min_repeated_literal_occurrences,
-        min_data_shape_occurrences: args.min_data_clump_occurrences,
-        max_dir_files: args.max_dir_files,
-        include_test_structure: false,
-    }
-}
-
-fn comment_hygiene_detections(sources: &[ParsedSourceFile]) -> Vec<DetectedEvidence> {
-    sources
-        .iter()
-        .filter(|source| crate::lang::comments::supported(&source.file.path))
-        .flat_map(|source| {
-            crate::lang::comments::comments_from_tree(
-                &source.tree,
-                &source.file.display_path,
-                &source.file.source,
-                "",
-            )
-            .into_iter()
-            .filter(|comment| !comment.suggestions.is_empty())
-            .map(|comment| {
-                DetectedEvidence::from(
-                    DetectedEvidenceInput::new(
-                        Rule::CommentHygiene,
-                        comment.path,
-                        Some(comment.line),
-                        format!(
-                            "Review comment: {}; hints do not authorize deletion",
-                            comment.suggestions.join(", ")
-                        ),
-                        vec![],
-                    )
-                    .with_file_subject(),
-                )
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod dispatch_tests {
-    use super::*;
+    use std::collections::BTreeSet;
+
+    use crate::manifest::rule_registry;
+    use crate::model::Rule;
 
     #[test]
     fn every_codebase_rule_has_exactly_one_detector_dispatch_owner() {
-        let mut scheduled = crate::detectors::structure::RULES.to_vec();
-        scheduled.extend_from_slice(crate::detectors::drift::RULES);
+        let mut scheduled = crate::detectors::file_hygiene::RULES.to_vec();
+        scheduled.extend_from_slice(crate::detectors::structure::RULES);
         scheduled.extend_from_slice(crate::detectors::agent_signals::RULES);
-        scheduled.extend([
-            Rule::LargeFile,
-            Rule::LargeDirectory,
-            Rule::DebtMarker,
-            Rule::DuplicateFile,
-            Rule::CommentHygiene,
-            Rule::UnusedFunction,
-            Rule::DependencyCycle,
-            Rule::DependencyHub,
-            Rule::SimilarFunctions,
-        ]);
+        scheduled.extend_from_slice(crate::detectors::macro_architecture::RULES);
+        scheduled.extend([Rule::DuplicateFile, Rule::DependencyCycle]);
         let unique = scheduled.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(scheduled.len(), unique.len());
         let registered = rule_registry()

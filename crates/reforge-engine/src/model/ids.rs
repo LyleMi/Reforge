@@ -1,129 +1,73 @@
-use super::*;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum MetricId {
-    #[serde(rename = "file.loc")]
-    FileLoc,
-    #[serde(rename = "file.imports")]
-    FileImports,
-    #[serde(rename = "file.public_items")]
-    FilePublicItems,
-    #[serde(rename = "directory.source_files")]
-    DirectorySourceFiles,
-    #[serde(rename = "function.loc")]
-    FunctionLoc,
-    #[serde(rename = "function.complexity")]
-    FunctionComplexity,
-    #[serde(rename = "function.nesting_depth")]
-    FunctionNestingDepth,
-    #[serde(rename = "function.parameter_count")]
-    FunctionParameterCount,
-    #[serde(rename = "type.loc")]
-    TypeLoc,
-    #[serde(rename = "type.member_count")]
-    TypeMemberCount,
-    #[serde(rename = "group.size")]
-    GroupSize,
-    #[serde(rename = "file.function_count")]
-    FileFunctionCount,
-    #[serde(rename = "file.functions_per_100_lines")]
-    FileFunctionsPerHundredLines,
-    #[serde(rename = "file.small_function_ratio")]
-    FileSmallFunctionRatio,
-    #[serde(rename = "file.module_function_count")]
-    FileModuleFunctionCount,
-    #[serde(rename = "file.responsibility_cluster_count")]
-    FileResponsibilityClusterCount,
-    #[serde(rename = "file.clustered_function_percent")]
-    FileClusteredFunctionPercent,
-    #[serde(rename = "dependency.cycle_files")]
-    DependencyCycleFiles,
-    #[serde(rename = "dependency.cycle_edges")]
-    DependencyCycleEdges,
-    #[serde(rename = "dependency.cycle_density_percent")]
-    DependencyCycleDensityPercent,
-    #[serde(rename = "dependency.depth")]
-    DependencyDepth,
-    #[serde(rename = "dependency.instability_percent")]
-    DependencyInstabilityPercent,
-    #[serde(rename = "dependency.fan_out")]
-    DependencyFanOut,
-    #[serde(rename = "dependency.fan_in")]
-    DependencyFanIn,
-    #[serde(rename = "dependency.transitive_fan_out")]
-    DependencyTransitiveFanOut,
-    #[serde(rename = "dependency.transitive_fan_in")]
-    DependencyTransitiveFanIn,
-    #[serde(rename = "function.references")]
-    FunctionReferences,
-    #[serde(rename = "flow.module_hops")]
-    FlowModuleHops,
-    #[serde(rename = "flow.call_edges")]
-    FlowCallEdges,
-    #[serde(rename = "flow.path_steps")]
-    FlowPathSteps,
-    #[serde(rename = "flow.unresolved_edges")]
-    FlowUnresolvedEdges,
-    #[serde(rename = "flow.policy_conforming_paths")]
-    FlowPolicyConformingPaths,
-    #[serde(rename = "flow.policy_bypass_paths")]
-    FlowPolicyBypassPaths,
-    #[serde(rename = "flow.function_hops")]
-    FlowFunctionHops,
-    #[serde(rename = "flow.relay_ratio_percent")]
-    FlowRelayRatioPercent,
-    #[serde(rename = "flow.sink_count")]
-    FlowSinkCount,
-    #[serde(rename = "flow.branch_count")]
-    FlowBranchCount,
-    #[serde(rename = "flow.module_count")]
-    FlowModuleCount,
-    #[serde(rename = "flow.max_path_steps")]
-    FlowMaxPathSteps,
+use super::Rule;
+
+macro_rules! define_metric_ids {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum MetricId {
+            $(
+                #[serde(rename = $name)]
+                $variant,
+            )+
+        }
+
+        impl MetricId {
+            #[cfg(test)]
+            pub(crate) const ALL: &'static [Self] = &[
+                $( Self::$variant, )+
+            ];
+
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+        }
+    };
+}
+
+define_metric_ids! {
+    FileLoc => "file.loc",
+    FunctionLoc => "function.loc",
+    FunctionComplexity => "function.complexity",
+    FunctionNestingDepth => "function.nesting_depth",
+    TypeLoc => "type.loc",
+    TypeMemberCount => "type.member_count",
+    GroupSize => "group.size",
+    DependencyCycleFiles => "dependency.cycle_files",
+    DependencyCycleEdges => "dependency.cycle_edges",
+    DependencyCycleDensityPercent => "dependency.cycle_density_percent",
+    FragmentedClusterCouplingPercent => "fragmentation.cluster_coupling_percent",
 }
 
 impl MetricId {
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn threshold_comparison(
+        self,
+        rule: Rule,
+    ) -> reforge_schema::ThresholdComparison {
+        use reforge_schema::ThresholdComparison;
+
+        if matches!(
+            (rule, self),
+            (Rule::DuplicateFile, Self::FileLoc)
+                | (Rule::ArtificialFragmentation, Self::TypeMemberCount)
+        ) {
+            return ThresholdComparison::Gte;
+        }
+
         match self {
-            Self::FileLoc => "file.loc",
-            Self::FileImports => "file.imports",
-            Self::FilePublicItems => "file.public_items",
-            Self::DirectorySourceFiles => "directory.source_files",
-            Self::FunctionLoc => "function.loc",
-            Self::FunctionComplexity => "function.complexity",
-            Self::FunctionNestingDepth => "function.nesting_depth",
-            Self::FunctionParameterCount => "function.parameter_count",
-            Self::TypeLoc => "type.loc",
-            Self::TypeMemberCount => "type.member_count",
-            Self::GroupSize => "group.size",
-            Self::FileFunctionCount => "file.function_count",
-            Self::FileFunctionsPerHundredLines => "file.functions_per_100_lines",
-            Self::FileSmallFunctionRatio => "file.small_function_ratio",
-            Self::FileModuleFunctionCount => "file.module_function_count",
-            Self::FileResponsibilityClusterCount => "file.responsibility_cluster_count",
-            Self::FileClusteredFunctionPercent => "file.clustered_function_percent",
-            Self::DependencyCycleFiles => "dependency.cycle_files",
-            Self::DependencyCycleEdges => "dependency.cycle_edges",
-            Self::DependencyCycleDensityPercent => "dependency.cycle_density_percent",
-            Self::DependencyDepth => "dependency.depth",
-            Self::DependencyInstabilityPercent => "dependency.instability_percent",
-            Self::DependencyFanOut => "dependency.fan_out",
-            Self::DependencyFanIn => "dependency.fan_in",
-            Self::DependencyTransitiveFanOut => "dependency.transitive_fan_out",
-            Self::DependencyTransitiveFanIn => "dependency.transitive_fan_in",
-            Self::FunctionReferences => "function.references",
-            Self::FlowModuleHops => "flow.module_hops",
-            Self::FlowCallEdges => "flow.call_edges",
-            Self::FlowPathSteps => "flow.path_steps",
-            Self::FlowUnresolvedEdges => "flow.unresolved_edges",
-            Self::FlowPolicyConformingPaths => "flow.policy_conforming_paths",
-            Self::FlowPolicyBypassPaths => "flow.policy_bypass_paths",
-            Self::FlowFunctionHops => "flow.function_hops",
-            Self::FlowRelayRatioPercent => "flow.relay_ratio_percent",
-            Self::FlowSinkCount => "flow.sink_count",
-            Self::FlowBranchCount => "flow.branch_count",
-            Self::FlowModuleCount => "flow.module_count",
-            Self::FlowMaxPathSteps => "flow.max_path_steps",
+            Self::GroupSize
+            | Self::DependencyCycleFiles
+            | Self::DependencyCycleEdges
+            | Self::FragmentedClusterCouplingPercent => ThresholdComparison::Gte,
+            Self::FileLoc
+            | Self::FunctionLoc
+            | Self::FunctionComplexity
+            | Self::FunctionNestingDepth
+            | Self::TypeLoc
+            | Self::TypeMemberCount
+            | Self::DependencyCycleDensityPercent => ThresholdComparison::Gt,
         }
     }
 }
@@ -136,54 +80,48 @@ impl std::fmt::Display for MetricId {
 
 #[cfg(test)]
 mod tests {
+    use reforge_schema::ThresholdComparison;
+
     use super::*;
 
     #[test]
     fn metric_id_as_str_matches_serde_renames() {
-        let all = [
-            MetricId::FileLoc,
-            MetricId::FileImports,
-            MetricId::FilePublicItems,
-            MetricId::DirectorySourceFiles,
-            MetricId::FunctionLoc,
-            MetricId::FunctionComplexity,
-            MetricId::FunctionNestingDepth,
-            MetricId::FunctionParameterCount,
-            MetricId::TypeLoc,
-            MetricId::TypeMemberCount,
-            MetricId::GroupSize,
-            MetricId::FileFunctionCount,
-            MetricId::FileFunctionsPerHundredLines,
-            MetricId::FileSmallFunctionRatio,
-            MetricId::FileModuleFunctionCount,
-            MetricId::FileResponsibilityClusterCount,
-            MetricId::FileClusteredFunctionPercent,
-            MetricId::DependencyCycleFiles,
-            MetricId::DependencyCycleEdges,
-            MetricId::DependencyCycleDensityPercent,
-            MetricId::DependencyDepth,
-            MetricId::DependencyInstabilityPercent,
-            MetricId::DependencyFanOut,
-            MetricId::DependencyFanIn,
-            MetricId::DependencyTransitiveFanOut,
-            MetricId::DependencyTransitiveFanIn,
-            MetricId::FunctionReferences,
-            MetricId::FlowModuleHops,
-            MetricId::FlowCallEdges,
-            MetricId::FlowPathSteps,
-            MetricId::FlowUnresolvedEdges,
-            MetricId::FlowPolicyConformingPaths,
-            MetricId::FlowPolicyBypassPaths,
-            MetricId::FlowFunctionHops,
-            MetricId::FlowRelayRatioPercent,
-            MetricId::FlowSinkCount,
-            MetricId::FlowBranchCount,
-            MetricId::FlowModuleCount,
-            MetricId::FlowMaxPathSteps,
-        ];
-        for metric in all {
+        for &metric in MetricId::ALL {
             let serialized = serde_json::to_value(metric).unwrap();
             assert_eq!(serialized.as_str(), Some(metric.as_str()));
         }
+    }
+
+    #[test]
+    fn threshold_comparison_classifies_gt_gte_and_rule_scoped_metrics() {
+        assert_eq!(
+            MetricId::FileLoc.threshold_comparison(Rule::LargeFile),
+            ThresholdComparison::Gt
+        );
+        assert_eq!(
+            MetricId::FunctionLoc.threshold_comparison(Rule::LongFunction),
+            ThresholdComparison::Gt
+        );
+        assert_eq!(
+            MetricId::TypeMemberCount.threshold_comparison(Rule::LargeType),
+            ThresholdComparison::Gt
+        );
+        assert_eq!(
+            MetricId::GroupSize.threshold_comparison(Rule::DuplicateFile),
+            ThresholdComparison::Gte
+        );
+        assert_eq!(
+            MetricId::FragmentedClusterCouplingPercent
+                .threshold_comparison(Rule::ArtificialFragmentation),
+            ThresholdComparison::Gte
+        );
+        assert_eq!(
+            MetricId::FileLoc.threshold_comparison(Rule::DuplicateFile),
+            ThresholdComparison::Gte
+        );
+        assert_eq!(
+            MetricId::TypeMemberCount.threshold_comparison(Rule::ArtificialFragmentation),
+            ThresholdComparison::Gte
+        );
     }
 }

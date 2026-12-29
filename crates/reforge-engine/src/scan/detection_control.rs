@@ -1,14 +1,14 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::index::SourceFile;
+use crate::index::{ParsedSourceFile, SourceFile};
 use crate::model::{
     DetectedEvidence, Rule, SuppressionSummary, UnusedConfigSuppression, serialized_rule,
 };
 
-use super::config::ConfigSuppression;
+use crate::config::ConfigSuppression;
 
 const DIRECTIVE_PREFIX: &str = "reforge:";
 
@@ -20,10 +20,11 @@ pub(super) struct DetectionControlTelemetry {
 pub(super) fn apply_detection_controls(
     detections: &mut Vec<DetectedEvidence>,
     sources: &[SourceFile],
+    parsed_sources: &[ParsedSourceFile],
     root: &Path,
     config_suppressions: &[ConfigSuppression],
 ) -> Result<DetectionControlTelemetry> {
-    let mut suppressions = Suppressions::load(root, sources, config_suppressions)?;
+    let mut suppressions = Suppressions::load(root, sources, parsed_sources, config_suppressions)?;
     let mut telemetry = DetectionControlTelemetry::default();
     let mut retained = Vec::with_capacity(detections.len());
 
@@ -51,6 +52,7 @@ impl Suppressions {
     fn load(
         root: &Path,
         sources: &[SourceFile],
+        parsed_sources: &[ParsedSourceFile],
         config_suppressions: &[ConfigSuppression],
     ) -> Result<Self> {
         let suppression_root = if root.is_file() {
@@ -93,12 +95,17 @@ impl Suppressions {
 
         // Validate and load inline directives across ALL scanned files (not only files
         // that happened to emit detections on this run).
+        let parsed_by_path: BTreeMap<&str, &ParsedSourceFile> = parsed_sources
+            .iter()
+            .map(|parsed| (parsed.file.display_path.as_str(), parsed))
+            .collect();
         for file in sources {
             if !file.source.contains(DIRECTIVE_PREFIX) {
                 continue;
             }
             let path = normalize_control_path(&file.display_path);
-            rules.extend(parse_inline_suppressions(&path, file.source.as_ref())?);
+            let parsed = parsed_by_path.get(file.display_path.as_str()).copied();
+            rules.extend(parse_inline_suppressions(file, parsed, &path)?);
         }
 
         Ok(Self { root, rules })
@@ -198,254 +205,35 @@ impl SuppressionRule {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct CommentStyle {
-    slash_slash: bool,
-    dash_dash: bool,
-    hash: bool,
-    c_block: bool,
-    lean_block: bool,
-    ps_block: bool,
-    html_block: bool,
-    rust_lifetimes: bool,
-    lean_primes: bool,
-}
-
-impl CommentStyle {
-    pub(super) fn for_path(path: &str) -> Self {
-        match crate::lang::language_name_for_path(Path::new(path)) {
-            Some("python" | "ruby" | "bash") => Self {
-                hash: true,
-                ..Self::default()
-            },
-            Some("powershell") => Self {
-                hash: true,
-                ps_block: true,
-                ..Self::default()
-            },
-            Some("lean") => Self {
-                dash_dash: true,
-                lean_block: true,
-                lean_primes: true,
-                ..Self::default()
-            },
-            Some("php") => Self {
-                slash_slash: true,
-                hash: true,
-                c_block: true,
-                html_block: true,
-                ..Self::default()
-            },
-            Some("rust") => Self {
-                slash_slash: true,
-                c_block: true,
-                rust_lifetimes: true,
-                ..Self::default()
-            },
-            Some("tsx") if path.ends_with(".vue") => Self {
-                slash_slash: true,
-                c_block: true,
-                html_block: true,
-                ..Self::default()
-            },
-            _ => Self {
-                slash_slash: true,
-                c_block: true,
-                ..Self::default()
-            },
-        }
-    }
-}
-
-fn parse_inline_suppressions(path: &str, source: &str) -> Result<Vec<SuppressionRule>> {
-    let style = CommentStyle::for_path(path);
+fn parse_inline_suppressions(
+    file: &SourceFile,
+    parsed: Option<&ParsedSourceFile>,
+    normalized_path: &str,
+) -> Result<Vec<SuppressionRule>> {
     let mut rules = Vec::new();
-    let mut block_closer: Option<&'static str> = None;
-
-    for (index, line) in source.lines().enumerate() {
-        let comments = extract_line_comment_segments(line, style, &mut block_closer);
-        for comment in comments {
-            if let Some(directive) = parse_directive(&comment)? {
-                rules.push(SuppressionRule {
-                    path: path.to_string(),
-                    kinds: directive.kinds,
-                    line: Some(index + 1),
-                    scope: directive.scope,
-                    label: None,
-                    matched: false,
-                });
-            }
+    let fallback = if parsed.is_some() {
+        None
+    } else {
+        crate::index::parse_source_file_lenient(file.clone())
+    };
+    let Some(parsed) = parsed.or(fallback.as_ref()) else {
+        return Ok(rules);
+    };
+    for (line_number, comment) in
+        crate::lang::extract_comment_lines_in_tree(&parsed.tree, parsed.file.source.as_ref())
+    {
+        if let Some(directive) = parse_directive(&comment)? {
+            rules.push(SuppressionRule {
+                path: normalized_path.to_string(),
+                kinds: directive.kinds,
+                line: Some(line_number),
+                scope: directive.scope,
+                label: None,
+                matched: false,
+            });
         }
     }
     Ok(rules)
-}
-
-pub(super) fn extract_line_comment_segments(
-    line: &str,
-    style: CommentStyle,
-    block_closer: &mut Option<&'static str>,
-) -> Vec<String> {
-    LineCommentScanner {
-        line,
-        bytes: line.as_bytes(),
-        style,
-        pos: 0,
-        quote: None,
-        block_closer,
-        segments: Vec::new(),
-    }
-    .scan()
-}
-
-struct LineCommentScanner<'a> {
-    line: &'a str,
-    bytes: &'a [u8],
-    style: CommentStyle,
-    pos: usize,
-    quote: Option<u8>,
-    block_closer: &'a mut Option<&'static str>,
-    segments: Vec<String>,
-}
-
-impl LineCommentScanner<'_> {
-    fn scan(mut self) -> Vec<String> {
-        while self.pos < self.bytes.len() {
-            if self.block_closer.is_some() {
-                if !self.consume_block_comment() {
-                    break;
-                }
-                continue;
-            }
-            if self.quote.is_some() {
-                self.consume_quoted();
-                continue;
-            }
-            if !self.consume_code_step() {
-                break;
-            }
-        }
-        self.segments
-    }
-
-    fn consume_block_comment(&mut self) -> bool {
-        let Some(closer) = *self.block_closer else {
-            return true;
-        };
-        let rest = &self.bytes[self.pos..];
-        let needle = closer.as_bytes();
-        if let Some(offset) = rest
-            .windows(needle.len())
-            .position(|window| window == needle)
-        {
-            self.segments
-                .push(self.line[self.pos..self.pos + offset].to_string());
-            self.pos += offset + needle.len();
-            *self.block_closer = None;
-            true
-        } else {
-            self.segments.push(self.line[self.pos..].to_string());
-            false
-        }
-    }
-
-    fn consume_quoted(&mut self) {
-        let Some(active_quote) = self.quote else {
-            return;
-        };
-        if self.bytes[self.pos] == b'\\' {
-            self.pos += 2;
-            return;
-        }
-        if self.bytes[self.pos] == active_quote {
-            self.quote = None;
-        }
-        self.pos += 1;
-    }
-
-    fn consume_code_step(&mut self) -> bool {
-        if self.try_start_line_comment() {
-            return false;
-        }
-        if self.try_start_block_comment() {
-            return true;
-        }
-        let byte = self.bytes[self.pos];
-        if matches!(byte, b'"' | b'\'' | b'`')
-            && !(self.style.rust_lifetimes
-                && byte == b'\''
-                && is_rust_lifetime(self.bytes, self.pos))
-            && !(self.style.lean_primes
-                && matches!(byte, b'\'' | b'`')
-                && (byte == b'`' || !is_lean_char_literal(self.bytes, self.pos)))
-        {
-            self.quote = Some(byte);
-        }
-        self.pos += 1;
-        true
-    }
-
-    fn try_start_line_comment(&mut self) -> bool {
-        let rest = &self.bytes[self.pos..];
-        if self.style.slash_slash && rest.starts_with(b"//") {
-            self.segments.push(self.line[self.pos + 2..].to_string());
-            return true;
-        }
-        if self.style.dash_dash && rest.starts_with(b"--") {
-            self.segments.push(self.line[self.pos + 2..].to_string());
-            return true;
-        }
-        if self.style.hash && rest[0] == b'#' {
-            self.segments.push(self.line[self.pos + 1..].to_string());
-            return true;
-        }
-        false
-    }
-
-    fn try_start_block_comment(&mut self) -> bool {
-        let rest = &self.bytes[self.pos..];
-        let starter: Option<(&[u8], &'static str)> =
-            if self.style.c_block && rest.starts_with(b"/*") {
-                Some((b"/*", "*/"))
-            } else if self.style.lean_block && rest.starts_with(b"/-") {
-                Some((b"/-", "-/"))
-            } else if self.style.ps_block && rest.starts_with(b"<#") {
-                Some((b"<#", "#>"))
-            } else if self.style.html_block && rest.starts_with(b"<!--") {
-                Some((b"<!--", "-->"))
-            } else {
-                None
-            };
-        let Some((open, close)) = starter else {
-            return false;
-        };
-        *self.block_closer = Some(close);
-        self.pos += open.len();
-        true
-    }
-}
-
-fn is_rust_lifetime(bytes: &[u8], pos: usize) -> bool {
-    let mut probe = pos + 1;
-    if bytes.get(probe) == Some(&b'\\') {
-        probe += 1;
-    }
-    if bytes.get(probe).is_none_or(u8::is_ascii_whitespace) {
-        return false;
-    }
-    bytes.get(probe + 1) != Some(&b'\'')
-}
-
-fn is_lean_char_literal(bytes: &[u8], pos: usize) -> bool {
-    let preceded_by_ident = pos > 0
-        && (bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'_' | b'\''));
-    if preceded_by_ident {
-        return false;
-    }
-    let mut probe = pos + 1;
-    if bytes.get(probe) == Some(&b'\\') {
-        probe += 1;
-    }
-    bytes.get(probe).is_some_and(|&b| b != b'\'') && bytes.get(probe + 1) == Some(&b'\'')
 }
 
 #[derive(Debug)]
@@ -515,10 +303,7 @@ fn parse_kind_list(text: &str) -> Result<BTreeSet<Rule>> {
 }
 
 fn parse_detection_kind(kind: &str) -> Result<Rule> {
-    let normalized = kind
-        .strip_prefix("reforge.codebase.")
-        .or_else(|| kind.strip_prefix("reforge.dataflow."))
-        .unwrap_or(kind);
+    let normalized = kind.strip_prefix("reforge.codebase.").unwrap_or(kind);
     Rule::from_name(normalized).ok_or_else(|| {
         anyhow!(
             "unknown detection kind '{kind}'; expected one of: {}",

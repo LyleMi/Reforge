@@ -88,7 +88,7 @@ fn write_human_issue(
             let locations = evidence
                 .locations
                 .iter()
-                .map(format_location)
+                .map(reforge_schema::Location::display)
                 .collect::<Vec<_>>()
                 .join(", ");
             writeln!(writer, "    locations: {locations}")?;
@@ -102,32 +102,12 @@ fn write_human_issue(
                 .join(", ");
             writeln!(writer, "    measurements: {measurements}")?;
         }
-        if let Some(witness) = &evidence.witness {
-            writeln!(
-                writer,
-                "    witness: {} ({}) -> {} ({}) [{} steps, {} function hops, {} module hops, {:?}]",
-                format_endpoint(&witness.source),
-                witness.source.language,
-                format_endpoint(&witness.sink),
-                witness.sink.language,
-                witness.ordered_steps.len(),
-                witness.function_hops,
-                witness.module_hops,
-                witness.resolution,
-            )?;
-        }
     }
     Ok(())
 }
 
 fn format_baseline_entry(entry: &BaselineEntry) -> String {
-    let state = match entry.state {
-        BaselineState::New => "new",
-        BaselineState::Updated => "updated",
-        BaselineState::Unchanged => "unchanged",
-        BaselineState::Absent => "absent",
-        BaselineState::Unknown => "unknown",
-    };
+    let state = entry.state.as_str();
     match entry.reason.as_deref() {
         Some(reason) if !reason.is_empty() => format!("{state} ({reason})"),
         _ => state.to_owned(),
@@ -201,17 +181,6 @@ fn write_human_suppressions(writer: &mut impl Write, report: &Report) -> Result<
     Ok(())
 }
 
-fn format_location(location: &reforge_schema::Location) -> String {
-    let base = match location.line {
-        Some(line) => format!("{}:{line}", location.path),
-        None => location.path.clone(),
-    };
-    match &location.symbol {
-        Some(symbol) if !symbol.is_empty() => format!("{base} ({symbol})"),
-        _ => base,
-    }
-}
-
 fn format_measurement(measurement: &reforge_schema::Measurement) -> String {
     let value = format_number(measurement.value);
     match measurement.threshold {
@@ -230,13 +199,6 @@ fn format_number(value: f64) -> String {
         format!("{value:.0}")
     } else {
         format!("{value}")
-    }
-}
-
-fn format_endpoint(endpoint: &reforge_schema::FlowEndpoint) -> String {
-    match endpoint.line {
-        Some(line) => format!("{}:{line}::{}", endpoint.path, endpoint.symbol),
-        None => format!("{}::{}", endpoint.path, endpoint.symbol),
     }
 }
 

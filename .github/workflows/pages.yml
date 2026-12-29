@@ -37,29 +37,11 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Install Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/report-app/package-lock.json
-
-      - name: Install report app dependencies
-        working-directory: web/report-app
-        run: npm ci
-
-      - name: Build embedded report app
-        working-directory: web/report-app
-        run: npm run build
-
-      - name: Check embedded report assets
-        run: git diff --exit-code -- crates/reforge-output/assets/report-app.js crates/reforge-output/assets/report-app.css
-
       - name: Install mdBook
         run: cargo install mdbook --version "$MDBOOK_VERSION" --locked
 
-      - name: Build documentation, sample, and Playground
-        run: node scripts/build-pages.mjs _site
+      - name: Build documentation
+        run: mdbook build -d _site
 
       - name: Configure Pages
         uses: actions/configure-pages@v6

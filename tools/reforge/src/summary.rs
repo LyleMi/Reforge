@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use serde::Deserialize;
+use reforge_schema::{CoverageLimitation, SuppressionSummary};
 
 use super::{ensure_parent_dir, write_stdout_bytes};
 
@@ -45,39 +45,12 @@ pub(super) struct SummaryCommand {
     /// Mark non-zero status as `FAIL (advisory)`.
     #[arg(long)]
     advisory: bool,
-    /// Optional analysis label (e.g. `codebase`, `dataflow`, `both`).
+    /// Optional analysis label (e.g. `codebase`).
     #[arg(long)]
     analysis: Option<String>,
     /// Optional SARIF report path to list under Generated reports.
     #[arg(long)]
     sarif_file: Option<PathBuf>,
-    /// Optional HTML report path to list under Generated reports.
-    #[arg(long)]
-    html_file: Option<PathBuf>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LocationJson {
-    path: String,
-    #[serde(default)]
-    line: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LimitationJson {
-    code: String,
-    #[serde(default)]
-    count: usize,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SuppressionJson {
-    #[serde(default)]
-    evidence_count: usize,
-    #[serde(default)]
-    by_rule: BTreeMap<String, usize>,
-    #[serde(default)]
-    unused_config_suppressions: Vec<String>,
 }
 
 pub(super) fn run(command: SummaryCommand) -> Result<()> {
@@ -119,7 +92,7 @@ fn write_summary_markdown(path: Option<&Path>, append: bool, markdown: &str) -> 
     Ok(())
 }
 
-fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&SuppressionJson>) {
+fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&SuppressionSummary>) {
     let Some(supp) = supp else {
         lines.push("- **Suppressions:** `0` evidence item(s)".to_string());
         return;
@@ -147,7 +120,7 @@ fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&Suppression
     }
 }
 
-fn append_stale_suppressions_section(lines: &mut Vec<String>, supp: Option<&SuppressionJson>) {
+fn append_stale_suppressions_section(lines: &mut Vec<String>, supp: Option<&SuppressionSummary>) {
     let Some(supp) = supp.filter(|s| !s.unused_config_suppressions.is_empty()) else {
         return;
     };
@@ -174,18 +147,13 @@ fn status_label(exit_code: i32, advisory: bool) -> &'static str {
     }
 }
 
-fn merge_limitation_counts(totals: &mut BTreeMap<String, usize>, items: &[LimitationJson]) {
+fn merge_limitation_counts(totals: &mut BTreeMap<String, usize>, items: &[CoverageLimitation]) {
     for lim in items {
         if lim.code.is_empty() {
             continue;
         }
-        let code = if lim.code == "language_unsupported" {
-            "unsupported_language".to_string()
-        } else {
-            lim.code.clone()
-        };
         totals
-            .entry(code)
+            .entry(lim.code.clone())
             .and_modify(|existing| *existing = (*existing).max(lim.count))
             .or_insert(lim.count);
     }
@@ -199,13 +167,6 @@ fn format_limitation_map(lims: &BTreeMap<String, usize>) -> String {
             .map(|(code, count)| format!("`{}` ({count})", md_cell(code)))
             .collect::<Vec<_>>()
             .join(", ")
-    }
-}
-
-fn fmt_location(loc: &LocationJson) -> String {
-    match loc.line {
-        Some(line) => format!("{}:{line}", loc.path),
-        None => loc.path.clone(),
     }
 }
 

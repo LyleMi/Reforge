@@ -87,15 +87,13 @@ def compute(x):
     return k
 PY
 
-    # Case 1: analyze mode with JSON, SARIF, HTML, step summary, space in path, and quoted extra-args
+    # Case 1: analyze mode with JSON, SARIF, step summary, space in path, and quoted extra-args
     out_json="${test_root}/out/report.json"
     out_sarif="${test_root}/out/report.sarif"
-    out_html="${test_root}/out/report.html"
     run_analyze_case "analyze-full" \
         INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
         INPUT_JSON_FILE="$out_json" \
         INPUT_SARIF_FILE="$out_sarif" \
-        INPUT_HTML_FILE="$out_html" \
         INPUT_EXTRA_ARGS="--ignore-path 'nonexistent dir/*' --ignore-path \"\$(echo_not_eval)\""
 
     assert_exit_zero "analyze-full should exit 0"
@@ -104,13 +102,11 @@ PY
     [ "${findings_cnt:-0}" -ge 1 ] || fail_assert "analyze-full should report >= 1 finding, got '${findings_cnt}'"
     assert_output_eq "json-file" "$out_json" "analyze-full json-file output mismatch"
     assert_output_eq "sarif-file" "$out_sarif" "analyze-full sarif-file output mismatch"
-    assert_output_eq "html-file" "$out_html" "analyze-full html-file output mismatch"
-    [ -s "$out_json" ] && [ -s "$out_sarif" ] && [ -s "$out_html" ] || fail_assert "analyze-full missing output files"
+    [ -s "$out_json" ] && [ -s "$out_sarif" ] || fail_assert "analyze-full missing output files"
     grep -q '"schema_version": 28' "$out_json" || fail_assert "JSON report must be schema 28"
     grep -q '"version": "2.1.0"' "$out_sarif" || fail_assert "SARIF report must be 2.1.0"
-    grep -q 'reforge-report-data' "$out_html" || fail_assert "HTML report must embed payload"
     assert_summary_has "$RULE_LARGE_FILE" "Step summary missing large_file finding"
-    printf '%s\n' '[PASS] Case 1: analyze mode with JSON, SARIF, HTML, step summary, and safe quoting'
+    printf '%s\n' '[PASS] Case 1: analyze mode with JSON, SARIF, step summary, and safe quoting'
 
     # Case 2: analyze mode with failing gate (blocking vs advisory)
     gate_sarif="${test_root}/out/gate.sarif"
@@ -135,15 +131,14 @@ PY
     assert_raw_exit_nonzero "analyze-gate-advisory should preserve raw non-zero exit-code"
     printf '%s\n' '[PASS] Case 2: analyze gate failure and advisory mode'
 
-    # Case 3: analyze mode with analysis=both and default temp JSON
-    run_analyze_case "analyze-both" INPUT_ANALYSIS="both"
+    # Case 3: analyze mode with default temp JSON
+    run_analyze_case "analyze-default-json" INPUT_ANALYSIS="$ANALYSIS_CODEBASE"
 
-    assert_exit_zero "analyze-both should exit 0"
+    assert_exit_zero "analyze-default-json should exit 0"
     default_json="$(read_output_key "$LAST_OUTPUT_FILE" "json-file")"
     [ -s "$default_json" ] || fail_assert "Default temp json-file should exist"
     assert_summary_has 'codebase' "Step summary missing codebase coverage"
-    assert_summary_has 'dataflow' "Step summary missing dataflow coverage"
-    printf '%s\n' '[PASS] Case 3: analyze both (codebase + dataflow) with default temp JSON'
+    printf '%s\n' '[PASS] Case 3: analyze codebase with default temp JSON'
 
     # ---------- Fixture 2: temp git repo for check mode ----------
     git_repo="${test_root}/check-git-repo"
@@ -303,7 +298,7 @@ if [ "$subcmd" = "summary" ]; then
             --findings-count-file) cnt_file="${2:-}"; shift 2 ;;
             --exit-code) exit_code_arg="${2:-}"; shift 2 ;;
             --advisory) advisory_arg=1; shift ;;
-            --analysis|--sarif-file|--html-file) shift 2 ;;
+            --analysis|--sarif-file) shift 2 ;;
             *) shift ;;
         esac
     done
@@ -329,7 +324,6 @@ out_format=""
 out_file=""
 json_out=""
 sarif_out=""
-html_out=""
 has_gate=0
 
 while [ "$#" -gt 0 ]; do
@@ -338,7 +332,6 @@ while [ "$#" -gt 0 ]; do
         --output-file) out_file="${2:-}"; shift 2 ;;
         --json-output) json_out="${2:-}"; shift 2 ;;
         --sarif-output) sarif_out="${2:-}"; shift 2 ;;
-        --html-output) html_out="${2:-}"; shift 2 ;;
         --gate) has_gate=1; shift 2 ;;
         *) shift ;;
     esac
@@ -379,10 +372,6 @@ if [ -n "$sarif_out" ]; then
     mkdir -p "$(dirname "$sarif_out")"
     printf '{"version":"2.1.0","runs":[{"results":[]}]}\n' > "$sarif_out"
 fi
-if [ -n "$html_out" ]; then
-    mkdir -p "$(dirname "$html_out")"
-    printf '<html><script id="reforge-report-data">{}</script></html>\n' > "$html_out"
-fi
 
 if [ "$has_gate" -eq 1 ] || [ "${STUB_EXIT_CODE:-0}" -ne 0 ]; then
     exit "${STUB_EXIT_CODE:-1}"
@@ -393,7 +382,6 @@ chmod +x "${stub_dir}/reforge"
 
 stub_json="${test_root}/stub-out/report.json"
 stub_sarif="${test_root}/stub-out/report.sarif"
-stub_html="${test_root}/stub-out/report.html"
 : > "$stub_log"
 run_action_case "stub-single-scan" \
     INPUT_MODE="$MODE_ANALYZE" \
@@ -401,7 +389,6 @@ run_action_case "stub-single-scan" \
     INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
     INPUT_JSON_FILE="$stub_json" \
     INPUT_SARIF_FILE="$stub_sarif" \
-    INPUT_HTML_FILE="$stub_html" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
     INPUT_STEP_SUMMARY="$BOOL_TRUE" \
     STUB_INVOCATIONS_LOG="$stub_log" \
@@ -414,10 +401,8 @@ summary_count="$(grep -c '^summary ' "$stub_log")"
 [ "$summary_count" -eq 1 ] || fail_assert "Expected exactly 1 reforge summary invocation, got ${summary_count}. Log: $(cat "$stub_log")"
 grep -Fq -- '--reproducible' "$stub_log" || fail_assert "Single-scan invocation missing --reproducible"
 grep -Fq -- "--sarif-output ${stub_sarif}" "$stub_log" || fail_assert "Single-scan invocation missing --sarif-output"
-grep -Fq -- "--html-output ${stub_html}" "$stub_log" || fail_assert "Single-scan invocation missing --html-output"
 assert_output_eq "json-file" "$stub_json" "stub-single-scan json-file mismatch"
 assert_output_eq "sarif-file" "$stub_sarif" "stub-single-scan sarif-file mismatch"
-assert_output_eq "html-file" "$stub_html" "stub-single-scan html-file mismatch"
 assert_output_eq "findings-count" "2" "stub-single-scan findings-count mismatch"
 assert_summary_has '`PASS`' "stub-single-scan summary missing PASS"
 
@@ -449,7 +434,7 @@ grep -Fq 'fetch-depth: 0' "$LAST_LOG_FILE" || fail_assert "stub-shallow-fail-clo
 run_action_case "stub-collide-analysis" \
     INPUT_MODE="$MODE_CHECK" \
     INPUT_PATH="$stub_workspace" \
-    INPUT_EXTRA_ARGS="--analysis dataflow" \
+    INPUT_EXTRA_ARGS="--analysis codebase" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
     STUB_INVOCATIONS_LOG="$stub_log"
 assert_exit_nonzero "extra-args --analysis collision must fail"
@@ -466,7 +451,6 @@ assert_exit_nonzero "extra-args --output collision in check mode must fail"
 stub_human="${test_root}/stub-out/custom.txt"
 stub_json2="${test_root}/stub-out/report2.json"
 stub_sarif2="${test_root}/stub-out/report2.sarif"
-stub_html2="${test_root}/stub-out/report2.html"
 : > "$stub_log"
 run_action_case "stub-custom-output" \
     INPUT_MODE="$MODE_ANALYZE" \
@@ -474,7 +458,6 @@ run_action_case "stub-custom-output" \
     INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
     INPUT_JSON_FILE="$stub_json2" \
     INPUT_SARIF_FILE="$stub_sarif2" \
-    INPUT_HTML_FILE="$stub_html2" \
     INPUT_EXTRA_ARGS="--output human --output-file '${stub_human}'" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
     INPUT_STEP_SUMMARY="$BOOL_TRUE" \
@@ -485,11 +468,10 @@ assert_exit_zero "stub-custom-output should exit 0"
 scan_count="$(grep -c '^analyze ' "$stub_log")"
 [ "$scan_count" -eq 1 ] || fail_assert "Expected exactly 1 reforge analyze invocation with custom --output, got ${scan_count}"
 grep -Fq -- "--json-output ${stub_json2}" "$stub_log" || fail_assert "Custom --output run missing --json-output"
-[ -s "$stub_human" ] && [ -s "$stub_json2" ] && [ -s "$stub_sarif2" ] && [ -s "$stub_html2" ] || fail_assert "Custom --output run missing generated files"
+[ -s "$stub_human" ] && [ -s "$stub_json2" ] && [ -s "$stub_sarif2" ] || fail_assert "Custom --output run missing generated files"
 
 # Gate failure (exit 1) with advisory=true passes; operational crash (exit 2) with advisory=true FAILS CLOSED
 stub_gate_sarif="${test_root}/stub-out/gate.sarif"
-stub_gate_html="${test_root}/stub-out/gate.html"
 : > "$stub_log"
 run_action_case "stub-gate-advisory" \
     INPUT_MODE="$MODE_ANALYZE" \
@@ -497,7 +479,6 @@ run_action_case "stub-gate-advisory" \
     INPUT_ANALYSIS="$ANALYSIS_CODEBASE" \
     INPUT_GATE="all" \
     INPUT_SARIF_FILE="$stub_gate_sarif" \
-    INPUT_HTML_FILE="$stub_gate_html" \
     INPUT_ADVISORY="$BOOL_TRUE" \
     INPUT_BINARY_PATH="${stub_dir}/reforge" \
     INPUT_STEP_SUMMARY="$BOOL_TRUE" \

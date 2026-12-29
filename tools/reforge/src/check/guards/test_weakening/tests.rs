@@ -1,50 +1,51 @@
 use super::*;
+use vacuous::is_vacuous_assertion;
 
 #[test]
 fn catches_broad_vacuous_assertions_without_flagging_real_checks() {
-    for vacuous in [
-        "assertTrue(true);",
-        "assertTrue(true, \"always\")",
-        "assert!(true)",
-        "assert!(true, \"msg\");",
-        "assert!(1 == 1, \"ok\");",
-        "assert_eq!(1, 1);",
-        "assert_eq!(true, true, \"msg\");",
-        "expect(true).toBe(true);",
-        "expect(true).toBeTruthy();",
-        "expect(1).toEqual(1)",
-        "assert 1 == 1",
-        "assert True",
-        "assert True, \"always\"",
-        "self.assertTrue(True)",
-        "self.assertEqual(1, 1)",
-        "assert.True(t, true)",
-        "assert.Equal(t, 1, 1)",
-        "class T { void t() { assertTrue(true); } }",
-        "#[test] fn ok() { assert!(true, \"msg\"); }",
-        "def test_t(): assert 1 == 1",
-        "fn f<'a>(s: &'a str) { assert!(true); }",
+    for (path, vacuous) in [
+        ("Test.java", "assertTrue(true);"),
+        ("Test.java", "assertTrue(true, \"always\")"),
+        ("test.rs", "assert!(true)"),
+        ("test.rs", "assert!(true, \"msg\");"),
+        ("test.rs", "assert!(1 == 1, \"ok\");"),
+        ("test.rs", "assert_eq!(1, 1);"),
+        ("test.rs", "assert_eq!(true, true, \"msg\");"),
+        ("test.ts", "expect(true).toBe(true);"),
+        ("test.ts", "expect(true).toBeTruthy();"),
+        ("test.ts", "expect(1).toEqual(1)"),
+        ("test.py", "assert 1 == 1"),
+        ("test.py", "assert True"),
+        ("test.py", "assert True, \"always\""),
+        ("test.py", "self.assertTrue(True)"),
+        ("test.py", "self.assertEqual(1, 1)"),
+        ("foo_test.go", "assert.True(t, true)"),
+        ("foo_test.go", "assert.Equal(t, 1, 1)"),
+        ("Test.java", "class T { void t() { assertTrue(true); } }"),
+        ("test.rs", "#[test] fn ok() { assert!(true, \"msg\"); }"),
+        ("test.py", "def test_t(): assert 1 == 1"),
+        ("test.rs", "fn f<'a>(s: &'a str) { assert!(true); }"),
     ] {
         assert!(
-            is_vacuous_assertion(vacuous, vacuous.contains("fn ")),
-            "expected vacuous assertion to be caught: {vacuous}"
+            is_vacuous_assertion(path, vacuous),
+            "expected vacuous assertion to be caught ({path}): {vacuous}"
         );
     }
 
-    for real in [
-        "assertTrue(is_valid);",
-        "assert!(result.is_ok(), \"msg\");",
-        "assert_eq!(actual, true);",
-        "assert_eq!(count, 1);",
-        "expect(result).toBe(true);",
-        "assert 1 + 1 == 2",
-        "assert actual == 1",
-        "self.assertEqual(actual, 1)",
-        "assert.Equal(t, got, 1)",
+    for (path, real) in [
+        ("Test.java", "assertTrue(is_valid);"),
+        ("test.rs", "assert!(result.is_ok(), \"msg\");"),
+        ("test.rs", "assert_eq!(actual, true);"),
+        ("test.rs", "assert_eq!(count, 1);"),
+        ("test.ts", "expect(result).toBe(true);"),
+        ("test.py", "assert 1 + 1 == 2"),
+        ("test.py", "assert actual == 1"),
+        ("test.py", "self.assertEqual(actual, 1)"),
+        ("foo_test.go", "assert.Equal(t, got, 1)"),
     ] {
         assert!(
-            !is_vacuous_assertion(real, false),
-            "real assertion must not be flagged as vacuous: {real}"
+            !is_vacuous_assertion(path, real),
+            "real assertion must not be flagged as vacuous ({path}): {real}"
         );
     }
 }
@@ -66,7 +67,7 @@ fn catches_multiline_vacuous_assertion_and_does_not_count_as_real() {
         has_hunk_data: true,
     };
     let mut findings = Vec::new();
-    check_test_file_weakening(&file, &mut findings);
+    check_test_file_weakening(None, &file, &mut findings);
     assert!(
         findings
             .iter()
@@ -98,7 +99,7 @@ fn catches_deleted_test_file() {
         has_hunk_data: true,
     };
     let mut findings = Vec::new();
-    check_test_file_weakening(&deleted, &mut findings);
+    check_test_file_weakening(None, &deleted, &mut findings);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].issue_id.contains("test_file_deleted"));
     assert!(findings[0].message.contains("deletes test file"));
@@ -107,28 +108,31 @@ fn catches_deleted_test_file() {
 #[test]
 fn handles_skip_markers_rust_lifetimes_and_skipif_non_fp() {
     assert!(!is_test_skip_line(
-        "@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX')",
-        false
+        "test.py",
+        "@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX')"
     ));
-    assert!(!is_test_skip_line("@unittest.skipIf(True, 'env')", false));
-    assert!(!is_test_skip_line("@DisabledOnOs(OS.WINDOWS)", false));
+    assert!(!is_test_skip_line(
+        "test.py",
+        "@unittest.skipIf(True, 'env')"
+    ));
+    assert!(!is_test_skip_line("Test.java", "@DisabledOnOs(OS.WINDOWS)"));
 
-    for skip in [
-        "@pytest.mark.skip",
-        "@pytest.mark.skip(reason='flaky')",
-        "@Disabled",
-        "@Disabled(\"pending\")",
-        "@Ignore",
-        "[Fact(Skip = \"broken\")]",
-        "[Theory(Skip=\"broken\")]",
-        "test.todo('later')",
-        "#[cfg(any())]",
-        "let _: &'static str = \"ok\"; #[ignore]",
-        "fn helper<'a>(x: &'a str) { #[ignore] }",
+    for (path, skip) in [
+        ("test.py", "@pytest.mark.skip"),
+        ("test.py", "@pytest.mark.skip(reason='flaky')"),
+        ("Test.java", "@Disabled"),
+        ("Test.java", "@Disabled(\"pending\")"),
+        ("Test.java", "@Ignore"),
+        ("Tests.cs", "[Fact(Skip = \"broken\")]"),
+        ("Tests.cs", "[Theory(Skip=\"broken\")]"),
+        ("test.ts", "test.todo('later')"),
+        ("test.rs", "#[cfg(any())]"),
+        ("test.rs", "let _: &'static str = \"ok\"; #[ignore]"),
+        ("test.rs", "fn helper<'a>(x: &'a str) { #[ignore] }"),
     ] {
         assert!(
-            is_test_skip_line(skip, skip.contains("#[")),
-            "expected skip marker to fire: {skip}"
+            is_test_skip_line(path, skip),
+            "expected skip marker to fire ({path}): {skip}"
         );
     }
 }
@@ -152,7 +156,7 @@ mod tests {
 
 pub fn after() {}
 "####;
-    let spans = inline_rust::find_rust_inline_test_spans(src);
+    let spans = inline_rust_test_spans(src);
     assert_eq!(spans, vec![(5, 14)], "spans={spans:?}");
 }
 
@@ -173,7 +177,7 @@ fn catches_net_assertion_loss_and_vacuous_replacement() {
         has_hunk_data: true,
     };
     let mut findings = Vec::new();
-    check_test_file_weakening(&net_loss_file, &mut findings);
+    check_test_file_weakening(None, &net_loss_file, &mut findings);
     assert!(
         findings.iter().any(|f| f.message.contains("net loss: 2")),
         "expected net assertion loss finding: {findings:?}"
@@ -190,7 +194,7 @@ fn catches_net_assertion_loss_and_vacuous_replacement() {
         has_hunk_data: true,
     };
     let mut rep_findings = Vec::new();
-    check_test_file_weakening(&vacuous_replacement, &mut rep_findings);
+    check_test_file_weakening(None, &vacuous_replacement, &mut rep_findings);
     assert!(
         rep_findings
             .iter()

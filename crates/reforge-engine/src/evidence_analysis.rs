@@ -1,4 +1,4 @@
-use crate::detectors::manifest::input_metrics;
+use crate::manifest::input_metrics;
 use crate::model::{
     DetectedEvidence, DetectedMeasurement, DetectedSubject, MetricId, RelatedLocation, Rule,
 };
@@ -67,10 +67,6 @@ impl DetectedEvidenceInput {
         self.with_subject(DetectedSubject::File, language)
     }
 
-    pub fn with_directory_subject(self) -> Self {
-        self.with_subject(DetectedSubject::Directory, "language_neutral_paths")
-    }
-
     pub fn with_group_subject(self) -> Self {
         let language = language_for_path(&self.path);
         self.with_subject(DetectedSubject::Group, language)
@@ -110,10 +106,7 @@ impl From<DetectedEvidenceInput> for DetectedEvidence {
             DetectedSubject::Symbol { .. } => crate::model::SubjectKind::Symbol,
             DetectedSubject::Group => crate::model::SubjectKind::Group,
         };
-        let contract = crate::detectors::manifest::rule_registry()
-            .iter()
-            .find(|entry| entry.kind == input.kind)
-            .expect("detected rule must be registered");
+        let contract = crate::manifest::rule_spec(input.kind);
         assert!(
             contract.allowed_subjects.contains(&subject_kind),
             "detection {:?} emitted a subject outside its detector contract",
@@ -129,7 +122,6 @@ impl From<DetectedEvidenceInput> for DetectedEvidence {
             metrics: input.metrics,
             message: input.message,
             related_locations: input.related_locations,
-            flow_witness: None,
         }
     }
 }

@@ -72,13 +72,13 @@ fn sarif_is_deterministic_percent_encodes_uris_emits_unique_names_and_skips_disa
                 },
             ),
             (
-                "dataflow".into(),
+                "acme.custom".into(),
                 AnalysisCoverage {
                     status: CoverageStatus::Observed,
                     scanned_files: 2,
                     languages: BTreeMap::new(),
                     rules: BTreeMap::from([(
-                        "reforge.dataflow.shared_leaf".into(),
+                        "acme.custom.shared_leaf".into(),
                         active_rule(RuleMaturity::Preview),
                     )]),
                     limitations: Vec::new(),
@@ -142,7 +142,6 @@ fn sarif_is_deterministic_percent_encodes_uris_emits_unique_names_and_skips_disa
         "src/my%20dir/file%231%20%5Bid%5D.rs"
     );
     assert_eq!(related[1]["physicalLocation"]["region"]["startLine"], 1);
-    assert!(res_a.get("codeFlows").is_none());
 
     let rules = a["runs"][0]["tool"]["driver"]["rules"].as_array().unwrap();
     let rule_ids = rules
@@ -158,37 +157,5 @@ fn sarif_is_deterministic_percent_encodes_uris_emits_unique_names_and_skips_disa
         rule_names.len(),
         rules.len(),
         "expected unique SARIF rule names: {rules:?}"
-    );
-}
-
-#[test]
-fn html_output_embeds_valid_report_and_guards_against_tag_breakout() {
-    let mut report = report_with_issue();
-    report.issues[0].title = "Large </script><script>alert(1)</script> & </style>".into();
-    report.issues[0].guidance = "Avoid </SCRIPT> and </STYLE> breakout.".into();
-
-    let mut bytes = Vec::new();
-    write_report(&mut bytes, &report, OutputFormat::Html).unwrap();
-    let html = String::from_utf8(bytes).unwrap();
-
-    assert!(html.starts_with("<!doctype html>"));
-    assert!(html.ends_with("</body></html>"));
-    assert_eq!(html.to_ascii_lowercase().matches("</style>").count(), 1);
-    assert_eq!(html.to_ascii_lowercase().matches("</script>").count(), 2);
-
-    let marker = r#"<script id="reforge-report-data" type="application/json">"#;
-    let start = html.find(marker).unwrap() + marker.len();
-    let end = start + html[start..].find("</script>").unwrap();
-    let embedded_json = &html[start..end];
-    let parsed: Report = serde_json::from_str(embedded_json).unwrap();
-    assert_eq!(parsed, report);
-
-    assert_eq!(
-        html::sanitize_inline_script("const x = '</script></SCRIPT></éééééé';"),
-        "const x = '<\\/script><\\/SCRIPT></éééééé';"
-    );
-    assert_eq!(
-        html::sanitize_inline_style("/* </style> </STYLE> </ééééé> */"),
-        "/* <\\/style> <\\/STYLE> </ééééé> */"
     );
 }

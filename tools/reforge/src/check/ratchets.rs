@@ -1,15 +1,15 @@
 use std::path::Path;
 
 use anyhow::Result;
+use reforge_engine::api::{
+    Config, SurfaceRatchets, is_test_path,
+    syntax::{is_branch_or_fn_opener, strip_comments_for_path},
+};
 
+use super::diff_lines::sanitize_added_lines;
 use super::git_diff::{ChangedFile, DiffScope};
 use super::hints::{CheckFinding, LocalFinding};
-use super::rules::SURFACE_RATCHET_RULE;
-
-mod comments;
-pub(super) use comments::{
-    is_comment_only_line, looks_like_rust_char_literal, strip_comments_with_state,
-};
+use super::rules::{ARCHITECTURE_CONTRACT_RULE, SURFACE_RATCHET_RULE};
 
 const FALLBACK_KEYWORDS: &[&str] = &["legacy", "compat", "fallback"];
 
@@ -79,57 +79,35 @@ const ENV_VAR_PATTERNS: &[&str] = &[
     "System.getenv(",
 ];
 
-#[derive(Clone, Copy)]
-struct RatchetFlags {
-    cli: bool,
-    env: bool,
-    branches: bool,
-}
-
-impl RatchetFlags {
-    fn from_config(config: &toml::Value) -> Option<Self> {
-        let table = config
-            .get("architecture")
-            .and_then(|arch| arch.get("ratchets"))
-            .and_then(toml::Value::as_table)?;
-        let flags = Self {
-            cli: flag_enabled(table, "forbid-new-cli-flags"),
-            env: flag_enabled(table, "forbid-new-env-vars"),
-            branches: flag_enabled(table, "forbid-new-compat-branches"),
-        };
-        (flags.cli || flags.env || flags.branches).then_some(flags)
-    }
-}
-
 pub(super) fn evaluate_surface_ratchets(
-    config: &toml::Value,
+    config: &Config,
     scope: &DiffScope,
     selected_rules: &[String],
-    cli_ignore_paths: &[String],
 ) -> Result<Vec<CheckFinding>> {
     if !should_run_surface_ratchets(selected_rules) {
         return Ok(Vec::new());
     }
-    let Some(flags) = RatchetFlags::from_config(config) else {
+    let flags = config.surface_ratchets();
+    if !flags.any_enabled() {
         return Ok(Vec::new());
-    };
+    }
     let mut findings = Vec::new();
-    for file in unignored_changed_files(config, scope, cli_ignore_paths)? {
+    let root = scope.scan_root.as_deref();
+    for file in unignored_changed_files(config, scope)? {
         if !is_non_code_or_test_path(&file.path) {
-            check_file_surface_ratchets(file, flags, &mut findings);
+            check_file_surface_ratchets(root, file, flags, &mut findings);
         }
     }
     Ok(findings)
 }
 
 pub(super) fn unignored_changed_files<'a>(
-    config: &toml::Value,
+    config: &Config,
     scope: &'a DiffScope,
-    cli_ignore_paths: &[String],
 ) -> Result<Vec<&'a ChangedFile>> {
-    let ignore_patterns = effective_ignore_patterns(config, cli_ignore_paths);
     let changed_paths = scope.changed_paths();
-    let ignored = reforge_engine::api::ignored_relative_paths(&ignore_patterns, &changed_paths)?;
+    let ignored =
+        reforge_engine::api::ignored_relative_paths(config.scope_ignore_paths(), &changed_paths)?;
     Ok(scope
         .files
         .values()
@@ -139,34 +117,9 @@ pub(super) fn unignored_changed_files<'a>(
 
 fn should_run_surface_ratchets(selected_rules: &[String]) -> bool {
     selected_rules.is_empty()
-        || selected_rules.iter().any(|rule| {
-            rule == SURFACE_RATCHET_RULE || rule == "reforge.codebase.architecture_contract"
-        })
-}
-
-pub(super) fn effective_ignore_patterns(
-    config: &toml::Value,
-    cli_ignore_paths: &[String],
-) -> Vec<String> {
-    if !cli_ignore_paths.is_empty() {
-        return cli_ignore_paths.to_vec();
-    }
-    config
-        .get("scope")
-        .and_then(|scope| scope.get("ignore-paths"))
-        .and_then(toml::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-pub(super) fn is_test_path(rel_path: &str) -> bool {
-    reforge_engine::api::is_test_path(Path::new(rel_path))
+        || selected_rules
+            .iter()
+            .any(|rule| rule == SURFACE_RATCHET_RULE || rule == ARCHITECTURE_CONTRACT_RULE)
 }
 
 fn is_non_code_or_test_path(rel_path: &str) -> bool {
@@ -183,31 +136,24 @@ fn is_non_code_or_test_path(rel_path: &str) -> bool {
     {
         return true;
     }
-    is_test_path(rel_path)
+    is_test_path(path)
 }
 
 fn check_file_surface_ratchets(
+    root: Option<&Path>,
     file: &ChangedFile,
-    flags: RatchetFlags,
+    flags: SurfaceRatchets,
     out: &mut Vec<CheckFinding>,
 ) {
     if !file.has_hunk_data {
         return;
     }
-    let is_rust = file.path.ends_with(".rs");
-    let mut in_block_comment = false;
-    let mut prev_line: Option<usize> = None;
-    for (line_no, raw_line) in &file.added_lines {
-        if let Some(prev) = prev_line
-            && *line_no > prev + 1
-        {
-            in_block_comment = false;
-        }
-        prev_line = Some(*line_no);
-        let code = strip_comments_with_state(raw_line, is_rust, &mut in_block_comment);
+    for (line_no, code) in
+        sanitize_added_lines(root, &file.path, &file.added_lines, strip_comments_for_path)
+    {
         let trimmed = code.trim();
-        if !trimmed.is_empty() && !is_comment_only_line(trimmed) {
-            check_ratchet_line(&file.path, *line_no, trimmed, flags, out);
+        if !trimmed.is_empty() {
+            check_ratchet_line(&file.path, line_no, trimmed, flags, out);
         }
     }
 }
@@ -216,10 +162,10 @@ fn check_ratchet_line(
     path: &str,
     line_no: usize,
     trimmed: &str,
-    flags: RatchetFlags,
+    flags: SurfaceRatchets,
     out: &mut Vec<CheckFinding>,
 ) {
-    if flags.cli && looks_like_new_cli_flag(trimmed) {
+    if flags.forbid_new_cli_flags && looks_like_new_cli_flag(trimmed) {
         out.push(ratchet_finding(
             "new_cli_flag",
             path,
@@ -228,7 +174,7 @@ fn check_ratchet_line(
             "Reuse existing CLI surface or explicitly approve surface growth before adding another flag.",
         ));
     }
-    if flags.env && looks_like_new_env_var(trimmed) {
+    if flags.forbid_new_env_vars && looks_like_new_env_var(trimmed) {
         out.push(ratchet_finding(
             "new_env_var",
             path,
@@ -237,7 +183,7 @@ fn check_ratchet_line(
             "Centralize configuration in the repository config layer instead of adding ad-hoc environment switches.",
         ));
     }
-    if flags.branches && looks_like_new_fallback_branch(trimmed) {
+    if flags.forbid_new_compat_branches && looks_like_new_fallback_branch(trimmed) {
         out.push(ratchet_finding(
             "new_compat_branch",
             path,
@@ -246,13 +192,6 @@ fn check_ratchet_line(
             "Replace or delete obsolete paths instead of stacking another fallback branch.",
         ));
     }
-}
-
-fn flag_enabled(table: &toml::map::Map<String, toml::Value>, key: &str) -> bool {
-    table
-        .get(key)
-        .and_then(toml::Value::as_bool)
-        .unwrap_or(false)
 }
 
 fn looks_like_new_cli_flag(trimmed: &str) -> bool {
@@ -276,69 +215,11 @@ fn looks_like_new_env_var(trimmed: &str) -> bool {
 }
 
 fn looks_like_new_fallback_branch(trimmed: &str) -> bool {
+    if !is_branch_or_fn_opener(trimmed) {
+        return false;
+    }
     let lower = trimmed.to_ascii_lowercase();
-    let head = strip_branch_modifiers(&lower);
-    let is_opener = is_branch_or_fn_opener(head);
-    is_opener && FALLBACK_KEYWORDS.iter().any(|word| lower.contains(word))
-}
-
-fn is_branch_or_fn_opener(head: &str) -> bool {
-    if let Some(rest) = head.strip_prefix("else")
-        && let Some(after) = rest.strip_prefix(|ch: char| ch.is_ascii_whitespace())
-    {
-        return is_branch_or_fn_opener(after.trim_start());
-    }
-    let word = leading_ident(head);
-    let after = &head[word.len()..];
-    match word {
-        "if" => after.starts_with('(') || after.starts_with(|ch: char| ch.is_ascii_whitespace()),
-        "elif" | "def" | "fn" | "function" | "func" => {
-            after.starts_with(|ch: char| ch.is_ascii_whitespace())
-        }
-        _ => false,
-    }
-}
-
-fn strip_branch_modifiers(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix('}') {
-            s = rest;
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("pub(")
-            && let Some((_, after)) = rest.split_once(')')
-        {
-            s = after;
-            continue;
-        }
-        let word = leading_ident(s);
-        let after = &s[word.len()..];
-        let is_modifier = matches!(
-            word,
-            "pub"
-                | "export"
-                | "default"
-                | "async"
-                | "unsafe"
-                | "const"
-                | "static"
-                | "private"
-                | "public"
-                | "protected"
-        ) && after.starts_with(|ch: char| ch.is_ascii_whitespace());
-        if !is_modifier {
-            return s;
-        }
-        s = after;
-    }
-}
-
-fn leading_ident(s: &str) -> &str {
-    let end = s
-        .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .unwrap_or(s.len());
-    &s[..end]
+    FALLBACK_KEYWORDS.iter().any(|word| lower.contains(word))
 }
 
 fn ratchet_finding(
@@ -351,7 +232,7 @@ fn ratchet_finding(
     CheckFinding::local(LocalFinding {
         prefix: "ratchet",
         rule: SURFACE_RATCHET_RULE,
-        family: "boundary_integrity",
+        family: "reforge.check.boundary_integrity",
         title_prefix: "Surface ratchet",
         kind,
         path,
@@ -379,7 +260,10 @@ mod tests {
             "src/app.spec.ts",
             "src/app.test.tsx",
         ] {
-            assert!(is_test_path(test_file), "expected test path: {test_file}");
+            assert!(
+                is_test_path(Path::new(test_file)),
+                "expected test path: {test_file}"
+            );
         }
         for prod_file in [
             "src/contests.rs",
@@ -389,7 +273,7 @@ mod tests {
             "src/service.ts",
         ] {
             assert!(
-                !is_test_path(prod_file),
+                !is_test_path(Path::new(prod_file)),
                 "prod path must not match is_test_path: {prod_file}"
             );
         }
@@ -450,15 +334,17 @@ mod tests {
         };
         let mut findings = Vec::new();
         check_file_surface_ratchets(
+            None,
             &file,
-            RatchetFlags {
-                cli: true,
-                env: true,
-                branches: true,
+            SurfaceRatchets {
+                forbid_new_cli_flags: true,
+                forbid_new_env_vars: true,
+                forbid_new_compat_branches: true,
             },
             &mut findings,
         );
         assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].family, "reforge.check.boundary_integrity");
         assert_eq!(findings[0].changed_locations[0].line, Some(4));
     }
 }

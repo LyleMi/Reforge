@@ -9,7 +9,7 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Codebase and dataflow analyzer for source trees"
+description = "Codebase analyzer for source trees"
 
 [lib]
 name = "reforge"
@@ -18,10 +18,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "reforge"
 path = "src/main.rs"
-
-[features]
-default = []
-extended-comments = ["reforge-engine/extended-comments"]
 
 [dependencies]
 anyhow.workspace = true

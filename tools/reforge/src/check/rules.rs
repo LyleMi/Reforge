@@ -1,29 +1,17 @@
+use std::collections::BTreeMap;
+
+use reforge_engine::api::{RuleLanguageCapability, RuleMaturity, RuleMetadata, RuleObservation};
+
+pub(super) use reforge_engine::api::{
+    ANTI_GAMING_RULE, ARCHITECTURE_CONTRACT_RULE, COMPLEX_FUNCTION_RULE, DEPENDENCY_CYCLE_RULE,
+    EXTRA_CROSS_FILE_RULES, FILE_GROWTH_RULES, LONG_FUNCTION_RULE, SHARED_REUSE_RULES,
+    SYMBOL_BODY_RULES,
+};
+
 pub(super) const SURFACE_RATCHET_RULE: &str = "reforge.architecture.surface_ratchet";
 pub(super) const CONFIG_TAMPERING_RULE: &str = "reforge.anti_gaming.config_tampering";
 pub(super) const TEST_WEAKENING_RULE: &str = "reforge.anti_gaming.test_weakening";
 pub(super) const COVERAGE_REGRESSION_RULE: &str = "reforge.anti_gaming.coverage_regression";
-
-pub(super) const SHARED_REUSE_RULES: &[&str] = &[
-    "reforge.codebase.shadowed_abstraction",
-    "reforge.codebase.parallel_implementation",
-    "reforge.codebase.similar_functions",
-    "reforge.codebase.duplicate_type_shape",
-    "reforge.codebase.duplicate_file",
-    "reforge.codebase.config_key_drift",
-    "reforge.codebase.fixture_factory_drift",
-    "reforge.codebase.adapter_boundary_bypass",
-    "reforge.codebase.vocabulary_drift",
-    "reforge.codebase.split_resource_ownership",
-    "reforge.dataflow.adapter_flow_bypass",
-];
-
-pub(super) const FILE_GROWTH_RULES: &[&str] = &[
-    "reforge.codebase.large_file",
-    "reforge.codebase.large_public_surface",
-    "reforge.codebase.import_heavy_file",
-    "reforge.codebase.function_proliferation",
-    "reforge.codebase.low_module_cohesion",
-];
 
 struct LocalRuleSpec {
     rule: &'static str,
@@ -49,7 +37,7 @@ const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
         source: "baseline_diff",
         unit: "coverage_receipt",
         description: "Detects suppression count growth and unresolved limitation regressions relative to a baseline report.",
-        guidance: "Resolve findings genuinely instead of increasing suppressions or hiding flows behind unresolved dynamic boundaries.",
+        guidance: "Resolve findings genuinely instead of increasing suppressions or degrading static resolution behind unresolved imports.",
     },
     LocalRuleSpec {
         rule: TEST_WEAKENING_RULE,
@@ -69,33 +57,34 @@ const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
     },
 ];
 
-pub(crate) fn check_local_rule_entries() -> Vec<serde_json::Value> {
+pub(crate) fn check_local_rule_entries() -> Vec<RuleMetadata> {
     LOCAL_RULE_SPECS.iter().map(local_rule_entry).collect()
 }
 
-fn local_rule_entry(spec: &LocalRuleSpec) -> serde_json::Value {
-    serde_json::json!({
-        "rule": spec.rule,
-        "analysis": "check",
-        "family": spec.family,
-        "subjects": ["file"],
-        "observation": {
-            "source": spec.source,
-            "unit": spec.unit,
+fn local_rule_entry(spec: &LocalRuleSpec) -> RuleMetadata {
+    RuleMetadata {
+        rule: spec.rule.to_owned(),
+        analysis: "check".into(),
+        family: spec.family.to_owned(),
+        subjects: vec!["file".into()],
+        observation: RuleObservation {
+            source: spec.source.to_owned(),
+            unit: spec.unit.to_owned(),
         },
-        "description": spec.description,
-        "guidance": spec.guidance,
-        "maturity": "stable",
-        "semantic_version": "1.0.0",
-        "validation_basis": "diff_guard_contract",
-        "default_enabled": true,
-        "enforceable": true,
-        "languages": {
-            "language_neutral_diff": {
-                "maturity": "stable",
-                "capabilities": ["diff_guard"],
-            }
-        },
-        "measurements": [],
-    })
+        description: spec.description.to_owned(),
+        guidance: spec.guidance.to_owned(),
+        maturity: RuleMaturity::Stable,
+        semantic_version: "1.0.0".into(),
+        validation_basis: "diff_guard_contract".into(),
+        default_enabled: true,
+        enforceable: true,
+        languages: BTreeMap::from([(
+            "language_neutral_diff".into(),
+            RuleLanguageCapability {
+                maturity: RuleMaturity::Stable,
+                capabilities: vec!["diff_guard".into()],
+            },
+        )]),
+        measurements: Vec::new(),
+    }
 }

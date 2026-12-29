@@ -77,11 +77,12 @@ pub(crate) fn comparison_entry(
     issue: &Issue,
     comparable_state: BaselineState,
 ) -> BaselineEntry {
-    match comparison_unknown_reason(ComparisonInputs {
+    let comparison = IssueComparison {
         current,
         baseline,
         issue,
-    }) {
+    };
+    match comparison.unknown_reason() {
         Some(reason) => BaselineEntry {
             state: BaselineState::Unknown,
             reason: Some(if issue.kind == IssueKind::Policy {
@@ -97,75 +98,97 @@ pub(crate) fn comparison_entry(
     }
 }
 
-struct ComparisonInputs<'a> {
+struct IssueComparison<'a> {
     current: &'a Report,
     baseline: &'a Report,
     issue: &'a Issue,
 }
 
-fn comparison_unknown_reason(input: ComparisonInputs<'_>) -> Option<String> {
-    if input.current.provenance.scope_digest != input.baseline.provenance.scope_digest {
-        return Some("scope_changed".into());
+impl IssueComparison<'_> {
+    fn unknown_reason(&self) -> Option<String> {
+        if self.current.provenance.scope_digest != self.baseline.provenance.scope_digest {
+            return Some("scope_changed".into());
+        }
+        self.analysis_unknown_reason()
+            .or_else(|| self.coverage_unknown_reason())
+            .or_else(|| self.rule_unknown_reason())
     }
-    analysis_unknown_reason(&input)
-        .or_else(|| coverage_unknown_reason(&input))
-        .or_else(|| rule_unknown_reason(&input))
-}
 
-fn analysis_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    let (Some(current), Some(baseline)) = (
-        input.current.provenance.analyses.get(&input.issue.analysis),
-        input
-            .baseline
-            .provenance
-            .analyses
-            .get(&input.issue.analysis),
-    ) else {
-        return Some("analysis_not_evaluated".into());
-    };
-    if current.config_digest != baseline.config_digest {
-        return Some("analysis_config_changed".into());
+    fn analysis_unknown_reason(&self) -> Option<String> {
+        let (Some(current), Some(baseline)) = (
+            self.current.provenance.analyses.get(&self.issue.analysis),
+            self.baseline.provenance.analyses.get(&self.issue.analysis),
+        ) else {
+            return Some("analysis_not_evaluated".into());
+        };
+        if current.config_digest != baseline.config_digest {
+            return Some("analysis_config_changed".into());
+        }
+        if current.policy_digest != baseline.policy_digest {
+            return Some("analysis_policy_changed".into());
+        }
+        None
     }
-    if current.policy_digest != baseline.policy_digest {
-        return Some("analysis_policy_changed".into());
-    }
-    None
-}
 
-fn coverage_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    let (Some(current), Some(baseline)) = (
-        input.current.coverage.get(&input.issue.analysis),
-        input.baseline.coverage.get(&input.issue.analysis),
-    ) else {
-        return Some("analysis_not_evaluated".into());
-    };
-    if !comparable_analysis_coverage(current, baseline) {
-        return Some("coverage_changed".into());
+    fn coverage_unknown_reason(&self) -> Option<String> {
+        let (Some(current), Some(baseline)) = (
+            self.current.coverage.get(&self.issue.analysis),
+            self.baseline.coverage.get(&self.issue.analysis),
+        ) else {
+            return Some("analysis_not_evaluated".into());
+        };
+        if !comparable_analysis_coverage(current, baseline) {
+            return Some("coverage_changed".into());
+        }
+        if !self.issue.evidence.is_empty()
+            && self.issue.evidence.iter().all(|evidence| {
+                match (
+                    current.rules.get(&evidence.rule),
+                    baseline.rules.get(&evidence.rule),
+                ) {
+                    (Some(now), Some(before)) => comparable_rule_coverage(now, before),
+                    _ => false,
+                }
+            })
+        {
+            return None;
+        }
+        if fully_observed(current)
+            && fully_observed(baseline)
+            && current.rules.keys().eq(baseline.rules.keys())
+            && current
+                .rules
+                .iter()
+                .all(|(rule, now)| comparable_rule_coverage(now, &baseline.rules[rule]))
+        {
+            return None;
+        }
+        Some("coverage_changed".into())
     }
-    if !input.issue.evidence.is_empty()
-        && input.issue.evidence.iter().all(|evidence| {
-            match (
-                current.rules.get(&evidence.rule),
-                baseline.rules.get(&evidence.rule),
-            ) {
-                (Some(now), Some(before)) => comparable_rule_coverage(now, before),
-                _ => false,
-            }
-        })
-    {
-        return None;
-    }
-    if fully_observed(current)
-        && fully_observed(baseline)
-        && current.rules.keys().eq(baseline.rules.keys())
-        && current
-            .rules
+
+    fn rule_unknown_reason(&self) -> Option<String> {
+        for rule in self
+            .issue
+            .evidence
             .iter()
-            .all(|(rule, now)| comparable_rule_coverage(now, &baseline.rules[rule]))
-    {
-        return None;
+            .map(|evidence| evidence.rule.as_str())
+            .collect::<BTreeSet<_>>()
+        {
+            let (Some(current_rule), Some(baseline_rule)) = (
+                self.current.provenance.rules.get(rule),
+                self.baseline.provenance.rules.get(rule),
+            ) else {
+                return Some(format!("rule_not_evaluated:{rule}"));
+            };
+            if current_rule.semantic_version != baseline_rule.semantic_version {
+                return Some(format!("rule_semantics_changed:{rule}"));
+            }
+            if current_rule.evaluation_digest != baseline_rule.evaluation_digest {
+                return Some(format!("rule_evaluation_changed:{rule}"));
+            }
+        }
+        None
     }
-    Some("coverage_changed".into())
 }
 
 fn comparable_analysis_status_and_limitations(
@@ -340,28 +363,4 @@ fn fully_observed_language(language: &LanguageCoverage) -> bool {
                 CoverageStatus::Observed | CoverageStatus::NotApplicable
             ) && capability.limitations.is_empty()
         })
-}
-
-fn rule_unknown_reason(input: &ComparisonInputs<'_>) -> Option<String> {
-    for rule in input
-        .issue
-        .evidence
-        .iter()
-        .map(|evidence| evidence.rule.as_str())
-        .collect::<BTreeSet<_>>()
-    {
-        let (Some(current_rule), Some(baseline_rule)) = (
-            input.current.provenance.rules.get(rule),
-            input.baseline.provenance.rules.get(rule),
-        ) else {
-            return Some(format!("rule_not_evaluated:{rule}"));
-        };
-        if current_rule.semantic_version != baseline_rule.semantic_version {
-            return Some(format!("rule_semantics_changed:{rule}"));
-        }
-        if current_rule.evaluation_digest != baseline_rule.evaluation_digest {
-            return Some(format!("rule_evaluation_changed:{rule}"));
-        }
-    }
-    None
 }

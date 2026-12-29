@@ -5,8 +5,7 @@ Follow `AGENTS.md`. Keep changes scoped, behavior-focused, and covered by target
 ## Architecture & rule contracts
 
 - Core CLI belongs in `tools/reforge` backed by typed `Config` — do not add peer analyzer binaries.
-- Every `RuleSpec` declares a single owner (`Codebase` or `Dataflow`), explicit maturity (`RuleMaturity::Stable` or `RuleMaturity::Preview`), namespaced family, description, accurately implemented languages, default state, measurements, and positive/negative tests.
-- Dataflow frontends emit language-neutral Flow IR: emit exact edges only for proven semantics, record dynamic/unsupported constructs as coverage limitations, and test positive/negative/partial/unsupported cases.
+- Every `RuleSpec` declares `Codebase` ownership, explicit maturity (`RuleMaturity::Stable` or `RuleMaturity::Preview`), namespaced family, description, accurately implemented languages, default state, measurements, and positive/negative tests.
 
 ## Build, test & CI gate (Rust 1.88+)
 
@@ -15,7 +14,7 @@ scripts/check-ci.sh             # full gate: fmt, clippy, --all-features & --no-
 scripts/install-git-hooks.sh    # optional pre-push hook
 ```
 
-Self-audit (`scripts/check-self-audit.sh`) enforces zero Codebase and Dataflow issues, zero `unused_config_suppressions`, byte-identical repeated Schema 28 reports, and isolated/combined coverage parity.
+Self-audit (`scripts/check-self-audit.sh`) enforces zero Codebase issues, zero `unused_config_suppressions`, and byte-identical repeated Schema 28 reports.
 
 ## Report app (`web/report-app`) & docs site
 

@@ -126,11 +126,6 @@ mod tests {
                 .source_files
                 .is_empty()
         );
-        assert!(
-            super::super::comment_source_paths(&root.join("main.py"), &args)
-                .unwrap()
-                .is_empty()
-        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

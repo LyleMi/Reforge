@@ -5,7 +5,7 @@ Use `LyleMi/Reforge@v0.5.0` to run Reforge in GitHub Actions on Linux (`x86_64`,
 The action supports two modes:
 
 - **`check` (default):** diff-scoped structural review (`reforge check`) plus anti-gaming guards (`config_tampering`, `test_weakening`, `coverage_regression`).
-- **`analyze`:** full workspace Codebase and/or Dataflow analysis (`reforge analyze`) with JSON, SARIF 2.1.0, standalone HTML reports, baselines, and explicit acceptance gates.
+- **`analyze`:** full workspace Codebase analysis (`reforge analyze`) with JSON, SARIF 2.1.0, standalone HTML reports, baselines, and explicit acceptance gates.
 
 ## Quick start: pull request check
 
@@ -61,7 +61,7 @@ jobs:
         uses: LyleMi/Reforge@v0.5.0
         with:
           mode: analyze
-          analysis: both
+          analysis: codebase
           sarif-file: target/reforge.sarif
           json-file: target/reforge.json
 
@@ -154,7 +154,7 @@ When `step-summary` is `'true'` (default), the action calls `reforge summary` na
 - Execution mode, status (`PASS`, `FAIL`, or `FAIL (advisory)`), and raw exit code.
 - Findings count (split by `advisory` vs `policy` in `analyze` mode, plus `skipped_preexisting`, `config_changes_allowed`, and any fail-closed `unknown_baseline` states in `check` mode).
 - Suppressions count (`by_rule`) and stale `unused_config_suppressions` disclosures, plus baseline comparison counts when applicable.
-- Coverage receipts per analysis (`observed`, `partial`, `unsupported`, `not_applicable`), per-language file counts, and explicit limitation codes (such as Dataflow partial coverage or `unresolved_*` counts).
+- Coverage receipts per analysis (`observed`, `partial`, `unsupported`, `not_applicable`), per-language file counts, and explicit limitation codes (such as `unsupported_language` or `unresolved_*` counts).
 - Top findings table with rule ID, location, and message.
 
 ## Inputs
@@ -166,7 +166,7 @@ When `step-summary` is `'true'` (default), the action calls `reforge summary` na
 | `path` | `'.'` | Target directory or file to scan. |
 | `config` | `''` | Optional path to a `reforge.toml` configuration file. |
 | `diff` | `''` | Optional git ref or range for `check` mode (for example `'origin/main...HEAD'`). When empty on `pull_request` events, computes `<base_sha>...HEAD` and fails closed on shallow clones (`fetch-depth: 0` required). |
-| `analysis` | `'codebase'` | Analysis selection: `'codebase'`, `'dataflow'`, or `'both'` (passed consistently in both `check` and `analyze` modes). |
+| `analysis` | `'codebase'` | Analysis selection: `'codebase'` (passed consistently in both `check` and `analyze` modes). |
 | `baseline` | `''` | Optional baseline schema 28 JSON report path. |
 | `gate` | `''` | Optional CI gate mode for `analyze` mode: `'new'` (requires `baseline`) or `'all'`. |
 | `gate-rules` | `''` | Optional whitespace-, comma-, or newline-separated list of `--gate-rule` IDs for `analyze` mode (requires `gate`). |

@@ -15,7 +15,7 @@
   <a href="https://lylemi.github.io/Reforge/"><img alt="Documentation" src="https://img.shields.io/badge/docs-read-1556ad"></a>
 </p>
 
-The patch works. The tests pass. Yet a coding agent copied an old workaround, bypassed a service boundary, closed a dependency cycle, weakened or deleted a test, or quietly loosened config to make CI green. Reforge runs 100% offline across your entire repository to catch those cross-file regressions and anti-gaming patterns deterministically—backing every finding with exact source locations, measurements, ordered witnesses, and explicit coverage receipts instead of opaque health scores or severity theater.
+The patch works. The tests pass. Yet a coding agent copied an old workaround, bypassed a service boundary, closed a dependency cycle, weakened or deleted a test, or quietly loosened config to make CI green. Reforge runs 100% offline across your entire repository to catch those cross-file regressions and anti-gaming patterns deterministically—backing every finding with exact source locations, measurements, and explicit coverage receipts instead of opaque health scores or severity theater.
 
 <p align="center">
   <a href="https://lylemi.github.io/Reforge/playground/"><strong>Agent-code Playground →</strong></a>
@@ -35,7 +35,7 @@ The patch works. The tests pass. Yet a coding agent copied an old workaround, by
 | --- | --- | --- | --- |
 | **Single-file linters** | Syntax and local style in one file at a time | Cross-file duplication, boundary bypasses, dependency cycles, and split resource ownership | Deterministic, but easy for agents to game via bare waivers, wrapper churn, config edits, or weakened tests |
 | **LLM PR reviewers** | Diff hunks and partial file context | Repository-wide patterns outside the diff; silently skips unread files | Non-deterministic prose, uploads source code, and cannot prove what was actually covered |
-| **Reforge** | Whole-repository AST, symbol, dependency graph, and Flow IR index | Declares every unsupported language, parse error, stale suppression, or partial surface up front in `coverage` and `suppression` | 100% offline and reproducible; exact Schema 28 `Issue` evidence, native Stop hooks, and fail-closed anti-gaming guards |
+| **Reforge** | Whole-repository AST, symbol, and dependency graph index | Declares every unsupported language, parse error, stale suppression, or partial surface up front in `coverage` and `suppression` | 100% offline and reproducible; exact Schema 28 `Issue` evidence, native Stop hooks, and fail-closed anti-gaming guards |
 
 ## Quick start
 
@@ -52,7 +52,7 @@ reforge analyze . --output html --output-file report.html      # full workspace 
 reforge comments pick . --candidates                           # AST-based comment inventory & cleanup
 ```
 
-`reforge init` defaults to `--profile agent-guard` (also supports `starter` and `full`), so initializing `reforge.toml` never weakens `reforge check`. Exit codes are distinct: `0` pass/clean, `1` findings or gate failure, `2` usage, invalid `reforge.toml`, or git/IO error.
+`reforge init` defaults to `--profile agent-guard`, enabling the 13 `stable` deterministic circuit-breaker, topology, contract, and anti-gaming guardrails (zero `preview` heuristic noise for clean convergence in automated hooks/loops) so initializing `reforge.toml` never weakens `reforge check`; `--profile starter` enables the 4 core `stable` rules and `--profile full` adds the 19 `preview` advisories for deep manual audits. Exit codes are distinct: `0` pass/clean, `1` findings or gate failure, `2` usage, invalid `reforge.toml`, or git/IO error.
 
 ## Agent & CI integrations
 
@@ -88,9 +88,9 @@ See [docs/integrations.md](docs/integrations.md) for per-agent global and projec
 
 | Area | Signals |
 | --- | --- |
-| Responsibilities | Oversized files/types/directories, long/complex functions, deep nesting, broad public surfaces, low module cohesion |
-| Duplication | Similar functions, duplicate files, repeated literals, repeated test setup, overlapping type shapes |
-| Architecture drift | Dependency cycles/hubs, generic buckets, parallel implementations, shadowed abstractions, boundary bypasses, split resource ownership, architecture contracts & surface ratchets |
+| Responsibilities | Oversized files/types, long/complex functions, deep nesting, low module cohesion, artificial fragmentation |
+| Duplication | Similar functions, duplicate files, repeated literals, duplicate string registries, repeated test setup, overlapping type shapes |
+| Architecture drift | Dependency cycles/hubs, enum dispatch scatter, parallel implementations, shadowed abstractions, boundary bypasses, split resource ownership, architecture contracts & surface ratchets |
 | Agent & review guards | Config tampering (including deleted `reforge.toml` and gutted contracts), test weakening (including deleted test files, multi-line vacuous assertions, and Rust `#[cfg(test)]`), coverage regressions, line-golf/waiver/wrapper anti-gaming, ignored boundary inputs, deviant entry guards, comment hygiene |
 
 **Codebase languages:** Rust, JS/TS/TSX, Vue, Python, Go, Java, C#, Kotlin, Lean 4, PHP, Ruby, Bash, PowerShell (+ C/C++ dependency graph).
@@ -103,7 +103,7 @@ Implementation duplication: 3 related items
   Guidance:    Consolidate shared behavior or make separate variants explicit.
 ```
 
-## CI gates, comment cleanup & Dataflow
+## CI gates & comment cleanup
 
 ```sh
 # Diff checks against a branch or explicit files
@@ -112,13 +112,13 @@ reforge check . --diff main...HEAD --baseline reforge-baseline.json
 # AST-safe comment cleanup (protected comments kept unless --all; see docs/comments.md)
 reforge comments clean . --text 'your code here' [--apply | --all --apply]
 
-# Deterministic SARIF, Step Summary Markdown, & opt-in Dataflow (alone or combined over one workspace index)
+# Deterministic SARIF, JSON, & Step Summary Markdown
 reforge analyze . --output sarif --output-file reforge.sarif --reproducible
-reforge analyze . --analysis codebase --analysis dataflow --output json --output-file report.json --reproducible
+reforge analyze . --output json --output-file report.json --reproducible
 reforge summary --input report.json --mode analyze
 ```
 
-Fourteen deterministic AST/graph/anti-gaming core rules are `stable` and eligible for `rules.enforce` (`policy` Issues gated by `--gate`), while 29 heuristic/drift/similarity/dataflow rules stay honest `preview` advisories (selectively gateable via repeatable `--gate-rule <id>`, failing closed on incomplete coverage; see [gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/agent-workflows.md](docs/agent-workflows.md) for `reforge check` guards and [docs/dataflow.md](docs/dataflow.md) for Dataflow policies and partial-coverage receipts.
+Thirteen deterministic AST/graph/anti-gaming core rules are `stable` and eligible for `rules.enforce` (`policy` Issues gated by `--gate`), while 19 heuristic/drift/similarity rules stay honest `preview` advisories (selectively gateable via repeatable `--gate-rule <id>`, failing closed on incomplete coverage; see [gate guide](docs/user-guide.md#explicit-repository-acceptance-rules)). See [docs/agent-workflows.md](docs/agent-workflows.md) for `reforge check` guards and architecture contracts.
 
 ## Documentation & validation
 

@@ -310,8 +310,8 @@ fn check_explicit_files_normalizes_missing_subpath_and_rejects_outside_root() {
 }
 
 #[test]
-fn check_catches_deep_route_and_schema_edits_and_auto_enables_contracts() {
-    let ws = TestWorkspace::git_repo("deep-edits");
+fn check_auto_enables_declared_architecture_contracts() {
+    let ws = TestWorkspace::git_repo("auto-contracts");
     // Deliberately omit [rules] enable: check must auto-enable architecture_contract.
     ws.write(
         "reforge.toml",
@@ -323,69 +323,11 @@ churn = "off"
 name = "lib-no-skills"
 from = ["lib/**"]
 forbid-import = ["skills"]
-
-[[architecture.effects]]
-name = "get-readonly"
-entry = "http:GET"
-forbid = ["db_write"]
 "#,
     );
     ws.write("skills/helper.py", "def run():\n    return 1\n");
-    ws.write(
-        "routes/tasks.py",
-        "\
-class TaskPayload(BaseModel):
-    order_id: str
-    amount: int
-
-@router.get('/tasks')
-def list_tasks(cur):
-    step1 = 1
-    step2 = 2
-    step3 = 3
-    step4 = 4
-    step5 = 5
-    step6 = 6
-    step7 = 7
-    step8 = 8
-    step9 = 9
-    return step1 + step2 + step3 + step4 + step5 + step6 + step7 + step8 + step9
-
-@router.post('/tasks')
-def create_task(payload: TaskPayload):
-    return {'id': payload.order_id, 'amount': payload.amount}
-",
-    );
     ws.commit_all("clean baseline");
 
-    // Edit deep inside list_tasks (> 10 lines after decorator) and add unused schema field.
-    ws.write(
-        "routes/tasks.py",
-        "\
-class TaskPayload(BaseModel):
-    order_id: str
-    amount: int
-    unused_note: str
-
-@router.get('/tasks')
-def list_tasks(cur):
-    step1 = 1
-    step2 = 2
-    step3 = 3
-    step4 = 4
-    step5 = 5
-    step6 = 6
-    step7 = 7
-    step8 = 8
-    step9 = 9
-    cur.execute('INSERT INTO audit_log (msg) VALUES (%s)')
-    return step1 + step2 + step3 + step4 + step5 + step6 + step7 + step8 + step9
-
-@router.post('/tasks')
-def create_task(payload: TaskPayload):
-    return {'id': payload.order_id, 'amount': payload.amount}
-",
-    );
     ws.write(
         "lib/violation.py",
         "from skills.helper import run\ndef call():\n    return run()\n",
@@ -397,20 +339,5 @@ def create_task(payload: TaskPayload):
     assert!(
         messages.iter().any(|m| m.contains("lib-no-skills")),
         "expected auto-enabled layer violation, got {messages:?}"
-    );
-    assert!(
-        messages.iter().any(|m| m.contains("get-readonly")),
-        "expected deep GET-write violation, got {messages:?}"
-    );
-
-    let (input_out, input_json) =
-        ws.check_json(&["--rule", "reforge.codebase.ignored_boundary_input"]);
-    assert!(!input_out.status.success());
-    assert!(
-        input_json["findings"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("unused_note"),
-        "expected unused schema field unused_note, got {input_json}"
     );
 }

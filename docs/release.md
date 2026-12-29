@@ -17,7 +17,7 @@ All version alignments and native hook manifests (`hooks.json`, `hooks/hooks.jso
 scripts/check-ci.sh
 ```
 
-`release.yml` gates every release build on `preflight`, `lint` (`cargo fmt`, `cargo clippy`, `--no-default-features` tests), `msrv` (Rust 1.88), and `self-audit` (`scripts/check-self-audit.sh` verifying deterministic Schema 28 reports and zero stale suppressions). Smoke-test all output formats (`human|html|json|sarif`), `reforge hook stop --help`, `reforge summary --help`, and debug sidecars (`--metrics-output`, `--flow-ir-output`).
+`release.yml` gates every release build on `preflight`, `lint` (`cargo fmt`, `cargo clippy`, `--no-default-features` tests), `msrv` (Rust 1.88), and `self-audit` (`scripts/check-self-audit.sh` verifying deterministic Schema 28 reports and zero stale suppressions). Smoke-test all output formats (`human|html|json|sarif`), `reforge hook stop --help`, `reforge summary --help`, and debug sidecars (`--metrics-output`, `--diagnostics-output`).
 
 ## crates.io publish
 

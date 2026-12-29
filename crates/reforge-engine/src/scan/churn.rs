@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use crate::execution::{ChurnMode, EffectiveConfig};
 use crate::model::{ChurnFileMetric, ChurnSummary, RawMetrics};
 
-use super::display_path;
+use crate::pathing::{display_path, relative_path};
 
 pub(super) fn collect_churn_metrics(
     root: &Path,
@@ -23,14 +23,14 @@ pub(super) fn collect_churn_metrics(
         .expect("effective args should set churn max commit lines");
 
     if mode == ChurnMode::Off {
-        return Ok(churn_summary(ChurnSummaryInput {
+        return Ok(ChurnSummary {
             mode,
             enabled: false,
-            status: "disabled",
+            status: "disabled".to_string(),
             reason: Some("churn collection disabled by configuration".to_string()),
             window_days,
             max_commit_lines,
-        }));
+        });
     }
 
     match collect_git_churn(root, window_days, max_commit_lines) {
@@ -41,44 +41,24 @@ pub(super) fn collect_churn_metrics(
                 }
             }
 
-            Ok(churn_summary(ChurnSummaryInput {
+            Ok(ChurnSummary {
                 mode,
                 enabled: true,
-                status: "enabled",
+                status: "enabled".to_string(),
                 reason: None,
                 window_days,
                 max_commit_lines,
-            }))
+            })
         }
-        Err(error) if mode == ChurnMode::Auto => Ok(churn_summary(ChurnSummaryInput {
+        Err(error) if mode == ChurnMode::Auto => Ok(ChurnSummary {
             mode,
             enabled: false,
-            status: "unavailable",
+            status: "unavailable".to_string(),
             reason: Some(error.to_string()),
             window_days,
             max_commit_lines,
-        })),
+        }),
         Err(error) => Err(error),
-    }
-}
-
-struct ChurnSummaryInput {
-    mode: ChurnMode,
-    enabled: bool,
-    status: &'static str,
-    reason: Option<String>,
-    window_days: usize,
-    max_commit_lines: usize,
-}
-
-fn churn_summary(input: ChurnSummaryInput) -> ChurnSummary {
-    ChurnSummary {
-        mode: input.mode,
-        enabled: input.enabled,
-        status: input.status.to_string(),
-        reason: input.reason,
-        window_days: input.window_days,
-        max_commit_lines: input.max_commit_lines,
     }
 }
 
@@ -130,7 +110,12 @@ fn collect_git_churn(
     );
     Ok(churn_by_relative_path
         .into_iter()
-        .map(|(path, churn)| (display_path(&git_root.join(path)), churn))
+        .map(|(path, churn)| {
+            (
+                relative_path(root, &display_path(&git_root.join(path))),
+                churn,
+            )
+        })
         .collect())
 }
 
@@ -349,11 +334,14 @@ mod tests {
 
         let tools_root = std::fs::canonicalize(repo.join("tools")).unwrap();
         let churn = collect_git_churn(&tools_root, 30, 5000).unwrap();
-        let expected_a = display_path(&tools_root.join("a.py"));
-        let other_b = display_path(&std::fs::canonicalize(repo.join("other/b.py")).unwrap());
 
-        assert_eq!(churn.get(&expected_a).map(|m| m.commits_touched), Some(1));
-        assert!(!churn.contains_key(&other_b));
+        assert_eq!(churn.get("a.py").map(|m| m.commits_touched), Some(1));
+        assert_eq!(churn.len(), 1);
+
+        let single_file_root = tools_root.join("a.py");
+        let single_churn = collect_git_churn(&single_file_root, 30, 5000).unwrap();
+        assert_eq!(single_churn.get("a.py").map(|m| m.commits_touched), Some(1));
+        assert_eq!(single_churn.len(), 1);
 
         std::fs::remove_dir_all(repo).unwrap();
     }

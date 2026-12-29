@@ -1,18 +1,14 @@
 version = 2
 
 [analysis]
-enabled = ["codebase", "dataflow"]
+enabled = ["codebase"]
 
 [scope]
 include-hidden = false
 include-generated = false
 no-gitignore = false
 exclude-tests = false
-ignore-paths = [
-  "crates/reforge-output/assets/report-app.js",
-  "web/report-app/src/vite-env.d.ts",
-  "playground/fixtures",
-]
+ignore-paths = []
 
 [rules]
 profile = "full"
@@ -22,25 +18,6 @@ enforce = []
 
 [codebase]
 preset = "balanced"
-max-file-lines = 600
-min-clustered-function-percent = 45
-
-[dataflow.search]
-max-path-steps = 24
-max-function-hops = 8
-max-module-hops = 8
-max-paths-per-source = 100
-max-sinks-per-source = 100
-work-budget = 100000
-
-[dataflow.relay]
-min-function-hops = 4
-min-module-hops = 2
-min-relay-percent = 90
-
-[dataflow.fan-out]
-min-sinks = 4
-min-modules = 3
 
 [[architecture.layers]]
 name = "schema-layer-isolation"
@@ -58,9 +35,162 @@ from = ["crates/reforge-engine/src/**"]
 forbid-import = ["reforge_output", "reforge_cli"]
 
 [[architecture.layers]]
+name = "engine-lang-leaf"
+from = [
+  "crates/reforge-engine/src/lang.rs",
+  "crates/reforge-engine/src/lang/**",
+]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::facts",
+  "crate::evidence_analysis",
+  "crate::config",
+  "crate::manifest",
+  "crate::index",
+  "crate::model",
+  "crate::execution",
+  "crate::pathing",
+]
+
+[[architecture.layers]]
+name = "engine-index-isolation"
+from = ["crates/reforge-engine/src/index.rs"]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::facts",
+  "crate::evidence_analysis",
+  "crate::config",
+  "crate::manifest",
+  "crate::model",
+  "crate::execution",
+]
+
+[[architecture.layers]]
 name = "engine-model-isolation"
-from = ["crates/reforge-engine/src/model/**"]
-forbid-import = ["crate::api", "crate::detectors", "crate::scan"]
+from = [
+  "crates/reforge-engine/src/model.rs",
+  "crates/reforge-engine/src/model/**",
+]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::facts",
+  "crate::evidence_analysis",
+  "crate::config",
+  "crate::manifest",
+  "crate::index",
+  "crate::lang",
+]
+
+[[architecture.layers]]
+name = "engine-manifest-isolation"
+from = [
+  "crates/reforge-engine/src/manifest.rs",
+  "crates/reforge-engine/src/manifest/**",
+]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::facts",
+  "crate::evidence_analysis",
+  "crate::config",
+]
+
+[[architecture.layers]]
+name = "engine-facts-isolation"
+from = [
+  "crates/reforge-engine/src/facts.rs",
+  "crates/reforge-engine/src/facts/**",
+]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::evidence_analysis",
+  "crate::config",
+  "crate::manifest",
+]
+
+[[architecture.layers]]
+name = "engine-config-isolation"
+from = [
+  "crates/reforge-engine/src/config.rs",
+  "crates/reforge-engine/src/config/**",
+]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::facts",
+  "crate::evidence_analysis",
+]
+
+[[architecture.layers]]
+name = "engine-evidence-isolation"
+from = ["crates/reforge-engine/src/evidence_analysis.rs"]
+forbid-import = [
+  "crate::api",
+  "crate::scan",
+  "crate::detectors",
+  "crate::facts",
+  "crate::config",
+]
+
+[[architecture.layers]]
+name = "engine-detectors-isolation"
+from = [
+  "crates/reforge-engine/src/detectors.rs",
+  "crates/reforge-engine/src/detectors/**",
+]
+forbid-import = ["crate::api", "crate::scan"]
+
+[[architecture.layers]]
+name = "engine-scan-isolation"
+from = [
+  "crates/reforge-engine/src/scan.rs",
+  "crates/reforge-engine/src/scan/**",
+]
+forbid-import = ["crate::api", "crate::evidence_analysis"]
+
+[[architecture.layers]]
+name = "cli-check-typed-config"
+from = [
+  "tools/reforge/src/check.rs",
+  "tools/reforge/src/check/**",
+]
+forbid-import = ["toml"]
+
+[[architecture.capabilities]]
+name = "syntax-parsing"
+owner-paths = [
+  "crates/reforge-engine/src/index.rs",
+  "crates/reforge-engine/src/lang/**",
+  "crates/reforge-engine/src/lang.rs",
+]
+forbid-ast-patterns = [
+  { kind = "delimiter-scanner-loop", literals = ["\"", "'", "`", "\\", "//", "/*", "{", "}"], min-literals = 4 },
+  { kind = "line-prefix-parser", prefixes = ["use ", "mod ", "import ", "from ", "export ", "fn ", "def ", "class ", "struct ", "#[cfg(test)]"], min-prefixes = 3 },
+]
+
+[[architecture.capabilities]]
+name = "config-rule-semantics"
+owner-paths = [
+  "crates/reforge-engine/src/api/**",
+  "crates/reforge-engine/src/api.rs",
+  "crates/reforge-engine/src/config/**",
+  "crates/reforge-engine/src/config.rs",
+  "crates/reforge-engine/src/execution.rs",
+]
+scope = ["tools/reforge/src/**"]
+forbid-ast-patterns = [
+  { kind = "untyped-key-access", keys = ["default_enabled", "enforceable", "rules.disable", "rules.enforce", "rules.enable", "rules.profile", "codebase.preset", "codebase.function-similarity", "codebase.min-duplicate-file-lines"], min-keys = 3 },
+]
 
 [architecture.ratchets]
 forbid-new-compat-branches = true

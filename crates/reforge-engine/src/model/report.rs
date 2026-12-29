@@ -1,4 +1,10 @@
-use super::*;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    DetectedEvidence, MetricId, ObservationSource, ParseFailure, Rule, SourceFailure, SubjectKind,
+};
 use crate::execution::ChurnMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6,7 +12,6 @@ use crate::execution::ChurnMode;
 pub struct RunSummary {
     pub scanned_files: usize,
     pub detected_evidence_count: usize,
-    pub similar_function_group_count: usize,
     pub duration_ms: u128,
     pub churn: ChurnSummary,
 }
@@ -120,6 +125,26 @@ pub struct SuppressionSummary {
     pub unused_config_suppressions: Vec<UnusedConfigSuppression>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CoveragePolicyRequirement {
+    #[default]
+    None,
+    ArchitectureContract,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RuleConfigBinding {
+    #[default]
+    None,
+    Architecture,
+    LargeFile,
+    DuplicateFile,
+    LongFunction,
+    ComplexFunction,
+    DeepNesting,
+    LargeType,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSpec {
@@ -136,12 +161,17 @@ pub struct RuleSpec {
     pub default_enabled: bool,
     pub semantic_version: String,
     pub validation_basis: ValidationBasis,
+    #[serde(skip)]
+    pub coverage_policy: CoveragePolicyRequirement,
+    #[serde(skip)]
+    pub(crate) requires_ast: bool,
+    #[serde(skip)]
+    pub config_binding: RuleConfigBinding,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleMaturity {
-    Experimental,
     Preview,
     Stable,
 }
@@ -150,7 +180,7 @@ impl RuleMaturity {
     pub(crate) const fn to_schema(self) -> reforge_schema::RuleMaturity {
         match self {
             Self::Stable => reforge_schema::RuleMaturity::Stable,
-            Self::Preview | Self::Experimental => reforge_schema::RuleMaturity::Preview,
+            Self::Preview => reforge_schema::RuleMaturity::Preview,
         }
     }
 }
@@ -174,23 +204,10 @@ pub struct RuleLanguageCapability {
 #[serde(rename_all = "snake_case")]
 pub enum IssueFamily {
     FunctionReadability,
-    DocumentationIntegrity,
     ImplementationDuplication,
     DependencyTopology,
-    ModuleSurface,
     BoundaryIntegrity,
     ResponsibilityDecomposition,
-    DirectoryOrganization,
-    LiteralOwnership,
-    DataShapeDuplication,
-    ErrorHandlingDuplication,
-    TestSupport,
-    TestCoverage,
-    DeadCode,
-    DeclaredDebt,
-    Naming,
-    CompatibilityRetirement,
-    DataflowOwnership,
 }
 
 impl SuppressionSummary {
@@ -208,7 +225,6 @@ pub struct RunResult {
     pub stats: RunStats,
     pub raw_metrics: RawMetrics,
     pub suppression_summary: SuppressionSummary,
-    pub flow_analysis: FlowAnalysisSummary,
     pub parse_failures: Vec<ParseFailure>,
     pub source_failures: Vec<SourceFailure>,
     pub rule_execution: BTreeMap<Rule, reforge_schema::RuleExecution>,

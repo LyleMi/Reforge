@@ -4,9 +4,9 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CoverageLimitation,
-    CoverageStatus, EntityRef, Evidence, FlowWitness, IDENTITY_SCHEME, Issue,
-    REPORT_SCHEMA_VERSION, ReportProvenance, RuleActivation, Subject, SuppressionSummary,
-    canonical_path, content_fingerprint, issue_id,
+    CoverageStatus, EntityRef, Evidence, IDENTITY_SCHEME, Issue, REPORT_SCHEMA_VERSION,
+    ReportProvenance, RuleActivation, Subject, SuppressionSummary, canonical_path,
+    content_fingerprint, issue_id,
 };
 
 mod comparison;
@@ -340,9 +340,6 @@ fn validate_issue_evidence(
     for location in &evidence.locations {
         validate_path("evidence location path", &location.path)?;
     }
-    if let Some(witness) = &evidence.witness {
-        validate_witness(witness)?;
-    }
     for measurement in &evidence.measurements {
         if !measurement.value.is_finite() {
             bail!(
@@ -360,15 +357,13 @@ fn validate_issue_evidence(
                 measurement.name
             );
         }
-    }
-    Ok(())
-}
-
-fn validate_witness(witness: &FlowWitness) -> Result<()> {
-    validate_path("flow witness source path", &witness.source.path)?;
-    validate_path("flow witness sink path", &witness.sink.path)?;
-    for step in &witness.ordered_steps {
-        validate_path("flow witness step path", &step.path)?;
+        if measurement.comparison.is_some() && measurement.threshold.is_none() {
+            bail!(
+                "evidence {} measurement `{}` specifies comparison without a threshold",
+                evidence.id,
+                measurement.name
+            );
+        }
     }
     Ok(())
 }

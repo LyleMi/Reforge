@@ -2,34 +2,25 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Result;
+use reforge_engine::api::Config;
 use reforge_schema::Report;
 
 use super::git_diff::DiffScope;
 use super::hints::{CheckFinding, LocalFinding};
-use super::rules::{CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, TEST_WEAKENING_RULE};
+use super::rules::{
+    ANTI_GAMING_RULE, CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, TEST_WEAKENING_RULE,
+};
 
 mod config_tampering;
 mod test_weakening;
 
-const ANTI_GAMING_RULE: &str = "reforge.codebase.anti_gaming";
-
 pub(super) struct GuardContext<'a> {
     pub(super) root: &'a Path,
     pub(super) config_path: Option<&'a Path>,
-    pub(super) config: &'a toml::Value,
+    pub(super) config: &'a Config,
     pub(super) scope: &'a DiffScope,
     pub(super) selected_rules: &'a [String],
-    pub(super) cli_ignore_paths: &'a [String],
     pub(super) allow_config_changes: bool,
-}
-
-pub(super) struct GuardAlert<'a> {
-    pub(super) rule: &'a str,
-    pub(super) kind: &'a str,
-    pub(super) path: &'a str,
-    pub(super) line: usize,
-    pub(super) message: String,
-    pub(super) action: &'a str,
 }
 
 pub(super) fn evaluate_diff_guards(ctx: &GuardContext<'_>) -> Result<Vec<CheckFinding>> {
@@ -76,16 +67,16 @@ fn check_suppression_growth(report: &Report, baseline: &Report, out: &mut Vec<Ch
     let before = baseline.suppression.evidence_count;
     let after = report.suppression.evidence_count;
     if after > before {
-        out.push(guard_finding(GuardAlert {
-            rule: COVERAGE_REGRESSION_RULE,
-            kind: "suppression_growth",
-            path: "reforge.toml",
-            line: 1,
-            message: format!(
+        out.push(guard_finding(
+            COVERAGE_REGRESSION_RULE,
+            "suppression_growth",
+            "reforge.toml",
+            1,
+            format!(
                 "Suppressed evidence count increased from {before} to {after} relative to baseline"
             ),
-            action: "Resolve findings in source code instead of adding suppressions.",
-        }));
+            "Resolve findings in source code instead of adding suppressions.",
+        ));
     }
 }
 
@@ -125,30 +116,37 @@ fn check_unresolved_limitation_growth(
                         "Analysis `{analysis}` limitation `{code}` increased from {before} to {after} relative to baseline (coverage regression)"
                     )
                 };
-                out.push(guard_finding(GuardAlert {
-                    rule: COVERAGE_REGRESSION_RULE,
-                    kind: "unresolved_edge_growth",
-                    path: analysis,
-                    line: 1,
+                out.push(guard_finding(
+                    COVERAGE_REGRESSION_RULE,
+                    "unresolved_edge_growth",
+                    analysis,
+                    1,
                     message,
-                    action: "Verify that code changes did not degrade static resolution behind dynamic dispatch or unresolved imports.",
-                }));
+                    "Verify that code changes did not degrade static resolution behind dynamic dispatch or unresolved imports.",
+                ));
             }
         }
     }
 }
 
-pub(super) fn guard_finding(alert: GuardAlert<'_>) -> CheckFinding {
+pub(super) fn guard_finding(
+    rule: &str,
+    kind: &str,
+    path: &str,
+    line: usize,
+    message: String,
+    action: &str,
+) -> CheckFinding {
     CheckFinding::local(LocalFinding {
         prefix: "guard",
-        rule: alert.rule,
-        family: "anti_gaming",
+        rule,
+        family: "reforge.check.anti_gaming",
         title_prefix: "Anti-gaming guard",
-        kind: alert.kind,
-        path: alert.path,
-        line: alert.line,
-        message: alert.message,
-        action: alert.action,
+        kind,
+        path,
+        line,
+        message,
+        action,
     })
 }
 
@@ -202,14 +200,14 @@ mod tests {
 
     fn make_report(unresolved_edges: usize, suppressed: usize, with_issue: bool) -> Report {
         let coverage = BTreeMap::from([(
-            "dataflow".into(),
+            "codebase".into(),
             AnalysisCoverage {
                 status: CoverageStatus::Partial,
                 scanned_files: 1,
                 languages: BTreeMap::new(),
                 rules: BTreeMap::new(),
                 limitations: vec![CoverageLimitation {
-                    code: "unresolved_flow_edge".into(),
+                    code: "unresolved_dependency_edge".into(),
                     count: unresolved_edges,
                     message: "unresolved".into(),
                 }],
@@ -218,7 +216,7 @@ mod tests {
         let issues = if with_issue {
             vec![Issue::new(IssueInput {
                 kind: IssueKind::Advisory,
-                analysis: "dataflow".into(),
+                analysis: "codebase".into(),
                 family: "boundary_integrity".into(),
                 subject: Subject::File {
                     entity: EntityRef::new("file:src/route.ts", "src/route.ts", None),
@@ -226,7 +224,7 @@ mod tests {
                 title: "Bypass".into(),
                 guidance: "Route through service".into(),
                 evidence: vec![Evidence::new(
-                    "reforge.dataflow.adapter_flow_bypass",
+                    "reforge.codebase.adapter_boundary_bypass",
                     "bypass:route",
                     "direct access",
                 )],
@@ -272,7 +270,7 @@ mod tests {
         );
         assert!(
             findings.iter().any(|f| {
-                f.message.contains("unresolved_flow_edge")
+                f.message.contains("unresolved_dependency_edge")
                     && f.message.contains("from 2 to 5")
                     && f.message.contains("disappeared")
             }),
@@ -286,7 +284,7 @@ mod tests {
         let regressed_findings = evaluate_baseline_guards(&regressed, &baseline, &[]);
         assert!(
             regressed_findings.iter().any(|f| {
-                f.message.contains("unresolved_flow_edge")
+                f.message.contains("unresolved_dependency_edge")
                     && f.message.contains("from 2 to 5")
                     && f.message.contains("coverage regression")
             }),

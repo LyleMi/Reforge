@@ -1,5 +1,11 @@
+use std::collections::BTreeMap;
+
+use reforge_schema::{Evidence, Issue, Location, Measurement, Subject};
+
+use crate::api::config::{Config, owner_selected};
+use crate::model::{DetectedEvidence, IssueFamily, Rule, RunResult};
+
 use super::coverage::language_for_path;
-use super::*;
 
 pub(super) fn selected_detections<'a>(
     run: &'a RunResult,
@@ -12,10 +18,7 @@ pub(super) fn selected_detections<'a>(
             if !owner_selected(&config.enabled, detection.kind) {
                 return false;
             }
-            let rule = crate::detectors::manifest::rule_registry()
-                .iter()
-                .find(|entry| entry.kind == detection.kind)
-                .expect("detected rule is registered");
+            let rule = crate::manifest::rule_spec(detection.kind);
             config.rule_enabled(&rule.rule, rule.default_enabled)
         })
         .collect::<Vec<_>>();
@@ -38,26 +41,23 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
     >::new();
 
     for detection in ordered {
-        let definition = rule_definition(detection.kind);
+        let (rule, family, issue_family) = rule_definition(detection.kind);
         let subject_anchor = detection.semantic_anchor.as_str();
-        let evidence_anchor =
-            next_unique_anchor(definition.rule, subject_anchor, &mut seen_rule_anchors);
+        let evidence_anchor = next_unique_anchor(rule, subject_anchor, &mut seen_rule_anchors);
         let subject = candidate_subject(detection, subject_anchor).canonicalized();
-        let kind = if config.rule_enforced(definition.rule) {
+        let kind = if config.rule_enforced(rule) {
             reforge_schema::IssueKind::Policy
         } else {
             reforge_schema::IssueKind::Advisory
         };
-        let entry = grouped
-            .entry((definition.family, subject))
-            .or_insert_with(|| {
-                (
-                    kind,
-                    crate::detectors::manifest::analysis_name(detection.kind).into(),
-                    definition.issue_family,
-                    Vec::new(),
-                )
-            });
+        let entry = grouped.entry((family, subject)).or_insert_with(|| {
+            (
+                kind,
+                crate::manifest::analysis_name(detection.kind).into(),
+                issue_family,
+                Vec::new(),
+            )
+        });
         if kind == reforge_schema::IssueKind::Policy {
             entry.0 = reforge_schema::IssueKind::Policy;
         }
@@ -175,6 +175,9 @@ fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
             name: metric.name.to_string(),
             value: metric.value as f64,
             threshold: metric.threshold.map(|value| value as f64),
+            comparison: metric
+                .threshold
+                .map(|_| metric.name.threshold_comparison(detection.kind)),
             unit: metric.unit.clone(),
         })
         .collect();
@@ -190,55 +193,48 @@ fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
             line: Some(location.line),
             symbol: location.name.clone(),
         }));
-    evidence.witness = detection.flow_witness.as_ref().map(convert_flow_witness);
     evidence
 }
 
-fn convert_flow_witness(witness: &crate::model::FlowWitness) -> reforge_schema::FlowWitness {
-    reforge_schema::FlowWitness {
-        source: convert_endpoint(&witness.source),
-        sink: convert_endpoint(&witness.sink),
-        ordered_steps: witness
-            .ordered_steps
-            .iter()
-            .map(|step| reforge_schema::FlowStep {
-                path: step.path.clone(),
-                symbol: step.name.clone(),
-                line: Some(step.line),
-                operation: step.kind.as_str().into(),
-                resolution: convert_resolution(step.resolution),
-            })
-            .collect(),
-        function_hops: witness.function_hops,
-        module_hops: witness.module_hops,
-        resolution: convert_resolution(witness.resolution),
-    }
+fn rule_definition(kind: Rule) -> (&'static str, String, IssueFamily) {
+    let metadata = crate::manifest::rule_spec(kind);
+    (
+        kind.rule_id(),
+        metadata.family.qualified(&metadata.analysis),
+        metadata.family,
+    )
 }
 
-fn convert_endpoint(location: &crate::model::FlowLocation) -> reforge_schema::FlowEndpoint {
-    reforge_schema::FlowEndpoint {
-        path: location.path.clone(),
-        symbol: human_flow_symbol(&location.function, &location.name),
-        language: location.language.clone(),
-        line: Some(location.line),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use reforge_schema::ThresholdComparison;
 
-fn human_flow_symbol(function: &str, name: &str) -> String {
-    if !function.is_empty() {
-        function.to_owned()
-    } else if !name.is_empty() && !name.starts_with("flow:") {
-        name.to_owned()
-    } else {
-        "source".into()
-    }
-}
+    use super::*;
+    use crate::evidence_analysis::DetectedEvidenceInput;
+    use crate::model::{DetectedMeasurement, MetricId};
 
-fn convert_resolution(value: crate::model::FlowResolution) -> reforge_schema::FlowResolution {
-    match value {
-        crate::model::FlowResolution::Exact => reforge_schema::FlowResolution::Exact,
-        crate::model::FlowResolution::Modeled => reforge_schema::FlowResolution::Modeled,
-        crate::model::FlowResolution::Unresolved => reforge_schema::FlowResolution::Unresolved,
-        crate::model::FlowResolution::Unsupported => reforge_schema::FlowResolution::Unsupported,
+    #[test]
+    fn convert_evidence_sets_comparison_only_for_thresholded_measurements() {
+        let detection = DetectedEvidence::from(
+            DetectedEvidenceInput::new(
+                Rule::DuplicateFile,
+                "src/a.rs",
+                Some(1),
+                "duplicate file",
+                vec![
+                    DetectedMeasurement::measurement(MetricId::GroupSize, 2, "files"),
+                    DetectedMeasurement::threshold(MetricId::FileLoc, 45, 30, "lines"),
+                ],
+            )
+            .with_group_subject(),
+        );
+        let evidence = convert_evidence(&detection, "dup:a");
+        assert_eq!(evidence.measurements[0].threshold, None);
+        assert_eq!(evidence.measurements[0].comparison, None);
+        assert_eq!(evidence.measurements[1].threshold, Some(30.0));
+        assert_eq!(
+            evidence.measurements[1].comparison,
+            Some(ThresholdComparison::Gte)
+        );
     }
 }

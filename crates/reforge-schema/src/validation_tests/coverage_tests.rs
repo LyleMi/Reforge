@@ -179,13 +179,13 @@ fn partial_unsupported_language_rule_coverage_is_comparable_only_when_unchanged(
 }
 
 #[test]
-fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_changes() {
-    let make_dataflow_report = |direct_calls: CapabilityReceipt,
-                                field_flow: CapabilityReceipt,
-                                lang_limitations: Vec<CoverageLimitation>,
-                                with_issue: bool| {
+fn static_unsupported_capabilities_remain_comparable_until_coverage_changes() {
+    let make_static_report = |direct_calls: CapabilityReceipt,
+                              field_access: CapabilityReceipt,
+                              lang_limitations: Vec<CoverageLimitation>,
+                              with_issue: bool| {
         let coverage = BTreeMap::from([(
-            "dataflow".into(),
+            "acme.static".into(),
             AnalysisCoverage {
                 status: CoverageStatus::Observed,
                 scanned_files: 2,
@@ -204,7 +204,7 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
                                 },
                             ),
                             ("direct_calls".into(), direct_calls),
-                            ("field_flow".into(), field_flow),
+                            ("field_access".into(), field_access),
                             (
                                 "dynamic_dispatch".into(),
                                 CapabilityReceipt {
@@ -220,26 +220,23 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
                         limitations: lang_limitations,
                     },
                 )]),
-                rules: BTreeMap::from([(
-                    "reforge.dataflow.adapter_flow_bypass".into(),
-                    observed_rule(),
-                )]),
+                rules: BTreeMap::from([("acme.static.boundary_check".into(), observed_rule())]),
                 limitations: Vec::new(),
             },
         )]);
         let issues = if with_issue {
             vec![Issue::new(IssueInput {
                 kind: IssueKind::Advisory,
-                analysis: "dataflow".into(),
-                family: "reforge.dataflow.boundary_integrity".into(),
+                analysis: "acme.static".into(),
+                family: "acme.static.boundary_integrity".into(),
                 subject: Subject::File {
                     entity: EntityRef::new("file", "src/app.rs", None),
                 },
                 title: "Bypass".into(),
                 guidance: "Route via adapter".into(),
                 evidence: vec![Evidence::new(
-                    "reforge.dataflow.adapter_flow_bypass",
-                    "flow:http:a:b",
+                    "acme.static.boundary_check",
+                    "boundary:http:a:b",
                     "bypass",
                 )],
             })]
@@ -254,7 +251,7 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
             },
             target: Target {
                 root: "/tmp/checkout".into(),
-                workspace_identity: "rw5-dataflow".into(),
+                workspace_identity: "rw5-static".into(),
                 source_revision: None,
             },
             provenance: default_provenance(&coverage, &issues),
@@ -271,33 +268,33 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
     let unsupported_field = || CapabilityReceipt {
         status: CoverageStatus::Unsupported,
         limitations: vec![CoverageLimitation {
-            code: "field_flow_unsupported".into(),
+            code: "field_access_unsupported".into(),
             count: 1,
-            message: "field flow not exact".into(),
+            message: "field access not exact".into(),
         }],
     };
     let partial_unresolved = |count| CapabilityReceipt {
         status: CoverageStatus::Partial,
         limitations: vec![CoverageLimitation {
-            code: "unresolved_flow_edge".into(),
+            code: "unresolved_edge".into(),
             count,
-            message: "unresolved flow edges".into(),
+            message: "unresolved edges".into(),
         }],
     };
 
-    let baseline = make_dataflow_report(observed_cap(), unsupported_field(), Vec::new(), true);
+    let baseline = make_static_report(observed_cap(), unsupported_field(), Vec::new(), true);
     baseline.validate().unwrap();
     let id = baseline.issues[0].id.clone();
 
-    // Identical Dataflow coverage remains comparable (Unchanged and Absent).
+    // Identical static coverage remains comparable (Unchanged and Absent).
     assert_eq!(
         baseline.compare_to(&baseline).unwrap().issues[&id].state,
         BaselineState::Unchanged
     );
-    let mut resolved = make_dataflow_report(observed_cap(), unsupported_field(), Vec::new(), false);
+    let mut resolved = make_static_report(observed_cap(), unsupported_field(), Vec::new(), false);
     resolved
         .coverage
-        .get_mut("dataflow")
+        .get_mut("acme.static")
         .unwrap()
         .languages
         .get_mut("rust")
@@ -310,28 +307,28 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
 
     // Capability downgrade to Partial becomes Unknown and triggers coverage_downgrades.
     let downgraded =
-        make_dataflow_report(partial_unresolved(1), unsupported_field(), Vec::new(), true);
-    assert_eq!(downgraded.coverage_downgrades(&baseline), ["dataflow"]);
+        make_static_report(partial_unresolved(1), unsupported_field(), Vec::new(), true);
+    assert_eq!(downgraded.coverage_downgrades(&baseline), ["acme.static"]);
     assert_eq!(
         downgraded.compare_to(&baseline).unwrap().issues[&id].state,
         BaselineState::Unknown
     );
 
-    // Identical Partial unresolved_flow_edge on both sides is still Unknown.
+    // Identical Partial unresolved_edge on both sides is still Unknown.
     assert_eq!(
         downgraded.compare_to(&downgraded).unwrap().issues[&id].state,
         BaselineState::Unknown
     );
 
     // Static capability status change (Unsupported -> Observed) becomes Unknown.
-    let upgraded_cap = make_dataflow_report(observed_cap(), observed_cap(), Vec::new(), true);
+    let upgraded_cap = make_static_report(observed_cap(), observed_cap(), Vec::new(), true);
     assert_eq!(
         upgraded_cap.compare_to(&baseline).unwrap().issues[&id].state,
         BaselineState::Unknown
     );
 
     // Language parse_failure limitation becomes Unknown.
-    let parse_failed = make_dataflow_report(
+    let parse_failed = make_static_report(
         observed_cap(),
         unsupported_field(),
         vec![CoverageLimitation {
@@ -350,7 +347,7 @@ fn dataflow_static_unsupported_capabilities_remain_comparable_until_coverage_cha
     let mut unexplained_partial = baseline.clone();
     let rust = unexplained_partial
         .coverage
-        .get_mut("dataflow")
+        .get_mut("acme.static")
         .unwrap()
         .languages
         .get_mut("rust")

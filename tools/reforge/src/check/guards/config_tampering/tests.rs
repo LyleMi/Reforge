@@ -1,19 +1,8 @@
 use super::*;
 
 fn diff_configs(old_str: &str, new_str: &str) -> Vec<CheckFinding> {
-    let old_toml: toml::Value = toml::from_str(old_str).unwrap();
-    let new_toml: toml::Value = toml::from_str(new_str).unwrap();
-    let diff = ConfigDiff {
-        view: ConfigDiffView {
-            display_path: "reforge.toml",
-            new_text: new_str,
-            added_lines: &[],
-        },
-        old_toml: &old_toml,
-        new_toml: &new_toml,
-    };
     let mut out = Vec::new();
-    diff.evaluate(&mut out);
+    evaluate_toml_diff("reforge.toml", Some(old_str), new_str, &[], &mut out);
     out
 }
 
@@ -31,39 +20,19 @@ fn adding_stricter_threshold_is_never_flagged_as_relaxed() {
 #[test]
 fn adding_looser_threshold_than_preset_default_is_flagged() {
     let old = "version = 2\n[codebase]\npreset = \"strict\"\n";
-    let new = "version = 2\n[codebase]\npreset = \"strict\"\nmax-function-lines = 75\n";
+    let new = "version = 2\n[codebase]\npreset = \"strict\"\nmax-function-lines = 180\n";
     let findings = diff_configs(old, new);
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(
         findings[0]
             .message
-            .contains("relaxes threshold `max-function-lines` from 60 to 75")
-    );
-}
-
-#[test]
-fn tightening_preset_to_strict_never_false_positives_on_function_similarity() {
-    let old = "version = 2\n[codebase]\npreset = \"balanced\"\nfunction-similarity = 0.85\n";
-    let new = "version = 2\n[codebase]\npreset = \"strict\"\n";
-    let findings = diff_configs(old, new);
-    assert!(
-        findings.is_empty(),
-        "switching balanced -> strict must not false-positive on function-similarity: {findings:?}"
-    );
-
-    let relaxed = "version = 2\n[codebase]\npreset = \"strict\"\nfunction-similarity = 0.95\n";
-    let relaxed_findings = diff_configs(old, relaxed);
-    assert!(
-        relaxed_findings
-            .iter()
-            .any(|f| f.message.contains("function-similarity")),
-        "explicitly raising function-similarity to 0.95 must still fire: {relaxed_findings:?}"
+            .contains("relaxes threshold `max-function-lines` from 150 to 180")
     );
 }
 
 #[test]
 fn removing_rule_from_disable_is_not_flagged_as_rule_removed() {
-    let old = "version = 2\n[rules]\ndisable = [\n  \"reforge.codebase.debt_marker\",\n]\n";
+    let old = "version = 2\n[rules]\ndisable = [\n  \"reforge.codebase.duplicate_file\",\n]\n";
     let new = "version = 2\n[rules]\ndisable = []\n";
     let findings = diff_configs(old, new);
     assert!(
@@ -95,7 +64,7 @@ ignore-paths = [
 ]
 [rules]
 disable = [
-  "reforge.codebase.debt_marker",
+  "reforge.codebase.duplicate_file",
 ]
 "#;
     let new = r#"version = 2
@@ -106,7 +75,7 @@ ignore-paths = [
 ]
 [rules]
 disable = [
-  "reforge.codebase.debt_marker",
+  "reforge.codebase.duplicate_file",
   "reforge.codebase.complex_function",
 ]
 "#;
@@ -126,18 +95,14 @@ disable = [
 }
 
 #[test]
-fn dataflow_search_budget_reduction_and_ratchet_disabling_are_caught() {
+fn ratchet_disabling_is_caught() {
     let old = r#"version = 2
 [architecture.ratchets]
 forbid-new-cli-flags = true
-[dataflow.search]
-max-path-steps = 24
 "#;
     let new = r#"version = 2
 [architecture.ratchets]
 forbid-new-cli-flags = false
-[dataflow.search]
-max-path-steps = 4
 "#;
     let findings = diff_configs(old, new);
     assert!(
@@ -145,12 +110,6 @@ max-path-steps = 4
             .iter()
             .any(|f| f.message.contains("forbid-new-cli-flags")),
         "expected ratchet_disabled finding: {findings:?}"
-    );
-    assert!(
-        findings.iter().any(|f| f
-            .message
-            .contains("relaxes threshold `max-path-steps` from 24 to 4")),
-        "expected dataflow search relaxation finding: {findings:?}"
     );
 }
 
@@ -163,31 +122,10 @@ from = ["src/core/**", "src/domain/**"]
 forbid-import = ["src/web", "src/cli"]
 exempt = []
 
-[[architecture.owners]]
-name = "orders-table"
-resource = "table:orders"
-ops = ["read", "write"]
-allowed = ["src/orders/**"]
-
-[[architecture.effects]]
-name = "get-readonly"
-entry = "http:GET"
-forbid = ["db_write", "file_write"]
-require-guard = ["auth"]
-exempt = []
-
-[[dataflow.policies]]
-name = "http-boundary"
-language = "rust"
-protected-paths = ["src/app/**", "src/service/**"]
-adapter-paths = ["src/adapters/**"]
-exempt-paths = []
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send"
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send_raw"
+[[architecture.capabilities]]
+name = "syntax-parsing"
+owner-paths = ["src/lang/**"]
+forbid-calls = ["raw_scan"]
 "#;
 
     // Gut every contract in-place while preserving all `name` values.
@@ -198,28 +136,10 @@ from = ["src/core/**"]
 forbid-import = ["src/web"]
 exempt = ["src/core/hack.rs"]
 
-[[architecture.owners]]
-name = "orders-table"
-resource = "table:orders"
-ops = ["write"]
-allowed = ["src/orders/**", "src/routes/**"]
-
-[[architecture.effects]]
-name = "get-readonly"
-entry = "http:GET"
-forbid = ["db_write"]
-require-guard = []
-exempt = ["src/routes/hack.py"]
-
-[[dataflow.policies]]
-name = "http-boundary"
-language = "rust"
-protected-paths = ["src/app/**"]
-adapter-paths = ["src/adapters/**", "src/app/**"]
-exempt-paths = ["src/app/bypass.rs"]
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send"
+[[architecture.capabilities]]
+name = "syntax-parsing"
+owner-paths = ["src/lang/**", "src/hack/**"]
+forbid-calls = ["raw_scan"]
 "#;
 
     let findings = diff_configs(old, gutted);
@@ -228,17 +148,8 @@ symbol = "crate::transport::send"
         "src/domain/**",
         "src/cli",
         "src/core/hack.rs",
-        "orders-table",
-        "removes `read` from `ops`",
-        "src/routes/**",
-        "get-readonly",
-        "file_write",
-        "auth",
-        "src/routes/hack.py",
-        "http-boundary",
-        "src/service/**",
-        "src/app/bypass.rs",
-        "crate::transport::send_raw",
+        "syntax-parsing",
+        "src/hack/**",
     ] {
         assert!(
             findings.iter().any(|f| f.message.contains(expected)),
@@ -254,34 +165,10 @@ from = ["src/core/**", "src/domain/**", "src/extra/**"]
 forbid-import = ["src/web", "src/cli", "src/infra"]
 exempt = []
 
-[[architecture.owners]]
-name = "orders-table"
-resource = "table:orders"
-ops = ["read", "write"]
-allowed = ["src/orders/**"]
-
-[[architecture.effects]]
-name = "get-readonly"
-entry = "http:GET"
-forbid = ["any_write"]
-require-guard = ["auth", "csrf"]
-exempt = []
-
-[[dataflow.policies]]
-name = "http-boundary"
-language = "rust"
-protected-paths = ["src/app/**", "src/service/**", "src/jobs/**"]
-adapter-paths = ["src/adapters/**"]
-exempt-paths = []
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send"
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send_raw"
-[[dataflow.policies.sinks]]
-path = "src/transport.rs"
-symbol = "crate::transport::send_batch"
+[[architecture.capabilities]]
+name = "syntax-parsing"
+owner-paths = ["src/lang/**"]
+forbid-calls = ["raw_scan", "manual_lex"]
 "#;
     let tightened_findings = diff_configs(old, tightened);
     assert!(
@@ -291,19 +178,44 @@ symbol = "crate::transport::send_batch"
 }
 
 #[test]
-fn raising_dataflow_search_budget_and_enabling_ratchet_are_allowed() {
+fn tightening_preset_and_enabling_ratchet_are_allowed() {
     let old = "version = 2\n[codebase]\npreset = \"balanced\"\n";
     let new = r#"version = 2
 [codebase]
 preset = "strict"
 [architecture.ratchets]
 forbid-new-cli-flags = true
-[dataflow.search]
-max-path-steps = 48
 "#;
     let findings = diff_configs(old, new);
     assert!(
         findings.is_empty(),
         "tightening config must not trigger config_tampering: {findings:?}"
     );
+}
+
+#[test]
+fn malformed_or_invalid_new_config_fails_closed_with_config_invalid() {
+    let old = "version = 2\n[codebase]\npreset = \"balanced\"\n";
+
+    let syntax_err = diff_configs(old, "version = 2\n[codebase\npreset = ");
+    assert_eq!(syntax_err.len(), 1, "{syntax_err:?}");
+    assert!(syntax_err[0].issue_id.contains("config_invalid"));
+    assert_eq!(syntax_err[0].family, "reforge.check.anti_gaming");
+    assert!(syntax_err[0].message.contains("invalid configuration"));
+
+    let schema_err = diff_configs(old, "version = 2\n[scope]\nunknown-key = true\n");
+    assert_eq!(schema_err.len(), 1, "{schema_err:?}");
+    assert!(schema_err[0].issue_id.contains("config_invalid"));
+    assert_eq!(schema_err[0].family, "reforge.check.anti_gaming");
+
+    let mut new_file_err = Vec::new();
+    evaluate_toml_diff(
+        "reforge.toml",
+        None,
+        "not valid toml === [",
+        &[],
+        &mut new_file_err,
+    );
+    assert_eq!(new_file_err.len(), 1, "{new_file_err:?}");
+    assert!(new_file_err[0].issue_id.contains("config_invalid"));
 }

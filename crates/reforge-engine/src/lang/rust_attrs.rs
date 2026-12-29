@@ -1,4 +1,10 @@
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
+
+use super::ast::{child_by_kind, is_comment_node_kind};
+
+pub(crate) fn is_rust_inline_test_module(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "mod_item" && has_rust_cfg_test_attribute(node, source)
+}
 
 pub(crate) fn has_rust_cfg_test_attribute(node: Node<'_>, source: &str) -> bool {
     rust_attributes_before(node, source)
@@ -16,12 +22,33 @@ pub(crate) fn rust_attributes_before(node: Node<'_>, source: &str) -> Vec<String
                     attributes.push(text.to_string());
                 }
             }
-            "line_comment" | "block_comment" => {}
+            kind if is_comment_node_kind(kind) => {}
             _ => break,
         }
         prev = sibling.prev_sibling();
     }
     attributes
+}
+
+/// Returns `true` when a Rust attribute string marks a test item
+/// (`#[test]`, `#[*::test]`, `#[rstest]`, `#[proptest]`), rejecting
+/// key-value forms like `#[attr = foo::test]`.
+pub(crate) fn is_rust_test_attribute(attribute: &str) -> bool {
+    let compact: String = attribute.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let Some(inner) = compact
+        .strip_prefix("#[")
+        .and_then(|value| value.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let head = inner.split(['(', '=']).next().unwrap_or(inner);
+    if inner.as_bytes().get(head.len()) == Some(&b'=') {
+        return false;
+    }
+    matches!(
+        head,
+        "test" | "rstest" | "rstest::rstest" | "proptest" | "proptest::proptest"
+    ) || head.ends_with("::test")
 }
 
 fn is_rust_cfg_test_attribute(attribute: &str) -> bool {
@@ -94,6 +121,80 @@ fn split_top_level_cfg_args(input: &str) -> Vec<&str> {
     args
 }
 
+/// 1-based inclusive `(start_line, end_line)` spans of inline Rust test items
+/// (`#[cfg(test)]`, `#[cfg(all(test, ...))]`, `#[test]`, `*::test`, `#[rstest]`,
+/// `#[proptest]` on `mod_item` / `function_item`).
+pub(crate) fn inline_rust_test_spans_in_tree(tree: &Tree, source: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    collect_rust_test_spans(tree.root_node(), source, &mut spans);
+    spans
+}
+
+fn collect_rust_test_spans(node: Node<'_>, source: &str, out: &mut Vec<(usize, usize)>) {
+    if matches!(node.kind(), "mod_item" | "function_item")
+        && let Some(start_line) = rust_test_item_start_line(node, source)
+    {
+        let end_line = node.end_position().row + 1;
+        out.push((start_line, end_line));
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_rust_test_spans(child, source, out);
+    }
+}
+
+fn rust_test_item_start_line(node: Node<'_>, source: &str) -> Option<usize> {
+    let mut earliest_attr: Option<usize> = None;
+    let mut saw_test_attr = has_rust_cfg_test_attribute(node, source);
+    let mut prev = node.prev_sibling();
+    while let Some(sibling) = prev {
+        match sibling.kind() {
+            "attribute_item" => {
+                let row = sibling.start_position().row + 1;
+                earliest_attr = Some(earliest_attr.map_or(row, |cur| cur.min(row)));
+                if !saw_test_attr
+                    && let Ok(text) = sibling.utf8_text(source.as_bytes())
+                    && is_rust_test_attribute(text)
+                {
+                    saw_test_attr = true;
+                }
+            }
+            kind if is_comment_node_kind(kind) => {}
+            _ => break,
+        }
+        prev = sibling.prev_sibling();
+    }
+    saw_test_attr.then(|| earliest_attr.unwrap_or_else(|| node.start_position().row + 1))
+}
+
+/// Check whether a parsed stub tree for a Rust line declares a test attribute.
+pub(crate) fn is_rust_test_attribute_in_tree(tree: &Tree, snippet: &str) -> bool {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for child in root.named_children(&mut cursor) {
+        if matches!(child.kind(), "mod_item" | "function_item")
+            && rust_test_item_start_line(child, snippet).is_some()
+        {
+            return true;
+        }
+        if child.kind() == "attribute_item"
+            && let Ok(text) = child.utf8_text(snippet.as_bytes())
+            && is_rust_test_attribute(text)
+        {
+            return true;
+        }
+        if child.kind() == "ERROR"
+            && child_by_kind(child, "attribute_item")
+                .and_then(|attr| attr.utf8_text(snippet.as_bytes()).ok())
+                .is_some_and(is_rust_test_attribute)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +251,35 @@ mod unix_tests {}
                 ("unix_tests".into(), true),
             ]
         );
+    }
+
+    #[test]
+    fn matches_rust_test_attributes_and_rejects_key_value_forms() {
+        for attr in [
+            "#[test]",
+            "#[ test ]",
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[async_std::test]",
+            "#[rstest]",
+            "#[rstest::rstest(x => [1, 2])]",
+            "#[proptest]",
+            "#[proptest::proptest]",
+        ] {
+            assert!(is_rust_test_attribute(attr), "expected match for {attr}");
+        }
+        for attr in [
+            "#[attr = foo::test]",
+            "#[test = \"foo\"]",
+            "#[doc = \"tokio::test\"]",
+            "#[cfg(test)]",
+            "#[cfg(not(test))]",
+            "#[allow(dead_code)]",
+        ] {
+            assert!(
+                !is_rust_test_attribute(attr),
+                "expected no match for {attr}"
+            );
+        }
     }
 }

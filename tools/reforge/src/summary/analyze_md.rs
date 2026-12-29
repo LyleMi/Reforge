@@ -1,104 +1,35 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
-
-use super::{
-    LimitationJson, LocationJson, MAX_TABLE_ITEMS, SummaryCommand, SuppressionJson,
-    append_stale_suppressions_section, append_suppression_bullets, fmt_location,
-    format_limitation_map, md_cell, merge_limitation_counts, status_label,
+use anyhow::{Context, Result};
+use reforge_schema::{
+    AnalysisCoverage, BaselineComparison, Issue, IssueKind, LanguageCoverage, Location, Subject,
+    load_report_str,
 };
 
-#[derive(Debug, Deserialize)]
-struct AnalyzeReportJson {
-    schema_version: u16,
-    #[serde(default)]
-    summary: Option<AnalyzeSummaryJson>,
-    #[serde(default)]
-    suppression: SuppressionJson,
-    #[serde(default)]
-    coverage: BTreeMap<String, serde_json::Value>,
-    issues: Vec<AnalyzeIssueJson>,
-    #[serde(default)]
-    baseline_comparison: Option<BaselineComparisonJson>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AnalyzeSummaryJson {
-    #[serde(default)]
-    issue_count: usize,
-    #[serde(default)]
-    scanned_files: usize,
-}
-
-#[derive(Debug, Deserialize)]
-struct AnalyzeIssueJson {
-    #[serde(default)]
-    kind: String,
-    #[serde(default)]
-    family: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    subject: serde_json::Value,
-    #[serde(default)]
-    evidence: Vec<AnalyzeEvidenceJson>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AnalyzeEvidenceJson {
-    #[serde(default)]
-    rule: String,
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    locations: Vec<LocationJson>,
-    #[serde(default)]
-    witness: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BaselineComparisonJson {
-    #[serde(default)]
-    issues: BTreeMap<String, BaselineEntryJson>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BaselineEntryJson {
-    #[serde(default)]
-    state: String,
-}
+use super::{
+    MAX_TABLE_ITEMS, SummaryCommand, append_stale_suppressions_section, append_suppression_bullets,
+    format_limitation_map, md_cell, merge_limitation_counts, status_label,
+};
 
 pub(super) fn render_analyze_summary(
     raw_json: &str,
     cmd: &SummaryCommand,
 ) -> Result<(usize, String)> {
-    let report: AnalyzeReportJson = serde_json::from_str(raw_json)
-        .context("input JSON is not a valid `reforge analyze` report")?;
-    if report.schema_version != reforge_schema::REPORT_SCHEMA_VERSION {
-        bail!(
-            "unsupported Reforge report schema {}; expected schema {}",
-            report.schema_version,
-            reforge_schema::REPORT_SCHEMA_VERSION
-        );
-    }
+    let report =
+        load_report_str(raw_json).context("input JSON is not a valid `reforge analyze` report")?;
 
-    let findings_count = report
-        .summary
-        .as_ref()
-        .map(|s| s.issue_count)
-        .unwrap_or(report.issues.len());
-    let scanned_files = report
-        .summary
-        .as_ref()
-        .map(|s| s.scanned_files)
-        .unwrap_or(0);
+    let findings_count = report.summary.issue_count;
+    let scanned_files = report.summary.scanned_files;
     let advisory_cnt = report
         .issues
         .iter()
-        .filter(|i| i.kind == "advisory")
+        .filter(|issue| issue.kind == IssueKind::Advisory)
         .count();
-    let policy_cnt = report.issues.iter().filter(|i| i.kind == "policy").count();
+    let policy_cnt = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::Policy)
+        .count();
     let exit_code = cmd.exit_code.unwrap_or(0);
     let analysis_label = resolve_analysis_label(cmd, &report.coverage);
 
@@ -128,7 +59,7 @@ pub(super) fn render_analyze_summary(
 
 fn resolve_analysis_label(
     cmd: &SummaryCommand,
-    coverage: &BTreeMap<String, serde_json::Value>,
+    coverage: &BTreeMap<String, AnalysisCoverage>,
 ) -> String {
     if let Some(explicit) = &cmd.analysis {
         return explicit.clone();
@@ -139,15 +70,13 @@ fn resolve_analysis_label(
     coverage.keys().cloned().collect::<Vec<_>>().join(", ")
 }
 
-fn append_baseline_summary(lines: &mut Vec<String>, cmp: Option<&BaselineComparisonJson>) {
+fn append_baseline_summary(lines: &mut Vec<String>, cmp: Option<&BaselineComparison>) {
     let Some(cmp) = cmp else {
         return;
     };
     let mut counts = BTreeMap::<&str, usize>::new();
     for entry in cmp.issues.values() {
-        if !entry.state.is_empty() {
-            *counts.entry(entry.state.as_str()).or_insert(0) += 1;
-        }
+        *counts.entry(entry.state.as_str()).or_insert(0) += 1;
     }
     if counts.is_empty() {
         return;
@@ -162,7 +91,7 @@ fn append_baseline_summary(lines: &mut Vec<String>, cmp: Option<&BaselineCompari
 
 fn append_analyze_coverage_table(
     lines: &mut Vec<String>,
-    coverage: &BTreeMap<String, serde_json::Value>,
+    coverage: &BTreeMap<String, AnalysisCoverage>,
 ) {
     if coverage.is_empty() {
         return;
@@ -175,27 +104,16 @@ fn append_analyze_coverage_table(
     ]);
     for (name, cov) in coverage {
         let mut lims = BTreeMap::<String, usize>::new();
-        merge_json_limitations(cov.get("limitations"), &mut lims);
-        if let Some(rules) = cov.get("rules").and_then(serde_json::Value::as_object) {
-            for rule in rules.values() {
-                merge_json_limitations(rule.get("limitations"), &mut lims);
-            }
+        merge_limitation_counts(&mut lims, &cov.limitations);
+        for rule in cov.rules.values() {
+            merge_limitation_counts(&mut lims, &rule.limitations);
         }
-        let lang_str = format_language_cells(cov.get("languages"), &mut lims);
-        let status = cov
-            .get("status")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("unknown");
-        let scanned_files = cov
-            .get("scanned_files")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
+        let lang_str = format_language_cells(&cov.languages, &mut lims);
         lines.push(format!(
             "| `{}` | `{}` | {} | {} | {} |",
             md_cell(name),
-            md_cell(status),
-            scanned_files,
+            md_cell(cov.status.as_str()),
+            cov.scanned_files,
             lang_str,
             format_limitation_map(&lims)
         ));
@@ -203,44 +121,29 @@ fn append_analyze_coverage_table(
     lines.push(String::new());
 }
 
-fn merge_json_limitations(value: Option<&serde_json::Value>, lims: &mut BTreeMap<String, usize>) {
-    if let Some(arr) = value
-        && let Ok(parsed) = serde_json::from_value::<Vec<LimitationJson>>(arr.clone())
-    {
-        merge_limitation_counts(lims, &parsed);
-    }
-}
-
 fn format_language_cells(
-    languages: Option<&serde_json::Value>,
+    languages: &BTreeMap<String, LanguageCoverage>,
     lims: &mut BTreeMap<String, usize>,
 ) -> String {
-    let Some(langs) = languages
-        .and_then(serde_json::Value::as_object)
-        .filter(|m| !m.is_empty())
-    else {
+    if languages.is_empty() {
         return "none".to_string();
-    };
-    langs
+    }
+    languages
         .iter()
         .map(|(lang, lcov)| {
-            merge_json_limitations(lcov.get("limitations"), lims);
-            let status = lcov
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("unknown");
-            let files = lcov
-                .get("files")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            format!("`{}` ({}, {})", md_cell(lang), md_cell(status), files)
+            merge_limitation_counts(lims, &lcov.limitations);
+            format!(
+                "`{}` ({}, {})",
+                md_cell(lang),
+                md_cell(lcov.status.as_str()),
+                lcov.files
+            )
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn append_analyze_findings_table(lines: &mut Vec<String>, issues: &[AnalyzeIssueJson]) {
+fn append_analyze_findings_table(lines: &mut Vec<String>, issues: &[Issue]) {
     if issues.is_empty() {
         return;
     }
@@ -269,7 +172,7 @@ fn append_analyze_findings_table(lines: &mut Vec<String>, issues: &[AnalyzeIssue
         lines.push(format!(
             "| `{}` | `{}` | `{}` | {} |",
             md_cell(rule),
-            md_cell(non_empty_or(&issue.kind, "-")),
+            md_cell(issue.kind.as_str()),
             md_cell(&issue_location(issue)),
             md_cell(msg)
         ));
@@ -296,12 +199,6 @@ fn append_generated_reports(lines: &mut Vec<String>, cmd: &SummaryCommand) {
             md_cell(&sarif.display().to_string())
         ));
     }
-    if let Some(html) = &cmd.html_file {
-        lines.push(format!(
-            "- HTML: `{}`",
-            md_cell(&html.display().to_string())
-        ));
-    }
     lines.push(String::new());
 }
 
@@ -309,46 +206,27 @@ fn non_empty_or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }
 }
 
-fn issue_location(issue: &AnalyzeIssueJson) -> String {
+fn issue_location(issue: &Issue) -> String {
     for ev in &issue.evidence {
         if let Some(loc) = ev.locations.first() {
-            return fmt_location(loc);
-        }
-        if let Some(src) = ev.witness.as_ref().and_then(|w| w.get("source"))
-            && let Some(path) = src.get("path").and_then(serde_json::Value::as_str)
-        {
-            return match src.get("line").and_then(serde_json::Value::as_u64) {
-                Some(line) => format!("{path}:{line}"),
-                None => path.to_string(),
-            };
+            return Location::display(loc);
         }
     }
     subject_location(&issue.subject)
 }
 
-fn subject_location(subject: &serde_json::Value) -> String {
-    if let Some(path) = subject
-        .get("entity")
-        .and_then(|e| e.get("path"))
-        .and_then(serde_json::Value::as_str)
-    {
-        return path.to_string();
+fn subject_location(subject: &Subject) -> String {
+    match subject {
+        Subject::Repository => "repository".to_string(),
+        Subject::Directory { entity } | Subject::File { entity } | Subject::Symbol { entity } => {
+            entity.path.clone()
+        }
+        Subject::Group { members } => match members.first() {
+            Some(first) if members.len() > 1 => {
+                format!("{} (+{})", first.path, members.len() - 1)
+            }
+            Some(first) => first.path.clone(),
+            None => "-".to_string(),
+        },
     }
-    if let Some(members) = subject.get("members").and_then(serde_json::Value::as_array)
-        && let Some(first_path) = members
-            .first()
-            .and_then(|m| m.get("path"))
-            .and_then(serde_json::Value::as_str)
-    {
-        return if members.len() > 1 {
-            format!("{first_path} (+{})", members.len() - 1)
-        } else {
-            first_path.to_string()
-        };
-    }
-    subject
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("-")
-        .to_string()
 }

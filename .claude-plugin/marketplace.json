@@ -4,14 +4,14 @@
     "name": "Reforge contributors"
   },
   "metadata": {
-    "description": "Official Reforge plugin marketplace for structural drift, dataflow, and anti-gaming checks",
+    "description": "Official Reforge plugin marketplace for structural drift, architecture contracts, and anti-gaming checks",
     "version": "0.5.0"
   },
   "plugins": [
     {
       "name": "reforge",
       "source": "./",
-      "description": "Deterministic structural drift, dataflow, and anti-gaming analysis for Claude Code",
+      "description": "Deterministic structural drift, architecture contract, and anti-gaming analysis for Claude Code",
       "version": "0.5.0",
       "author": {
         "name": "Reforge contributors",
@@ -23,7 +23,6 @@
       "keywords": [
         "refactoring",
         "codebase",
-        "dataflow",
         "architecture",
         "anti-gaming",
         "evidence",

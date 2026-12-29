@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::index::{ParsedSourceFile, SourceFile};
-use crate::model::{DetectedEvidence, DetectedSubject, RawMetrics, Rule, serialized_rule};
+use crate::model::{DetectedEvidence, DetectedSubject, RawMetrics, serialized_rule};
 
 pub(super) fn assign_stable_anchors(
     detections: &mut [DetectedEvidence],
@@ -68,20 +68,10 @@ pub(super) fn assign_stable_anchors(
             }
         }
         detection.semantic_anchor = detection_anchor(detection, lookups);
-        detection.normalize_flow_anchor();
     }
 }
 
 fn detection_anchor(detection: &DetectedEvidence, lookups: AnchorLookups<'_>) -> String {
-    if let Some(witness) = &detection.flow_witness {
-        return format!(
-            "flow:{}:{}:{}",
-            witness.policy, witness.source.id, witness.sink.id
-        );
-    }
-    if matches!(detection.kind, Rule::DebtMarker | Rule::CommentHygiene) {
-        return text_anchor(&detection.path, detection.line, lookups.sources);
-    }
     match &detection.subject {
         DetectedSubject::Repository => {
             format!("repository:{}", serialized_rule(detection.kind))

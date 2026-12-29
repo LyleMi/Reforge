@@ -20,33 +20,26 @@ fn check_passes_fast_when_working_tree_has_no_changes() {
 }
 
 #[test]
-fn check_flags_shadowed_abstraction_with_reuse_candidate() {
-    let ws = TestWorkspace::git_repo("shadow");
-    ws.write(
-        "shared/email_validator.py",
-        "def validate_email(raw: str) -> bool:\n    return '@' in raw and '.' in raw\n",
-    );
-    ws.write(
-        "forms/legacy_email_validator.py",
-        "def validate_email(raw: str) -> bool:\n    return '@' in raw\n",
-    );
+fn check_flags_duplicate_file_with_reuse_candidate() {
+    let ws = TestWorkspace::git_repo("dup-reuse");
+    let body = (0..22)
+        .map(|idx| format!("VALUE_{idx} = {idx}\n"))
+        .collect::<String>();
+    ws.write("shared/email_validator.py", &body);
     ws.commit_all("baseline");
 
-    // Agent adds a third copy in a new form file.
-    ws.write(
-        "forms/signup_email_validator.py",
-        "def validate_email(raw: str) -> bool:\n    return '@' in raw.strip()\n",
-    );
+    // Agent copies the shared file into a peripheral module.
+    ws.write("forms/signup_email_validator.py", &body);
 
-    let (output, parsed) = ws.check_json(&["--rule", "reforge.codebase.shadowed_abstraction"]);
+    let (output, parsed) = ws.check_json(&[]);
     assert!(
         !output.status.success(),
-        "expected check to fail on new duplication"
+        "expected check to fail on duplicate file"
     );
     assert_eq!(parsed["status"], "fail");
     assert_eq!(parsed["finding_count"], 1);
     let finding = &parsed["findings"][0];
-    assert_eq!(finding["rule"], "reforge.codebase.shadowed_abstraction");
+    assert_eq!(finding["rule"], "reforge.codebase.duplicate_file");
     assert_eq!(
         finding["changed_locations"][0]["path"],
         "forms/signup_email_validator.py"

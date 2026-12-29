@@ -5,20 +5,11 @@ use reforge_schema::{BaselineState, Evidence, Issue, Report, Subject};
 
 use super::git_diff::{ChangedFile, DiffScope};
 use super::hints::UnknownBaselineEntry;
-use super::rules::{FILE_GROWTH_RULES, SHARED_REUSE_RULES};
-
-mod source_span;
-use source_span::infer_source_symbol_span;
+use super::rules::{
+    EXTRA_CROSS_FILE_RULES, FILE_GROWTH_RULES, SHARED_REUSE_RULES, SYMBOL_BODY_RULES,
+};
 
 const LINE_PROXIMITY_MARGIN: usize = 5;
-
-const EXTRA_CROSS_FILE_RULES: &[&str] = &[
-    "reforge.codebase.dependency_cycle",
-    "reforge.codebase.dependency_hub",
-    "reforge.codebase.data_clump",
-    "reforge.dataflow.excessive_relay",
-    "reforge.dataflow.flow_fan_out",
-];
 
 pub(super) struct FilteredIssues<'a> {
     pub(super) matched: Vec<&'a Issue>,
@@ -182,26 +173,10 @@ pub(super) fn issue_touches_scope(issue: &Issue, scope: &DiffScope) -> bool {
 }
 
 fn evidence_touches_scope(evidence: &Evidence, scope: &DiffScope) -> bool {
-    if evidence
+    evidence
         .locations
         .iter()
         .any(|location| scope.contains_path(&location.path))
-    {
-        return true;
-    }
-    if let Some(witness) = &evidence.witness {
-        if scope.contains_path(&witness.source.path) || scope.contains_path(&witness.sink.path) {
-            return true;
-        }
-        if witness
-            .ordered_steps
-            .iter()
-            .any(|step| scope.contains_path(&step.path))
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope, root: &Path) -> bool {
@@ -232,8 +207,7 @@ fn issue_matches_diff_semantics(issue: &Issue, scope: &DiffScope, root: &Path) -
 fn is_cross_file_issue(issue: &Issue) -> bool {
     matches!(issue.subject, Subject::Group { .. })
         || issue.evidence.iter().any(|ev| {
-            ev.witness.is_some()
-                || SHARED_REUSE_RULES.contains(&ev.rule.as_str())
+            SHARED_REUSE_RULES.contains(&ev.rule.as_str())
                 || EXTRA_CROSS_FILE_RULES.contains(&ev.rule.as_str())
         })
 }
@@ -261,7 +235,7 @@ fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope, root: &Path) -> boo
                     let start = location.line?;
                     let needs_source_span = is_symbol_issue
                         || location.symbol.is_some()
-                        || is_symbol_body_rule(&evidence.rule);
+                        || SYMBOL_BODY_RULES.contains(&evidence.rule.as_str());
                     needs_source_span
                         .then(|| infer_source_symbol_span(root, &location.path, start))
                         .flatten()
@@ -275,18 +249,9 @@ fn evidence_overlaps_hunks(issue: &Issue, scope: &DiffScope, root: &Path) -> boo
     !saw_changed_location
 }
 
-fn is_symbol_body_rule(rule: &str) -> bool {
-    matches!(
-        rule,
-        "reforge.codebase.complex_function"
-            | "reforge.codebase.deep_nesting"
-            | "reforge.codebase.many_parameters"
-            | "reforge.codebase.anti_gaming"
-            | "reforge.codebase.deviant_entry_guard"
-            | "reforge.codebase.large_type"
-            | "reforge.codebase.ignored_boundary_input"
-            | "reforge.codebase.architecture_contract"
-    )
+fn infer_source_symbol_span(root: &Path, rel_path: &str, start_line: usize) -> Option<usize> {
+    let source = std::fs::read_to_string(root.join(rel_path)).ok()?;
+    reforge_engine::api::syntax::symbol_line_span(Path::new(rel_path), &source, start_line)
 }
 
 fn measured_loc_span(evidence: &Evidence) -> Option<usize> {
@@ -317,7 +282,9 @@ fn location_overlaps_changed(
 mod tests {
     use super::*;
     use crate::check::git_diff::{ChangedFile, DiffScope, LineRange};
-    use reforge_schema::{EntityRef, IssueInput, IssueKind, Location, Measurement};
+    use reforge_schema::{
+        EntityRef, IssueInput, IssueKind, Location, Measurement, ThresholdComparison,
+    };
     use std::collections::BTreeMap;
 
     fn make_scope(entries: Vec<ChangedFile>) -> DiffScope {
@@ -399,6 +366,7 @@ mod tests {
             name: "function.loc".into(),
             value: 100.0,
             threshold: Some(80.0),
+            comparison: Some(ThresholdComparison::Gt),
             unit: "lines".into(),
         });
         ev.locations.push(Location {
@@ -476,6 +444,7 @@ mod tests {
             name: "function.complexity".into(),
             value: 18.0,
             threshold: Some(15.0),
+            comparison: Some(ThresholdComparison::Gt),
             unit: "branches".into(),
         });
         ev.locations.push(Location {

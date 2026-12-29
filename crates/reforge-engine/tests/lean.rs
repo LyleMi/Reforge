@@ -2,7 +2,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use reforge_engine::api::map::{MapOptions, build_map, render_markdown};
 use reforge_engine::api::{AnalyzeOptions, Config, analyze};
 use reforge_schema::{ANALYSIS_CODEBASE, CoverageStatus};
 
@@ -65,7 +64,6 @@ forbid-import = ["MyPkg.Ui"]
         config: config.clone(),
         reproducible: true,
         metrics_output: None,
-        flow_ir_output: None,
         diagnostics_output: None,
     })
     .unwrap();
@@ -95,16 +93,6 @@ forbid-import = ["MyPkg.Ui"]
         codebase_coverage.rules["reforge.codebase.dependency_cycle"].status,
         CoverageStatus::Observed
     );
-
-    let map = build_map(&MapOptions {
-        root: root.clone(),
-        config,
-    })
-    .unwrap();
-    assert_eq!(map.coverage.languages.get("lean"), Some(&2));
-    let rendered = render_markdown(&map);
-    assert!(rendered.contains("MyPkg/Core/Model.lean"), "{rendered}");
-    assert!(!rendered.contains(".lake/"), "{rendered}");
 
     let _ = fs::remove_dir_all(root);
 }

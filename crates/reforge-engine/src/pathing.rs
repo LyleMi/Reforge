@@ -1,6 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
 pub(crate) fn normalize_path_text(path: &str) -> String {
@@ -25,8 +26,60 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+pub(crate) fn resolve_scan_root(path: &Path) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("failed to resolve path {}", path.display()))?;
+    Ok(strip_verbatim_prefix(&canonical))
+}
+
 pub(crate) fn display_path(path: &Path) -> String {
     normalize_path_text(&path.to_string_lossy())
+}
+
+/// Lexically normalize `.` and `..` path components for deterministic lookup keys
+/// without touching the filesystem.
+pub(crate) fn normalize_lookup_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
+}
+
+pub(crate) fn relative_path(root: &Path, path: &str) -> String {
+    let path = normalize_path_text(path);
+    let is_windows_absolute = path.as_bytes().get(1) == Some(&b':') || path.starts_with("//");
+    if !Path::new(&path).is_absolute() && !is_windows_absolute {
+        return path.trim_start_matches("./").to_string();
+    }
+    let base = if root.is_file() {
+        root.parent().unwrap_or(root)
+    } else {
+        root
+    };
+    let base = display_path(base).trim_end_matches('/').to_string();
+    if path == base {
+        return ".".into();
+    }
+    path.strip_prefix(&base)
+        .and_then(|suffix| suffix.strip_prefix('/'))
+        .unwrap_or(&path)
+        .to_string()
+}
+
+/// Return the Git HEAD revision used by the public report target, if available.
+///
+/// Scope, configuration, policy, and per-rule evaluation provenance are
+/// computed separately in `api::report::provenance`.
+pub(crate) fn git_revision(root: &Path) -> Option<String> {
+    git(&strip_verbatim_prefix(root), &["rev-parse", "HEAD"])
 }
 
 /// Identifies the logical repository independently of its checkout directory
@@ -193,6 +246,19 @@ mod tests {
         assert_eq!(
             canonicalize_remote_url(r"C:\work\myrepo.git"),
             "C:/work/myrepo"
+        );
+    }
+
+    #[test]
+    fn makes_checkout_paths_relative_and_uses_forward_slashes() {
+        let root = Path::new(r"C:\work\repo");
+        assert_eq!(
+            relative_path(root, r"C:\work\repo\src\main.rs"),
+            "src/main.rs"
+        );
+        assert_eq!(
+            relative_path(root, "already/relative.rs"),
+            "already/relative.rs"
         );
     }
 }

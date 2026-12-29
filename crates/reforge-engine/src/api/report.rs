@@ -1,4 +1,9 @@
-use super::*;
+use std::path::Path;
+
+use reforge_schema::{Producer, Report, Target};
+
+use crate::api::config::Config;
+use crate::model::RunResult;
 
 mod conversion;
 mod coverage;
@@ -32,19 +37,18 @@ pub(super) fn build_report(run: RunResult, root: &Path, config: &Config) -> Repo
     })
 }
 
-pub(super) fn unified_rule(kind: Rule) -> String {
-    kind.rule_id().to_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{AnalyzeOptions, analyze};
     use crate::evidence_analysis::DetectedEvidenceInput;
-    use crate::model::{DetectedMeasurement, MetricId};
+    use crate::model::{DetectedEvidence, DetectedMeasurement, IssueFamily, MetricId, Rule};
     use reforge_schema::{
-        AnalysisCoverage, AnalysisProvenance, CoverageStatus, Producer, ReportInput,
-        ReportProvenance, RuleActivation, RuleProvenance, SuppressionSummary, Target, issue_id,
+        ANALYSIS_CODEBASE, AnalysisCoverage, AnalysisProvenance, CoverageStatus, Issue, Producer,
+        ReportInput, ReportProvenance, RuleActivation, RuleExecution, RuleProvenance, Subject,
+        SuppressionSummary, Target, issue_id,
     };
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn test_coverage_for_issues(
         scanned_files: usize,
@@ -324,7 +328,6 @@ mod tests {
             config: config.clone(),
             reproducible: true,
             metrics_output: None,
-            flow_ir_output: None,
             diagnostics_output: None,
         })
         .unwrap();
@@ -336,7 +339,6 @@ mod tests {
             config,
             reproducible: true,
             metrics_output: None,
-            flow_ir_output: None,
             diagnostics_output: None,
         })
         .unwrap();
@@ -354,151 +356,58 @@ mod tests {
 
     #[test]
     fn aggregation_does_not_merge_different_families_on_the_same_subject() {
-        let large = detected(
-            Rule::LargeFile,
-            DetectedMeasurement::threshold(MetricId::FileLoc, 900, 800, "lines"),
+        let large = DetectedEvidence::from(
+            DetectedEvidenceInput::new(
+                Rule::LargeType,
+                "src/lib.rs",
+                Some(1),
+                "large type",
+                vec![DetectedMeasurement::threshold(
+                    MetricId::TypeLoc,
+                    700,
+                    600,
+                    "lines",
+                )],
+            )
+            .with_symbol_subject("type", "Service", None),
         );
-        let imports = detected(
-            Rule::ImportHeavyFile,
-            DetectedMeasurement::threshold(MetricId::FileImports, 40, 35, "imports"),
+        let long_fn = DetectedEvidence::from(
+            DetectedEvidenceInput::new(
+                Rule::LongFunction,
+                "src/lib.rs",
+                Some(1),
+                "long function",
+                vec![DetectedMeasurement::threshold(
+                    MetricId::FunctionLoc,
+                    300,
+                    250,
+                    "lines",
+                )],
+            )
+            .with_symbol_subject("type", "Service", None),
         );
-        let detections = vec![&large, &imports];
+        let detections = vec![&large, &long_fn];
         assert_eq!(aggregate_issues(&detections, &Config::defaults()).len(), 2);
     }
 
     #[test]
-    fn aggregation_merges_file_rules_with_different_lines_when_anchors_do_not_collide() {
-        let large = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LargeFile,
-                "src/monolith.js",
-                Some(1),
-                "large file",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FileLoc,
-                    900,
-                    800,
-                    "lines",
-                )],
-            )
-            .with_file_subject(),
-        );
-        let cohesion = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LowModuleCohesion,
-                "src/monolith.js",
-                None,
-                "low cohesion",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FileModuleFunctionCount,
-                    25,
-                    20,
-                    "functions",
-                )],
-            )
-            .with_file_subject(),
-        );
-        let detections = vec![&large, &cohesion];
-        let issues = aggregate_issues(&detections, &Config::defaults());
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].evidence.len(), 2);
-    }
-
-    #[test]
-    fn c_files_and_mixed_dataflow_workspaces_report_honest_partial_coverage() {
-        let root = std::env::temp_dir().join(format!("reforge-honest-cov-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("helper.h"), "int helper(void);\n").unwrap();
-        std::fs::write(
-            root.join("main.c"),
-            "#include \"helper.h\"\nint main(void) { return 0; }\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("lib.rs"), "fn entry() {}\n").unwrap();
-
-        let config = Config::parse_toml(
-            "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[rules]\nenable = [\"reforge.codebase.long_function\", \"reforge.codebase.dependency_cycle\", \"reforge.dataflow.excessive_relay\"]\n[codebase]\nchurn = \"off\"\n",
-        )
-        .unwrap();
-        let report = analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config,
-            reproducible: true,
-            metrics_output: None,
-            flow_ir_output: None,
-            diagnostics_output: None,
-        })
-        .unwrap();
-        report.validate().unwrap();
-        assert!(!report.target.root.starts_with(r"\\?\"));
-        assert!(!report.target.root.starts_with("//?/"));
-
-        let codebase_cov = &report.coverage["codebase"];
-        assert_eq!(codebase_cov.status, CoverageStatus::Partial);
-        assert!(
-            codebase_cov
-                .limitations
-                .iter()
-                .any(|lim| lim.code == "unsupported_language" && lim.count == 2)
-        );
-        let codebase_langs = &codebase_cov.languages;
-        assert!(codebase_langs.contains_key("c"));
-        assert!(!codebase_langs.contains_key("cpp"));
-        assert_eq!(codebase_langs["c"].files, 2);
-        assert_eq!(codebase_langs["c"].status, CoverageStatus::Partial);
-        assert_eq!(
-            codebase_langs["c"].limitations[0].code,
-            "unsupported_language"
-        );
-
-        let long_fn_cov = &codebase_cov.rules["reforge.codebase.long_function"];
-        assert_eq!(long_fn_cov.status, CoverageStatus::Partial);
-        assert_eq!(long_fn_cov.observations[0].count, 1);
-        assert_eq!(long_fn_cov.limitations[0].code, "unsupported_language");
-        assert_eq!(long_fn_cov.limitations[0].count, 2);
-
-        let dep_cycle_cov = &codebase_cov.rules["reforge.codebase.dependency_cycle"];
-        assert_eq!(dep_cycle_cov.status, CoverageStatus::Observed);
-        assert_eq!(dep_cycle_cov.observations[0].count, 3);
-
-        let dataflow_cov = &report.coverage["dataflow"];
-        assert_eq!(dataflow_cov.status, CoverageStatus::Partial);
-        assert!(
-            dataflow_cov
-                .limitations
-                .iter()
-                .any(|lim| lim.code == "unsupported_language" && lim.count == 2)
-        );
-        let relay_cov = &dataflow_cov.rules["reforge.dataflow.excessive_relay"];
-        assert_eq!(relay_cov.status, CoverageStatus::Partial);
-        assert!(
-            relay_cov
-                .limitations
-                .iter()
-                .any(|lim| lim.code == "unsupported_language" && lim.count == 2)
-        );
-
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn root_directory_finding_projects_to_a_valid_repository_subject() {
-        let root = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LargeDirectory,
-                ".",
-                None,
-                "repository root contains too many source files",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::DirectorySourceFiles,
-                    101,
-                    100,
-                    "files",
-                )],
-            )
-            .with_directory_subject(),
-        );
+        let root = DetectedEvidence {
+            semantic_anchor: "directory:.".into(),
+            kind: Rule::LargeFile,
+            subject: crate::model::DetectedSubject::Directory,
+            language: "language_neutral_paths".into(),
+            path: ".".into(),
+            line: None,
+            metrics: vec![DetectedMeasurement::threshold(
+                MetricId::FileLoc,
+                1300,
+                1200,
+                "lines",
+            )],
+            message: "repository root finding projects to repository subject".into(),
+            related_locations: Vec::new(),
+        };
         let detections = vec![&root];
         let issues = aggregate_issues(&detections, &Config::defaults());
 
@@ -533,50 +442,5 @@ mod tests {
         let round_trip: Report = serde_json::from_value(json).unwrap();
         round_trip.validate().unwrap();
         assert_eq!(round_trip.issues[0].id, report.issues[0].id);
-    }
-
-    #[test]
-    fn isolated_and_combined_dataflow_coverage_match_with_unsupported_script_languages() {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("reforge-df-parity-{}-{suffix}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("lib.rs"), "pub fn entry() {}\n").unwrap();
-        std::fs::write(
-            root.join("build.sh"),
-            "#!/usr/bin/env bash\nhelper() { echo ok; }\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("broken.sh"), "if then\n").unwrap();
-
-        let run = |enabled: &str| {
-            let config = Config::parse_toml(&format!(
-                "version = 2\n[analysis]\nenabled = [{enabled}]\n[rules]\nenable = [\"reforge.codebase.long_function\"]\n[codebase]\nchurn = \"off\"\n"
-            ))
-            .unwrap();
-            analyze(&AnalyzeOptions {
-                root: root.clone(),
-                config,
-                reproducible: true,
-                metrics_output: None,
-                flow_ir_output: None,
-                diagnostics_output: None,
-            })
-            .unwrap()
-        };
-
-        let isolated = run("\"dataflow\"");
-        let combined = run("\"codebase\", \"dataflow\"");
-        assert_eq!(
-            isolated.coverage["dataflow"], combined.coverage["dataflow"],
-            "isolated and combined dataflow coverage must be identical even when unsupported languages define functions or fail to parse"
-        );
-        assert_eq!(combined.coverage["dataflow"].languages["bash"].functions, 0);
-        assert_eq!(combined.coverage["codebase"].languages["bash"].functions, 1);
-
-        let _ = std::fs::remove_dir_all(root);
     }
 }

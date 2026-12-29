@@ -13,12 +13,9 @@ enable = [
   "reforge.codebase.redefined_name",
   "reforge.codebase.duplicate_file",
   "reforge.codebase.large_file",
-  "reforge.codebase.large_directory",
   "reforge.codebase.long_function",
   "reforge.codebase.complex_function",
   "reforge.codebase.low_module_cohesion",
-  "reforge.codebase.generic_bucket_drift",
-  "reforge.codebase.directory_drift",
   "reforge.codebase.similar_functions",
   "reforge.codebase.dependency_cycle",
 ]

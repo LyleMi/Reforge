@@ -1,4 +1,6 @@
-use super::*;
+use serde::{Deserialize, Serialize};
+
+use super::{DetectedMeasurement, RelatedLocation, Rule};
 
 /// Detector output before it is projected into the public report schema.
 ///
@@ -16,7 +18,6 @@ pub struct DetectedEvidence {
     pub metrics: Vec<DetectedMeasurement>,
     pub message: String,
     pub related_locations: Vec<RelatedLocation>,
-    pub flow_witness: Option<FlowWitness>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,17 +33,6 @@ pub enum DetectedSubject {
         signature: Option<String>,
     },
     Group,
-}
-
-impl DetectedEvidence {
-    pub fn normalize_flow_anchor(&mut self) {
-        if let Some(witness) = &self.flow_witness {
-            self.semantic_anchor = format!(
-                "flow:{}:{}:{}",
-                witness.policy, witness.source.id, witness.sink.id
-            );
-        }
-    }
 }
 
 pub fn serialized_rule(kind: Rule) -> String {

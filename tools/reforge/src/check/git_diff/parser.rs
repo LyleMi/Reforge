@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use super::paths::{split_quoted_tokens, unquote_git_path};
-use super::{ChangedFile, LineRange, strip_scan_prefix};
+use super::paths::{split_quoted_tokens, strip_scan_prefix, unquote_git_path};
+use super::{ChangedFile, LineRange};
 
 pub(super) fn parse_unified_diff(
     diff_text: &str,

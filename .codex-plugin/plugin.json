@@ -1,7 +1,7 @@
 {
   "name": "reforge",
   "version": "0.5.0",
-  "description": "Codebase, Dataflow, diff-scoped check, and anti-gaming analysis for Codex",
+  "description": "Codebase, architecture contract, diff-scoped check, and anti-gaming analysis for Codex",
   "author": {
     "name": "Reforge contributors",
     "url": "https://github.com/LyleMi/Reforge"
@@ -9,18 +9,18 @@
   "homepage": "https://lylemi.github.io/Reforge/",
   "repository": "https://github.com/LyleMi/Reforge",
   "license": "Apache-2.0",
-  "keywords": ["refactoring", "codebase", "dataflow", "architecture", "anti-gaming", "evidence", "rust"],
+  "keywords": ["refactoring", "codebase", "architecture", "anti-gaming", "evidence", "rust"],
   "skills": "./skills/",
   "interface": {
     "displayName": "Reforge",
-    "shortDescription": "Structural drift, dataflow, and diff checks",
-    "longDescription": "Run Reforge check, map, comments, hook, summary, and Codebase/Dataflow analyses to inspect schema 28 Issues, Evidence, typed Dataflow witnesses, anti-gaming guards, and coverage limitations.",
+    "shortDescription": "Structural drift, architecture contracts, and diff checks",
+    "longDescription": "Run Reforge check, map, comments, hook, summary, and Codebase analysis to inspect schema 28 Issues, Evidence, architecture contracts, anti-gaming guards, and coverage limitations.",
     "developerName": "Reforge contributors",
     "category": "Developer Tools",
     "capabilities": ["Read"],
     "defaultPrompt": [
-      "Check changed files with Reforge (`reforge check`) and run Codebase/Dataflow analyses as needed.",
-      "Explain selected Reforge Issues, witnesses, and coverage limitations."
+      "Check changed files with Reforge (`reforge check`) and run Codebase analysis as needed.",
+      "Explain selected Reforge Issues, evidence, and coverage limitations."
     ]
   }
 }

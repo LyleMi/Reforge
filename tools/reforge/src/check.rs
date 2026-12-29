@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use clap::{Args, ValueEnum};
-use reforge_engine::api::{self, AnalyzeOptions};
+use reforge_engine::api::{self, AnalyzeOptions, ChurnMode, Config};
 use reforge_schema::Report;
 
 use super::{
     AnalysisArg, CliError, ScopeArgs, apply_override, attach_loaded_baseline, load_config,
-    validate_config, value_at, write_text_output,
+    override_key, write_text_output,
 };
 
+mod diff_lines;
 mod filter;
 mod git_diff;
 mod guards;
@@ -19,7 +20,9 @@ mod ratchets;
 mod rules;
 
 pub(crate) use git_diff::{git_status_porcelain, try_resolve_git_root};
-pub(crate) use hints::{CheckOutput, render_human};
+pub(crate) use hints::{
+    CheckCoverageSummary, CheckFinding, CheckOutput, UnknownBaselineEntry, render_human,
+};
 pub(crate) use rules::check_local_rule_entries;
 use rules::{
     CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, SURFACE_RATCHET_RULE, TEST_WEAKENING_RULE,
@@ -117,7 +120,7 @@ fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
         command.staged,
         &command.files,
     )?;
-    let (config_path, config_value) = prepare_check_config(command)?;
+    let (config_path, config) = prepare_check_config(command)?;
     let loaded_baseline = command
         .baseline
         .as_deref()
@@ -128,14 +131,14 @@ fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
         Ok(run_empty_scope_check(
             command,
             config_path.as_deref(),
-            &config_value,
+            &config,
             scope,
         ))
     } else {
         run_analyzed_check(
             command,
             config_path.as_deref(),
-            &config_value,
+            config,
             scope,
             loaded_baseline,
         )
@@ -145,23 +148,22 @@ fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
 fn run_empty_scope_check(
     command: &CheckCommand,
     config_path: Option<&Path>,
-    config_value: &toml::Value,
+    config: &Config,
     scope: git_diff::DiffScope,
 ) -> CheckOutput {
     let config_findings = guards::evaluate_config_guard_only(&guards::GuardContext {
         root: &command.scope.path,
         config_path,
-        config: config_value,
+        config,
         scope: &scope,
         selected_rules: &command.rules,
-        cli_ignore_paths: &command.scope.ignore_paths,
         allow_config_changes: command.allow_config_changes,
     });
     CheckOutput {
         status: if config_findings.is_empty() {
-            "pass"
+            "pass".into()
         } else {
-            "fail"
+            "fail".into()
         },
         scope: scope.source_label,
         changed_files: Vec::new(),
@@ -179,27 +181,25 @@ fn run_empty_scope_check(
 fn run_analyzed_check(
     command: &CheckCommand,
     config_path: Option<&Path>,
-    config_value: &toml::Value,
+    config: Config,
     scope: git_diff::DiffScope,
     loaded_baseline: Option<Report>,
 ) -> Result<CheckOutput> {
-    let mut report = execute_check_analysis(command, config_value)?;
+    let mut report = execute_check_analysis(command, config.clone())?;
     let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
     let filtered = filter::filter_report(&report, &scope, baseline.as_ref(), &command.scope.path);
     let mut findings = hints::build_findings(&filtered.matched, &scope);
     findings.extend(ratchets::evaluate_surface_ratchets(
-        config_value,
+        &config,
         &scope,
         &command.rules,
-        &command.scope.ignore_paths,
     )?);
     findings.extend(guards::evaluate_diff_guards(&guards::GuardContext {
         root: &command.scope.path,
         config_path,
-        config: config_value,
+        config: &config,
         scope: &scope,
         selected_rules: &command.rules,
-        cli_ignore_paths: &command.scope.ignore_paths,
         allow_config_changes: command.allow_config_changes,
     })?);
     if let Some(base) = baseline.as_ref() {
@@ -214,7 +214,7 @@ fn run_analyzed_check(
     let failed = finding_count > 0 || !filtered.unknown_baseline.is_empty();
     let changed_files = scope.changed_paths();
     Ok(CheckOutput {
-        status: if failed { "fail" } else { "pass" },
+        status: if failed { "fail".into() } else { "pass".into() },
         scope: scope.source_label,
         changed_files,
         finding_count,
@@ -249,110 +249,55 @@ fn finalize_check_output(
     Ok(())
 }
 
-fn prepare_check_config(command: &CheckCommand) -> Result<(Option<PathBuf>, toml::Value)> {
-    let (config_path, mut config_value) =
+fn prepare_check_config(command: &CheckCommand) -> Result<(Option<PathBuf>, Config)> {
+    let (config_path, mut raw_value) =
         load_config(command.scope.config.as_deref(), &command.scope.path)?;
-    if command.rules.is_empty() {
-        if config_path.is_none() {
-            apply_default_check_rules(&mut config_value);
-        } else if command.baseline.is_none() {
-            maybe_enable_architecture_contract(&mut config_value);
-        }
-    }
-    if !command.rules.is_empty() {
-        apply_explicit_rules(&mut config_value, &command.rules);
-    }
+    let rules_overridden = command
+        .overrides
+        .iter()
+        .any(|item| override_key(item).is_some_and(Config::is_rule_selection_override_key));
     let churn_overridden = command
         .overrides
         .iter()
-        .any(|item| item.starts_with("codebase.churn="));
-    let explicit_churn_on =
-        value_at(&config_value, "codebase.churn").and_then(toml::Value::as_str) == Some("on");
-    if command.baseline.is_none() && !churn_overridden && !explicit_churn_on {
-        apply_override(&mut config_value, "codebase.churn=off")?;
+        .any(|item| override_key(item) == Some("codebase.churn"));
+
+    if !command.rules.is_empty() || config_path.is_none() {
+        Config::clear_toml_rule_declarations(&mut raw_value);
     }
     for value in &command.overrides {
-        apply_override(&mut config_value, value)?;
+        apply_override(&mut raw_value, value)?;
     }
-    validate_config(&config_value)?;
-    Ok((config_path, config_value))
-}
-
-fn maybe_enable_architecture_contract(config: &mut toml::Value) {
-    const ARCH_RULE: &str = "reforge.codebase.architecture_contract";
-    if !api::has_declared_architecture_contracts(config) {
-        return;
-    }
-    let Some(rules_table) = config.get_mut("rules").and_then(toml::Value::as_table_mut) else {
-        return;
-    };
-    if rule_array_contains(rules_table, "disable", ARCH_RULE)
-        || rule_array_contains(rules_table, "enforce", ARCH_RULE)
-        || rule_array_contains(rules_table, "enable", ARCH_RULE)
-    {
-        return;
-    }
-    let entry = rules_table
-        .entry("enable".to_string())
-        .or_insert_with(|| toml::Value::Array(Vec::new()));
-    if let Some(items) = entry.as_array_mut() {
-        items.push(toml::Value::String(ARCH_RULE.to_string()));
-    }
-}
-
-fn rule_array_contains(
-    rules_table: &toml::map::Map<String, toml::Value>,
-    key: &str,
-    target: &str,
-) -> bool {
-    rules_table
-        .get(key)
-        .and_then(toml::Value::as_array)
-        .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(target)))
-}
-
-fn apply_default_check_rules(config: &mut toml::Value) {
-    let default_rules = api::profile_rules("agent-guard")
-        .expect("agent-guard profile must exist")
-        .into_iter()
-        .filter(|rule| rule != "reforge.codebase.architecture_contract");
-    set_rule_array(config, "enable", default_rules);
-}
-
-fn apply_explicit_rules(config: &mut toml::Value, rules: &[String]) {
-    let selected = rules
-        .iter()
-        .filter(|rule| !CHECK_LOCAL_RULES.contains(&rule.as_str()))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    set_rule_array(config, "enable", selected.iter().cloned());
-    if let Some(table) = config.get_mut("rules").and_then(toml::Value::as_table_mut) {
-        table.insert("enforce".into(), toml::Value::Array(Vec::new()));
-        if let Some(disable) = table.get_mut("disable").and_then(toml::Value::as_array_mut) {
-            disable.retain(|item| item.as_str().is_none_or(|rule| !selected.contains(rule)));
-        }
-    }
-}
-
-fn set_rule_array(config: &mut toml::Value, field: &str, values: impl IntoIterator<Item = String>) {
-    if let Some(table) = config.get_mut("rules").and_then(toml::Value::as_table_mut) {
-        table.insert(
-            field.into(),
-            toml::Value::Array(values.into_iter().map(toml::Value::String).collect()),
-        );
-    }
-}
-
-fn execute_check_analysis(command: &CheckCommand, config_value: &toml::Value) -> Result<Report> {
-    let config = command
+    let mut config = command
         .scope
-        .engine_config_with_analyses(config_value, &command.analysis)?;
+        .engine_config_with_analyses(&raw_value, &command.analysis)?;
+
+    if !command.rules.is_empty() {
+        let engine_rules: Vec<String> = command
+            .rules
+            .iter()
+            .filter(|rule| !CHECK_LOCAL_RULES.contains(&rule.as_str()))
+            .cloned()
+            .collect();
+        config.select_explicit_rules(&engine_rules)?;
+    } else if config_path.is_none() && !rules_overridden {
+        config.enable_default_check_rules();
+    } else if config_path.is_some() && command.baseline.is_none() && !rules_overridden {
+        config.enable_architecture_contract_if_declared();
+    }
+
+    if !churn_overridden && config.churn_mode().is_none() {
+        config.set_churn_mode(ChurnMode::Off);
+    }
+
+    Ok((config_path, config))
+}
+
+fn execute_check_analysis(command: &CheckCommand, config: Config) -> Result<Report> {
     api::analyze(&AnalyzeOptions {
         root: command.scope.path.clone(),
         config,
         reproducible: command.reproducible,
         metrics_output: None,
-        flow_ir_output: None,
         diagnostics_output: None,
     })
 }
@@ -367,28 +312,41 @@ fn emit_output(command: &CheckCommand, output: &CheckOutput) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
-    #[test]
-    fn prepare_check_config_preserves_explicit_churn_on() {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "reforge-check-churn-on-{}-{suffix}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("reforge.toml"),
-            "version = 2\n[codebase]\nchurn = \"on\"\n",
-        )
-        .unwrap();
+    struct TempDir(PathBuf);
 
-        let cmd = CheckCommand {
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let suffix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "reforge-check-cfg-{label}-{}-{suffix}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            std::fs::write(self.0.join(rel), content).unwrap();
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn base_command(path: PathBuf) -> CheckCommand {
+        CheckCommand {
             scope: ScopeArgs {
-                path: dir.clone(),
+                path,
                 config: None,
                 include_hidden: false,
                 include_generated: false,
@@ -408,13 +366,152 @@ mod tests {
             output: CheckFormat::Human,
             output_file: None,
             reproducible: false,
-        };
+        }
+    }
+
+    #[test]
+    fn prepare_check_config_preserves_explicit_churn_on() {
+        let dir = TempDir::new("churn-on");
+        dir.write("reforge.toml", "version = 2\n[codebase]\nchurn = \"on\"\n");
+        let cmd = base_command(dir.0.clone());
         let (_, cfg) = prepare_check_config(&cmd).unwrap();
         assert_eq!(
-            value_at(&cfg, "codebase.churn").and_then(toml::Value::as_str),
-            Some("on"),
+            cfg.churn_mode(),
+            Some(ChurnMode::On),
             "explicit codebase.churn = \"on\" must not be overridden"
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_check_config_defaults_without_reforge_toml() {
+        let dir = TempDir::new("no-toml-defaults");
+        let cmd = base_command(dir.0.clone());
+        let (path, cfg) = prepare_check_config(&cmd).unwrap();
+        assert!(path.is_none());
+        assert_eq!(cfg.rule_profile(), None);
+        assert_eq!(cfg.churn_mode(), Some(ChurnMode::Off));
+        let enabled = cfg.effective_enabled_rules();
+        assert_eq!(enabled.len(), 10);
+        assert!(enabled.contains(api::ANTI_GAMING_RULE));
+        assert!(enabled.contains("reforge.codebase.redefined_name"));
+        assert!(!enabled.contains(api::ARCHITECTURE_CONTRACT_RULE));
+        let maturities: std::collections::BTreeMap<String, api::RuleMaturity> =
+            api::rules(&BTreeSet::from([api::Analysis::Codebase]))
+                .into_iter()
+                .map(|entry| (entry.rule, entry.maturity))
+                .collect();
+        for rule in &enabled {
+            assert_eq!(
+                maturities.get(rule).copied(),
+                Some(api::RuleMaturity::Stable),
+                "default check rule `{rule}` must be stable"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_check_config_honors_set_rules_enable_with_spaces_without_reforge_toml() {
+        let dir = TempDir::new("set-rules-spaces");
+        let mut cmd = base_command(dir.0.clone());
+        cmd.overrides
+            .push("rules.enable = [\"reforge.codebase.large_file\"]".into());
+        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        assert_eq!(
+            cfg.effective_enabled_rules(),
+            BTreeSet::from(["reforge.codebase.large_file".to_owned()])
+        );
+    }
+
+    #[test]
+    fn prepare_check_config_does_not_reinject_architecture_contract_when_rules_overridden() {
+        let dir = TempDir::new("arch-no-reinject");
+        dir.write(
+            "reforge.toml",
+            r#"version = 2
+[rules]
+enable = ["reforge.codebase.long_function"]
+[[architecture.layers]]
+name = "core"
+from = ["src/core/**"]
+forbid-import = ["src/cli"]
+"#,
+        );
+
+        let default_cmd = base_command(dir.0.clone());
+        let (_, default_cfg) = prepare_check_config(&default_cmd).unwrap();
+        assert!(
+            default_cfg
+                .effective_enabled_rules()
+                .contains(api::ARCHITECTURE_CONTRACT_RULE)
+        );
+
+        let mut overridden = base_command(dir.0.clone());
+        overridden
+            .overrides
+            .push("rules.enable=[\"reforge.codebase.large_file\"]".into());
+        let (_, cfg) = prepare_check_config(&overridden).unwrap();
+        assert_eq!(
+            cfg.effective_enabled_rules(),
+            BTreeSet::from(["reforge.codebase.large_file".to_owned()])
+        );
+        assert!(
+            !cfg.effective_enabled_rules()
+                .contains(api::ARCHITECTURE_CONTRACT_RULE)
+        );
+    }
+
+    #[test]
+    fn prepare_check_config_allows_explicit_rule_with_set_rules_disable() {
+        let dir = TempDir::new("rule-plus-disable");
+        let mut cmd = base_command(dir.0.clone());
+        cmd.rules.push("reforge.codebase.complex_function".into());
+        cmd.overrides
+            .push("rules.disable=[\"reforge.codebase.large_file\"]".into());
+        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        assert_eq!(
+            cfg.effective_enabled_rules(),
+            BTreeSet::from(["reforge.codebase.complex_function".to_owned()])
+        );
+        assert!(cfg.disabled_rules().contains("reforge.codebase.large_file"));
+    }
+
+    #[test]
+    fn prepare_check_config_explicit_rule_clears_profile_and_enforce() {
+        let dir = TempDir::new("rule-clears-profile-enforce");
+        dir.write(
+            "reforge.toml",
+            "version = 2\n[rules]\nprofile = \"full\"\nenforce = [\"reforge.codebase.large_file\"]\n",
+        );
+        let mut cmd = base_command(dir.0.clone());
+        cmd.rules.push("reforge.codebase.complex_function".into());
+        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        assert_eq!(cfg.rule_profile(), None);
+        assert!(cfg.enforced_rules().is_empty());
+        assert_eq!(
+            cfg.effective_enabled_rules(),
+            BTreeSet::from(["reforge.codebase.complex_function".to_owned()])
+        );
+    }
+
+    #[test]
+    fn prepare_check_config_preserves_set_churn_with_spaces() {
+        let dir = TempDir::new("set-churn-auto");
+        let mut cmd = base_command(dir.0.clone());
+        cmd.overrides.push("codebase.churn = auto".into());
+        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        assert_eq!(cfg.churn_mode(), Some(ChurnMode::Auto));
+    }
+
+    #[test]
+    fn prepare_check_config_appends_cli_ignore_paths_to_config_entries() {
+        let dir = TempDir::new("ignore-paths-append");
+        dir.write(
+            "reforge.toml",
+            "version = 2\n[scope]\nignore-paths = [\"vendor/**\"]\n",
+        );
+        let mut cmd = base_command(dir.0.clone());
+        cmd.scope.ignore_paths.push("generated/**".into());
+        let (_, cfg) = prepare_check_config(&cmd).unwrap();
+        assert_eq!(cfg.scope_ignore_paths(), &["vendor/**", "generated/**"]);
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use reforge_schema::{ANALYSIS_CODEBASE, CoverageStatus};
 
 #[test]
 fn typed_config_defaults_and_rejects_unknown_or_removed_keys() {
@@ -52,10 +53,6 @@ fn rule_selection_requires_complete_unique_non_conflicting_ids() {
             "version = 2\n[rules]\nenable = [\"reforge.codebase.large_file\"]\ndisable = [\"reforge.codebase.large_file\"]\n",
             "both rules.enable and rules.disable",
         ),
-        (
-            "version = 2\n[rules]\nenforce = [\"reforge.codebase.similar_functions\"]\n",
-            "only accepts stable rules",
-        ),
     ] {
         assert!(
             Config::parse_toml(input)
@@ -97,25 +94,25 @@ fn rule_profiles_and_wildcards_expand_cleanly_with_disable_override() {
             .contains("reforge.codebase.architecture_contract")
     );
 
-    let full_minus_debt = Config::parse_toml(
-        "version = 2\n[rules]\nprofile = \"full\"\ndisable = [\"reforge.codebase.debt_marker\"]\n",
+    let full_minus_dup = Config::parse_toml(
+        "version = 2\n[rules]\nprofile = \"full\"\ndisable = [\"reforge.codebase.duplicate_file\"]\n",
     )
     .unwrap();
     assert_eq!(
-        full_minus_debt.effective_enabled_rules().len(),
-        crate::detectors::manifest::rule_registry().len() - 1
+        full_minus_dup.effective_enabled_rules().len(),
+        crate::manifest::rule_registry().len() - 1
     );
     assert!(
-        !full_minus_debt
+        !full_minus_dup
             .effective_enabled_rules()
-            .contains("reforge.codebase.debt_marker")
+            .contains("reforge.codebase.duplicate_file")
     );
 
     let wildcard = Config::parse_toml(
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.*\"]\ndisable = [\"reforge.codebase.debt_marker\"]\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.*\"]\ndisable = [\"reforge.codebase.duplicate_file\"]\n",
     )
     .unwrap();
-    let expected_codebase = crate::detectors::manifest::rule_registry()
+    let expected_codebase = crate::manifest::rule_registry()
         .iter()
         .filter(|spec| spec.analysis == ANALYSIS_CODEBASE)
         .count();
@@ -126,12 +123,8 @@ fn rule_profiles_and_wildcards_expand_cleanly_with_disable_override() {
     assert!(
         !wildcard
             .effective_enabled_rules()
-            .contains("reforge.codebase.debt_marker")
+            .contains("reforge.codebase.duplicate_file")
     );
-
-    let dataflow_wildcard =
-        Config::parse_toml("version = 2\n[rules]\nenable = [\"reforge.dataflow.*\"]\n").unwrap();
-    assert_eq!(dataflow_wildcard.effective_enabled_rules().len(), 3);
 
     assert!(Config::parse_toml("version = 2\n[rules]\nprofile = \"unknown\"\n").is_err());
     assert!(
@@ -141,17 +134,103 @@ fn rule_profiles_and_wildcards_expand_cleanly_with_disable_override() {
 }
 
 #[test]
+fn starter_and_agent_guard_profiles_are_strictly_deterministic_stable_rules() {
+    let registry: std::collections::BTreeMap<&str, crate::model::RuleMaturity> =
+        crate::manifest::rule_registry()
+            .iter()
+            .map(|spec| (spec.rule.as_str(), spec.maturity))
+            .collect();
+
+    let starter = profile_rules("starter").expect("starter profile must exist");
+    assert_eq!(
+        starter,
+        vec![
+            "reforge.codebase.large_file",
+            "reforge.codebase.long_function",
+            "reforge.codebase.dependency_cycle",
+            "reforge.codebase.duplicate_file",
+        ]
+    );
+    for rule in &starter {
+        assert_eq!(
+            registry.get(rule.as_str()).copied(),
+            Some(crate::model::RuleMaturity::Stable),
+            "starter rule `{rule}` must be stable"
+        );
+    }
+
+    let agent_guard = profile_rules("agent-guard").expect("agent-guard profile must exist");
+    let agent_guard_set: BTreeSet<&str> = agent_guard.iter().map(String::as_str).collect();
+    assert_eq!(
+        agent_guard.len(),
+        agent_guard_set.len(),
+        "agent-guard must not contain duplicate rules"
+    );
+    for rule in &agent_guard {
+        assert_eq!(
+            registry.get(rule.as_str()).copied(),
+            Some(crate::model::RuleMaturity::Stable),
+            "agent-guard rule `{rule}` must be stable (zero preview noise)"
+        );
+    }
+
+    let expected_stable: BTreeSet<&str> = crate::manifest::rule_registry()
+        .iter()
+        .filter(|spec| {
+            spec.analysis == ANALYSIS_CODEBASE
+                && spec.maturity == crate::model::RuleMaturity::Stable
+        })
+        .map(|spec| spec.rule.as_str())
+        .collect();
+    assert_eq!(expected_stable.len(), 11);
+    assert_eq!(
+        agent_guard_set, expected_stable,
+        "agent-guard must equal the exact set of all 11 stable Codebase rules"
+    );
+
+    let full = profile_rules("full").expect("full profile must exist");
+    assert_eq!(full.len(), crate::manifest::rule_registry().len());
+    assert_eq!(full.len(), 11);
+}
+
+#[test]
 fn preset_defaults_and_is_test_path_api_exports_stay_monotonic() {
     let strict = preset_defaults("strict").unwrap();
     let balanced = preset_defaults("balanced").unwrap();
     let relaxed = preset_defaults("relaxed").unwrap();
     assert!(preset_defaults("unknown").is_none());
 
-    assert_eq!(strict.function_similarity, 0.80);
-    assert_eq!(balanced.function_similarity, 0.85);
-    assert_eq!(relaxed.function_similarity, 0.90);
-    assert!(strict.function_similarity < balanced.function_similarity);
-    assert!(balanced.function_similarity < relaxed.function_similarity);
+    assert_eq!(ThresholdSettings::STRICT.max_file_lines, 1_200);
+    assert_eq!(ThresholdSettings::STRICT.max_function_lines, 150);
+    assert_eq!(ThresholdSettings::STRICT.max_function_complexity, 25);
+    assert_eq!(ThresholdSettings::STRICT.max_nesting_depth, 6);
+    assert_eq!(ThresholdSettings::STRICT.max_type_lines, 400);
+    assert_eq!(ThresholdSettings::STRICT.max_type_members, 50);
+
+    assert_eq!(ThresholdSettings::BALANCED.max_file_lines, 2_000);
+    assert_eq!(ThresholdSettings::BALANCED.max_function_lines, 250);
+    assert_eq!(ThresholdSettings::BALANCED.max_function_complexity, 35);
+    assert_eq!(ThresholdSettings::BALANCED.max_nesting_depth, 7);
+    assert_eq!(ThresholdSettings::BALANCED.max_type_lines, 600);
+    assert_eq!(ThresholdSettings::BALANCED.max_type_members, 75);
+
+    assert_eq!(ThresholdSettings::RELAXED.max_file_lines, 3_000);
+    assert_eq!(ThresholdSettings::RELAXED.max_function_lines, 350);
+    assert_eq!(ThresholdSettings::RELAXED.max_function_complexity, 50);
+    assert_eq!(ThresholdSettings::RELAXED.max_nesting_depth, 8);
+    assert_eq!(ThresholdSettings::RELAXED.max_type_lines, 900);
+    assert_eq!(ThresholdSettings::RELAXED.max_type_members, 100);
+
+    for ((sk, sv), ((bk, bv), (rk, rv))) in strict
+        .integers
+        .iter()
+        .zip(balanced.integers.iter().zip(relaxed.integers.iter()))
+    {
+        assert_eq!(sk, bk);
+        assert_eq!(bk, rk);
+        assert!(sv < bv, "strict < balanced failed for {sk}: {sv} vs {bv}");
+        assert!(bv < rv, "balanced < relaxed failed for {sk}: {bv} vs {rv}");
+    }
 
     assert!(is_test_path(Path::new("src/FooTest.java")));
     assert!(is_test_path(Path::new("src/FooTests.cs")));
@@ -167,13 +246,10 @@ fn metrics_output_never_changes_report_function_or_type_counts() {
         "src/lib.rs",
         "pub struct S { pub a: i32 }\npub fn entry() { helper(); }\nfn helper() {}\n",
     );
-    root.write(
-        "scripts/build.sh",
-        "#!/usr/bin/env bash\nrun() { echo ok; }\n",
-    );
+    root.write("src/util.py", "def run():\n    return 1\n");
 
     let config = Config::parse_toml(
-        "version = 2\n[analysis]\nenabled = [\"codebase\", \"dataflow\"]\n[rules]\nenable = [\"reforge.codebase.long_function\", \"reforge.dataflow.excessive_relay\"]\n",
+        "version = 2\n[analysis]\nenabled = [\"codebase\"]\n[rules]\nenable = [\"reforge.codebase.long_function\"]\n",
     )
     .unwrap();
 
@@ -184,7 +260,6 @@ fn metrics_output_never_changes_report_function_or_type_counts() {
         config,
         reproducible: true,
         metrics_output: Some(metrics_file.clone()),
-        flow_ir_output: None,
         diagnostics_output: None,
     })
     .unwrap();
@@ -199,56 +274,6 @@ fn metrics_output_never_changes_report_function_or_type_counts() {
         serde_json::from_str(&std::fs::read_to_string(&metrics_file).unwrap()).unwrap();
     assert_eq!(raw["functions"].as_array().unwrap().len(), 3);
     assert_eq!(raw["types"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn low_module_cohesion_thresholds_follow_presets_and_overrides() {
-    for (preset, functions, percent) in [
-        ("strict", 16, 40),
-        ("balanced", 20, 50),
-        ("relaxed", 30, 60),
-    ] {
-        let config =
-            Config::parse_toml(&format!("version = 2\n[codebase]\npreset = \"{preset}\"\n"))
-                .unwrap();
-        let resolved = crate::scan::config::effective_scan_config_with(
-            &crate::execution::EffectiveConfig::default(),
-            Some(&config.engine),
-        )
-        .unwrap();
-        assert_eq!(resolved.args.min_module_functions, functions);
-        assert_eq!(resolved.args.min_clustered_function_percent, percent);
-    }
-
-    let config = Config::parse_toml(
-        "version = 2\n[codebase]\npreset = \"strict\"\nmin-module-functions = 18\nmin-clustered-function-percent = 75\n",
-    )
-    .unwrap();
-    let resolved = crate::scan::config::effective_scan_config_with(
-        &crate::execution::EffectiveConfig::default(),
-        Some(&config.engine),
-    )
-    .unwrap();
-    assert_eq!(resolved.args.min_module_functions, 18);
-    assert_eq!(resolved.args.min_clustered_function_percent, 75);
-}
-
-#[test]
-fn low_module_cohesion_config_rejects_invalid_boundaries() {
-    for (setting, expected) in [
-        ("min-module-functions = 0", "positive integer"),
-        ("min-clustered-function-percent = -1", "between 0 and 100"),
-        ("min-clustered-function-percent = 101", "between 0 and 100"),
-    ] {
-        let error = Config::parse_toml(&format!("version = 2\n[codebase]\n{setting}\n"))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(expected), "{error}");
-    }
-    Config::parse_toml(
-        "version = 2\n[codebase]\nmin-module-functions = 1\nmin-clustered-function-percent = 0\n",
-    )
-    .unwrap();
 }
 
 struct TestRoot(PathBuf);
@@ -276,7 +301,6 @@ impl TestRoot {
             config,
             reproducible: true,
             metrics_output: None,
-            flow_ir_output: None,
             diagnostics_output: None,
         })
         .unwrap()
@@ -290,159 +314,25 @@ impl Drop for TestRoot {
 }
 
 #[test]
-fn low_module_cohesion_report_is_schema_stable_and_python_is_observed() {
-    let root = TestRoot::new("low-module-cohesion");
-    root.write(
-        "monolith.js",
-        "function renderPage(){renderHeader();renderBody();}\nfunction renderHeader(){}\nfunction renderBody(){}\nfunction diffPage(){diffHeader();diffBody();}\nfunction diffHeader(){}\nfunction diffBody(){}\n",
-    );
-    let config = Config::parse_toml(
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.low_module_cohesion\"]\n[codebase]\nmin-module-functions = 6\nmin-clustered-function-percent = 100\nchurn = \"off\"\n",
-    )
-    .unwrap();
-    let first = root.analyze(config.clone());
-    let second = root.analyze(config.clone());
-    first.validate().unwrap();
-    let serialized = serde_json::to_vec(&first).unwrap();
-    let round_trip: Report = serde_json::from_slice(&serialized).unwrap();
-    round_trip.validate().unwrap();
-    assert_eq!(serialized, serde_json::to_vec(&second).unwrap());
-    assert_eq!(first.issues.len(), 1);
-    assert_eq!(first.issues[0].id, round_trip.issues[0].id);
-    assert_eq!(
-        first.issues[0].evidence[0].id,
-        round_trip.issues[0].evidence[0].id
-    );
-
-    std::fs::remove_file(root.0.join("monolith.js")).unwrap();
-    root.write("monolith.py", "def render_page():\n    pass\n");
-    let python = root.analyze(config);
-    assert!(python.issues.is_empty());
-    assert_eq!(
-        python.coverage["codebase"].rules["reforge.codebase.low_module_cohesion"].status,
-        CoverageStatus::Observed
-    );
-}
-
-#[test]
-fn selected_analyses_are_isolated_and_combined_parse_is_shared() {
-    let root = TestRoot::new("analysis-set");
-    root.write(
-        "lib.rs",
-        "fn first(x: String) { second(x); }\nfn second(x: String) { third(x); }\nfn third(x: String) { let consumed = x; }\n// filler\n// filler\n// filler\n// filler\n// filler\n// filler\n// filler\n// filler\n",
-    );
-    let base_toml = "version = 2\n[codebase]\nmax-file-lines = 5\nchurn = \"off\"\n[dataflow.search]\nmax-function-hops = 8\nmax-path-steps = 30\nmax-module-hops = 8\nmax-paths-per-source = 100\nmax-sinks-per-source = 100\nwork-budget = 10000\n[dataflow.relay]\nmin-function-hops = 4\nmin-module-hops = 2\nmin-relay-percent = 90\n[dataflow.fan-out]\nmin-sinks = 4\nmin-modules = 3\n";
-    let run = |enabled: &[Analysis]| {
-        let mut config = Config::parse_toml(base_toml).unwrap();
-        config
-            .set_enabled(enabled.iter().copied().collect())
-            .unwrap();
-        root.analyze(config)
-    };
-    let codebase = run(&[Analysis::Codebase]);
-    let dataflow = run(&[Analysis::Dataflow]);
-    let combined = run(&[Analysis::Codebase, Analysis::Dataflow]);
-
-    assert_eq!(codebase.coverage.keys().collect::<Vec<_>>(), ["codebase"]);
-    assert_eq!(dataflow.coverage.keys().collect::<Vec<_>>(), ["dataflow"]);
-    assert_eq!(
-        combined.coverage.keys().collect::<Vec<_>>(),
-        ["codebase", "dataflow"]
-    );
-
-    let independent = codebase
-        .issues
-        .iter()
-        .chain(&dataflow.issues)
-        .map(|issue| issue.id.clone())
-        .collect::<BTreeSet<_>>();
-    let combined_ids = combined
-        .issues
-        .iter()
-        .map(|issue| issue.id.clone())
-        .collect::<BTreeSet<_>>();
-    assert_eq!(combined_ids, independent);
-    assert_eq!(combined.summary.scanned_files, 1);
-}
-
-#[test]
 fn every_registry_rule_has_exactly_one_analysis_owner() {
-    let registry = rules(&BTreeSet::from([Analysis::Codebase, Analysis::Dataflow]));
-    let mut rules = BTreeSet::new();
-    for entry in registry {
-        assert!(rules.insert(entry["rule"].as_str().unwrap().to_owned()));
-        assert!(matches!(
-            entry["analysis"].as_str(),
-            Some("codebase" | "dataflow")
-        ));
-        assert!(entry["observation"]["source"].as_str().is_some());
-        assert!(entry["observation"]["unit"].as_str().is_some());
-        assert!(entry.get("evidence_guidance").is_none());
+    let registry = rules(&BTreeSet::from([Analysis::Codebase]));
+    let mut seen = BTreeSet::new();
+    for entry in &registry {
+        assert!(seen.insert(entry.rule.clone()));
+        assert_eq!(entry.analysis.as_str(), "codebase");
+        assert!(!entry.observation.source.is_empty());
+        assert!(!entry.observation.unit.is_empty());
+        let json = serde_json::to_value(entry).unwrap();
+        assert!(json.get("evidence_guidance").is_none());
     }
 }
 
 #[test]
-fn dataflow_retains_discovered_unsupported_languages() {
-    let root = TestRoot::new("dataflow-language");
-    root.write("main.go", "package main\nfunc main() {}\n");
-
-    let mut config = Config::defaults();
-    config
-        .set_enabled(BTreeSet::from([Analysis::Dataflow]))
-        .unwrap();
-    let report = root.analyze(config);
-    let language = &report.coverage["dataflow"].languages["go"];
-    assert_eq!(language.status, CoverageStatus::Unsupported);
-    assert_eq!(language.files, 1);
-    assert_eq!(language.limitations[0].code, "unsupported_language");
-}
-
-#[test]
-fn dataflow_unresolved_call_limitations_are_scoped_to_their_language_and_capability() {
-    let root = TestRoot::new("dataflow-receipts");
-    root.write("main.rs", "fn main() { missing_function(); }\n");
-    root.write("identity.py", "def identity(value):\n    return value\n");
-
-    let mut config = Config::defaults();
-    config
-        .set_enabled(BTreeSet::from([Analysis::Dataflow]))
-        .unwrap();
-    let report = root.analyze(config);
-    let dataflow = &report.coverage["dataflow"];
-    let rust = &dataflow.languages["rust"];
-    let python = &dataflow.languages["python"];
-
-    assert_eq!(rust.status, CoverageStatus::Partial);
-    assert_eq!(python.status, CoverageStatus::Partial);
-    assert_eq!(rust.capabilities["syntax"].status, CoverageStatus::Observed);
-    assert!(rust.capabilities["syntax"].limitations.is_empty());
-    assert_eq!(
-        rust.capabilities["direct_calls"].status,
-        CoverageStatus::Partial
-    );
-    assert_eq!(
-        rust.capabilities["direct_calls"].limitations[0].code,
-        "unresolved_flow_edge"
-    );
-    assert_eq!(
-        python.capabilities["direct_calls"].status,
-        CoverageStatus::Observed
-    );
-    assert!(python.capabilities["direct_calls"].limitations.is_empty());
-    assert!(python.capabilities["syntax"].limitations.is_empty());
-
-    let unresolved = dataflow.unresolved_limitation_counts();
-    assert_eq!(unresolved.len(), 1);
-    assert!(unresolved.contains_key("unresolved_flow_edge"));
-    assert!(!unresolved.contains_key("unresolved_direct_call"));
-}
-
-#[test]
 fn every_core_rule_has_a_specific_description() {
-    let registry = rules(&BTreeSet::from([Analysis::Codebase, Analysis::Dataflow]));
+    let registry = rules(&BTreeSet::from([Analysis::Codebase]));
     let descriptions = registry
         .iter()
-        .map(|entry| entry["description"].as_str().unwrap())
+        .map(|entry| entry.description.as_str())
         .collect::<BTreeSet<_>>();
 
     assert_eq!(descriptions.len(), registry.len());
@@ -454,10 +344,78 @@ fn every_core_rule_has_a_specific_description() {
 }
 
 #[test]
+fn default_toml_does_not_override_codebase_presets_or_enable_churn() {
+    assert!(!Config::DEFAULT_TOML.contains("max-file-lines"));
+    assert!(!Config::DEFAULT_TOML.contains("churn"));
+
+    for (preset, expected_max_file_lines) in
+        [("strict", 1_200), ("balanced", 2_000), ("relaxed", 3_000)]
+    {
+        let mut merged: toml::Value = toml::from_str(Config::DEFAULT_TOML).unwrap();
+        merged["codebase"]["preset"] = toml::Value::String(preset.into());
+        let config = Config::from_toml_value(&merged).unwrap();
+        assert_eq!(
+            config.effective_thresholds().max_file_lines,
+            expected_max_file_lines,
+            "{preset}"
+        );
+        let resolved = config.effective_config(PathBuf::from("."), false);
+        assert_eq!(
+            resolved.thresholds.max_file_lines, expected_max_file_lines,
+            "{preset}"
+        );
+        assert_eq!(
+            resolved.churn_window_days,
+            Some(crate::execution::DEFAULT_CHURN_WINDOW_DAYS)
+        );
+    }
+}
+
+#[test]
+fn scope_overrides_append_ignore_paths_without_dropping_config_entries() {
+    let mut config = Config::parse_toml(
+        "version = 2\n[scope]\nignore-paths = [\"vendor/**\", \"generated/**\"]\n",
+    )
+    .unwrap();
+    config.apply_scope_overrides(
+        false,
+        false,
+        false,
+        false,
+        &["generated/**".into(), "tmp/**".into()],
+    );
+    assert_eq!(
+        config.scope_ignore_paths(),
+        &["vendor/**", "generated/**", "tmp/**"]
+    );
+    let args = config.effective_config(PathBuf::from("."), false);
+    assert_eq!(
+        args.filters.ignore_paths,
+        vec!["vendor/**", "generated/**", "tmp/**"]
+    );
+}
+
+#[test]
+fn strip_verbatim_prefix_normalizes_windows_extended_paths() {
+    assert_eq!(
+        strip_verbatim_prefix(Path::new(r"\\?\C:\repo\src")),
+        PathBuf::from(r"C:\repo\src")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+        PathBuf::from(r"\\server\share\repo")
+    );
+    assert_eq!(
+        strip_verbatim_prefix(Path::new("src/lib.rs")),
+        PathBuf::from("src/lib.rs")
+    );
+}
+
+#[test]
 fn redefined_names_respect_selection_exclusions_and_analysis_isolation() {
     let root = TestRoot::new("redefinition-api");
     root.write("test_checks.py", "def check(): pass\ndef check(): pass\n");
-    for (settings, expected) in [
+    let cases = vec![
         ("[rules]\nenable = [\"reforge.codebase.redefined_name\"]", 1),
         (
             "[rules]\ndisable = [\"reforge.codebase.redefined_name\"]",
@@ -471,8 +429,8 @@ fn redefined_names_respect_selection_exclusions_and_analysis_isolation() {
             "[scope]\nignore-paths = [\"test_checks.py\"]\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]",
             0,
         ),
-        ("[analysis]\nenabled = [\"dataflow\"]", 0),
-    ] {
+    ];
+    for (settings, expected) in cases {
         let config = Config::parse_toml(&format!(
             "version = 2\n{settings}\n[codebase]\nchurn = \"off\"\n"
         ))
@@ -516,10 +474,10 @@ fn independent_redefinition_groups_keep_distinct_report_identities() {
 }
 
 #[test]
-fn whole_file_copies_cover_unparsed_sources_and_respect_thresholds() {
+fn whole_file_copies_cover_sources_and_respect_thresholds() {
     let root = TestRoot::new("file-copies");
-    for path in ["first.c", "second.c"] {
-        root.write(path, "int value = 1;\n");
+    for path in ["first.rs", "second.rs"] {
+        root.write(path, "fn value() -> i32 { 1 }\n");
     }
     let run = |minimum| {
         root.analyze(
@@ -550,9 +508,8 @@ fn selected_detectors_preserve_evidence_and_mark_disabled_work_unobserved() {
     let selected = [
         "reforge.codebase.redefined_name",
         "reforge.codebase.duplicate_file",
-        "reforge.codebase.generic_bucket_drift",
     ];
-    let all = crate::detectors::manifest::rule_registry()
+    let all = crate::manifest::rule_registry()
         .iter()
         .filter(|spec| spec.analysis == "codebase")
         .map(|spec| spec.rule.as_str())
@@ -580,9 +537,9 @@ fn selected_detectors_preserve_evidence_and_mark_disabled_work_unobserved() {
     assert!(!evidence(&focused).is_empty());
     assert_eq!(evidence(&full), evidence(&focused));
     for rule in [
-        "reforge.codebase.similar_functions",
-        "reforge.codebase.duplicate_type_shape",
-        "reforge.codebase.unused_function",
+        "reforge.codebase.long_function",
+        "reforge.codebase.complex_function",
+        "reforge.codebase.dependency_cycle",
     ] {
         let receipt = &focused.coverage["codebase"].rules[rule];
         assert_eq!(
@@ -592,4 +549,214 @@ fn selected_detectors_preserve_evidence_and_mark_disabled_work_unobserved() {
         assert_eq!(receipt.status, CoverageStatus::NotApplicable);
         assert!(receipt.observations.is_empty());
     }
+}
+
+#[test]
+fn removed_dataflow_analysis_is_rejected() {
+    let err =
+        Config::parse_toml("version = 2\n[analysis]\nenabled = [\"dataflow\"]\n").unwrap_err();
+    assert!(
+        err.to_string().contains("must be codebase"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn parse_toml_with_default_profile_applies_only_when_profile_and_enable_are_omitted() {
+    let implicit = Config::parse_toml_with_default_profile(
+        "version = 2\n[codebase]\npreset = \"balanced\"\n",
+        "starter",
+    )
+    .unwrap();
+    assert_eq!(implicit.rule_profile(), Some("starter"));
+    assert_eq!(implicit.effective_enabled_rules().len(), 4);
+
+    let with_disable = Config::parse_toml_with_default_profile(
+        "version = 2\n[rules]\ndisable = [\"reforge.codebase.large_file\"]\n",
+        "starter",
+    )
+    .unwrap();
+    assert_eq!(with_disable.rule_profile(), Some("starter"));
+    assert_eq!(with_disable.effective_enabled_rules().len(), 3);
+    assert!(
+        !with_disable
+            .effective_enabled_rules()
+            .contains("reforge.codebase.large_file")
+    );
+
+    let explicit_enable = Config::parse_toml_with_default_profile(
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.large_file\"]\n",
+        "starter",
+    )
+    .unwrap();
+    assert_eq!(explicit_enable.rule_profile(), None);
+    assert_eq!(
+        explicit_enable.effective_enabled_rules(),
+        BTreeSet::from(["reforge.codebase.large_file".to_owned()])
+    );
+
+    let explicit_empty_enable =
+        Config::parse_toml_with_default_profile("version = 2\n[rules]\nenable = []\n", "starter")
+            .unwrap();
+    assert_eq!(explicit_empty_enable.rule_profile(), None);
+    assert!(explicit_empty_enable.effective_enabled_rules().is_empty());
+
+    let explicit_profile = Config::parse_toml_with_default_profile(
+        "version = 2\n[rules]\nprofile = \"agent-guard\"\n",
+        "starter",
+    )
+    .unwrap();
+    assert_eq!(explicit_profile.rule_profile(), Some("agent-guard"));
+    assert!(
+        explicit_profile
+            .effective_enabled_rules()
+            .contains(ARCHITECTURE_CONTRACT_RULE)
+    );
+}
+
+#[test]
+fn enable_default_check_rules_clears_profile_and_preserves_disabled_and_enforced() {
+    let mut config = Config::parse_toml(
+        "version = 2\n[rules]\nprofile = \"full\"\ndisable = [\"reforge.codebase.redefined_name\"]\nenforce = [\"reforge.codebase.large_file\"]\n",
+    )
+    .unwrap();
+    assert_eq!(config.rule_profile(), Some("full"));
+
+    config.enable_default_check_rules();
+
+    assert_eq!(config.rule_profile(), None);
+    assert!(
+        config
+            .disabled_rules()
+            .contains("reforge.codebase.redefined_name")
+    );
+    assert!(
+        config
+            .enforced_rules()
+            .contains("reforge.codebase.large_file")
+    );
+    let enabled = config.effective_enabled_rules();
+    assert!(!enabled.contains(ARCHITECTURE_CONTRACT_RULE));
+    assert!(!enabled.contains("reforge.codebase.redefined_name"));
+    assert!(enabled.contains("reforge.codebase.large_file"));
+    assert!(enabled.contains(ANTI_GAMING_RULE));
+    assert!(!enabled.contains("reforge.codebase.debt_marker"));
+    assert!(!enabled.contains("reforge.codebase.similar_functions"));
+    assert!(!enabled.contains("reforge.codebase.shadowed_abstraction"));
+}
+
+#[test]
+fn enable_architecture_contract_if_declared_respects_contracts_disabled_and_enforced() {
+    let mut without_contracts = Config::defaults();
+    assert!(!without_contracts.has_declared_architecture_contracts());
+    without_contracts.enable_architecture_contract_if_declared();
+    assert!(
+        !without_contracts
+            .effective_enabled_rules()
+            .contains(ARCHITECTURE_CONTRACT_RULE)
+    );
+
+    let with_layer = r#"version = 2
+[rules]
+enable = ["reforge.codebase.large_file"]
+[[architecture.layers]]
+name = "core"
+from = ["src/core/**"]
+forbid-import = ["src/cli"]
+"#;
+    let mut declared = Config::parse_toml(with_layer).unwrap();
+    assert!(declared.has_declared_architecture_contracts());
+    declared.enable_architecture_contract_if_declared();
+    assert!(
+        declared
+            .effective_enabled_rules()
+            .contains(ARCHITECTURE_CONTRACT_RULE)
+    );
+
+    let disabled_arch = format!(
+        "{with_layer}\n"
+    )
+    .replace(
+        "enable = [\"reforge.codebase.large_file\"]",
+        "enable = [\"reforge.codebase.large_file\"]\ndisable = [\"reforge.codebase.architecture_contract\"]",
+    );
+    let mut disabled = Config::parse_toml(&disabled_arch).unwrap();
+    disabled.enable_architecture_contract_if_declared();
+    assert!(
+        !disabled
+            .effective_enabled_rules()
+            .contains(ARCHITECTURE_CONTRACT_RULE)
+    );
+
+    let enforced_arch = format!("{with_layer}\n").replace(
+        "enable = [\"reforge.codebase.large_file\"]",
+        "enable = [\"reforge.codebase.large_file\"]\nenforce = [\"reforge.codebase.architecture_contract\"]",
+    );
+    let mut enforced = Config::parse_toml(&enforced_arch).unwrap();
+    enforced.enable_architecture_contract_if_declared();
+    assert!(
+        enforced
+            .enforced_rules()
+            .contains(ARCHITECTURE_CONTRACT_RULE)
+    );
+    assert!(!enforced.rules.enabled.contains(ARCHITECTURE_CONTRACT_RULE));
+}
+
+#[test]
+fn select_explicit_rules_clears_profile_and_enforced_handles_disabled_and_wildcards() {
+    let mut config = Config::parse_toml(
+        "version = 2\n[rules]\nprofile = \"full\"\ndisable = [\"reforge.codebase.complex_function\", \"reforge.codebase.duplicate_file\"]\nenforce = [\"reforge.codebase.large_file\"]\n",
+    )
+    .unwrap();
+    config
+        .select_explicit_rules(&["reforge.codebase.complex_function".into()])
+        .unwrap();
+    assert_eq!(config.rule_profile(), None);
+    assert!(config.enforced_rules().is_empty());
+    assert_eq!(
+        config.effective_enabled_rules(),
+        BTreeSet::from(["reforge.codebase.complex_function".to_owned()])
+    );
+    assert!(
+        !config
+            .disabled_rules()
+            .contains("reforge.codebase.complex_function")
+    );
+    assert!(
+        config
+            .disabled_rules()
+            .contains("reforge.codebase.duplicate_file")
+    );
+
+    let mut wildcard_cfg = Config::parse_toml(
+        "version = 2\n[rules]\ndisable = [\"reforge.codebase.duplicate_file\"]\n",
+    )
+    .unwrap();
+    wildcard_cfg
+        .select_explicit_rules(&["reforge.codebase.*".into()])
+        .unwrap();
+    let expected_codebase = crate::manifest::rule_registry()
+        .iter()
+        .filter(|spec| spec.analysis == ANALYSIS_CODEBASE)
+        .count();
+    assert_eq!(
+        wildcard_cfg.effective_enabled_rules().len(),
+        expected_codebase - 1
+    );
+    assert!(
+        !wildcard_cfg
+            .effective_enabled_rules()
+            .contains("reforge.codebase.duplicate_file")
+    );
+
+    assert!(
+        wildcard_cfg
+            .select_explicit_rules(&["reforge.codebase.not_a_rule".into()])
+            .is_err()
+    );
+    assert!(
+        wildcard_cfg
+            .select_explicit_rules(&["reforge.codebase.large_*".into()])
+            .is_err()
+    );
 }

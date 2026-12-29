@@ -12,6 +12,15 @@ pub enum CoverageStatus {
 }
 
 impl CoverageStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::Partial => "partial",
+            Self::Unsupported => "unsupported",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+
     pub fn is_observable(self) -> bool {
         matches!(self, Self::Observed | Self::Partial)
     }
@@ -23,6 +32,12 @@ impl CoverageStatus {
             Self::NotApplicable => 1,
             Self::Unsupported => 0,
         }
+    }
+}
+
+impl std::fmt::Display for CoverageStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -108,6 +123,24 @@ pub enum RuleActivation {
     Enforce,
     Disabled,
     Internal,
+}
+
+impl RuleActivation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Enable => "enable",
+            Self::Enforce => "enforce",
+            Self::Disabled => "disabled",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl std::fmt::Display for RuleActivation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

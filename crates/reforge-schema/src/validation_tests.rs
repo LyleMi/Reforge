@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CapabilityReceipt,
-    CoverageLimitation, CoverageStatus, EntityRef, Evidence, FlowEndpoint, FlowResolution,
-    FlowStep, FlowWitness, Issue, IssueInput, IssueKind, LanguageCoverage, Location, Measurement,
-    Producer, REPORT_SCHEMA_VERSION, Report, ReportInput, RuleActivation, RuleExecution,
-    RuleMaturity, Subject, SuppressionSummary, Target, canonical_path, content_fingerprint,
-    default_provenance,
+    CoverageLimitation, CoverageStatus, EntityRef, Evidence, Issue, IssueInput, IssueKind,
+    LanguageCoverage, Location, Measurement, Producer, REPORT_SCHEMA_VERSION, Report, ReportInput,
+    RuleActivation, RuleExecution, RuleMaturity, Subject, SuppressionSummary, Target,
+    ThresholdComparison, canonical_path, content_fingerprint, default_provenance,
 };
 
 fn observed_rule() -> RuleExecution {
@@ -100,6 +99,7 @@ fn content_fingerprint_tracks_locations_messages_and_measurements_across_line_sh
         name: "file.loc".into(),
         value: 700.0,
         threshold: Some(600.0),
+        comparison: Some(ThresholdComparison::Gt),
         unit: "lines".into(),
     });
     let mut shifted = first.clone();
@@ -126,12 +126,35 @@ fn content_fingerprint_tracks_locations_messages_and_measurements_across_line_sh
         single_issue_report(vec![location_changed]).issues[0].content_fingerprint
     );
 
-    let mut measurement_changed = first;
+    let mut measurement_changed = first.clone();
     measurement_changed.measurements[0].value = 701.0;
     assert_ne!(
         a.issues[0].content_fingerprint,
         single_issue_report(vec![measurement_changed]).issues[0].content_fingerprint
     );
+
+    let mut comparison_gte = first.clone();
+    comparison_gte.measurements[0].comparison = Some(ThresholdComparison::Gte);
+    let mut comparison_lt = first.clone();
+    comparison_lt.measurements[0].comparison = Some(ThresholdComparison::Lt);
+    let mut comparison_none = first;
+    comparison_none.measurements[0].comparison = None;
+    let fp_gt = a.issues[0].content_fingerprint.clone();
+    let fp_gte = single_issue_report(vec![comparison_gte]).issues[0]
+        .content_fingerprint
+        .clone();
+    let fp_lt = single_issue_report(vec![comparison_lt]).issues[0]
+        .content_fingerprint
+        .clone();
+    let fp_none = single_issue_report(vec![comparison_none]).issues[0]
+        .content_fingerprint
+        .clone();
+    assert_ne!(fp_gt, fp_gte);
+    assert_ne!(fp_gt, fp_lt);
+    assert_ne!(fp_gt, fp_none);
+    assert_ne!(fp_gte, fp_lt);
+    assert_ne!(fp_gte, fp_none);
+    assert_ne!(fp_lt, fp_none);
 }
 
 #[test]
@@ -148,6 +171,7 @@ fn rejects_non_finite_measurement_values_and_thresholds() {
             name: "file.loc".into(),
             value,
             threshold,
+            comparison: None,
             unit: "lines".into(),
         });
         let err = single_issue_report(vec![evidence])
@@ -159,7 +183,30 @@ fn rejects_non_finite_measurement_values_and_thresholds() {
 }
 
 #[test]
-fn validates_location_and_witness_paths() {
+fn rejects_measurement_comparison_without_threshold() {
+    for comparison in [
+        ThresholdComparison::Gt,
+        ThresholdComparison::Gte,
+        ThresholdComparison::Lt,
+    ] {
+        let mut evidence = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "large");
+        evidence.measurements.push(Measurement {
+            name: "file.loc".into(),
+            value: 700.0,
+            threshold: None,
+            comparison: Some(comparison),
+            unit: "lines".into(),
+        });
+        let err = single_issue_report(vec![evidence])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("comparison without a threshold"), "{err}");
+    }
+}
+
+#[test]
+fn validates_location_paths() {
     for bad_path in ["", "   ", "./src\\lib.rs", "src//lib.rs", "src/a/../lib.rs"] {
         let mut loc_ev = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "large");
         loc_ev.locations.push(Location {
@@ -172,54 +219,6 @@ fn validates_location_and_witness_paths() {
             .unwrap_err()
             .to_string();
         assert!(err.contains("evidence location path"), "{bad_path}: {err}");
-
-        let make_witness = |src: &str, sink: &str, step: &str| {
-            let mut ev = Evidence::new("reforge.codebase.large_file", "src/lib.rs", "flow");
-            ev.witness = Some(FlowWitness {
-                source: FlowEndpoint {
-                    path: src.into(),
-                    symbol: "a".into(),
-                    language: "rust".into(),
-                    line: Some(1),
-                },
-                sink: FlowEndpoint {
-                    path: sink.into(),
-                    symbol: "b".into(),
-                    language: "rust".into(),
-                    line: Some(2),
-                },
-                ordered_steps: vec![FlowStep {
-                    path: step.into(),
-                    symbol: "s".into(),
-                    line: Some(1),
-                    operation: "call".into(),
-                    resolution: FlowResolution::Exact,
-                }],
-                function_hops: 1,
-                module_hops: 1,
-                resolution: FlowResolution::Exact,
-            });
-            single_issue_report(vec![ev]).validate()
-        };
-
-        assert!(
-            make_witness(bad_path, "src/b.rs", "src/a.rs")
-                .unwrap_err()
-                .to_string()
-                .contains("flow witness source path")
-        );
-        assert!(
-            make_witness("src/a.rs", bad_path, "src/a.rs")
-                .unwrap_err()
-                .to_string()
-                .contains("flow witness sink path")
-        );
-        assert!(
-            make_witness("src/a.rs", "src/b.rs", bad_path)
-                .unwrap_err()
-                .to_string()
-                .contains("flow witness step path")
-        );
     }
 }
 
@@ -419,7 +418,7 @@ fn coverage_downgrade_detects_capability_and_limitation_regressions_within_parti
     let mut baseline = large_file_report();
     let cov = baseline.coverage.get_mut("codebase").unwrap();
     cov.status = CoverageStatus::Partial;
-    cov.limitations = vec![lim("unresolved_flow_edge", 2)];
+    cov.limitations = vec![lim("unresolved_dependency_edge", 2)];
     cov.languages.insert(
         "rust".into(),
         LanguageCoverage {
@@ -435,10 +434,10 @@ fn coverage_downgrade_detects_capability_and_limitation_regressions_within_parti
                     },
                 ),
                 (
-                    "field_flow".into(),
+                    "import_graph".into(),
                     CapabilityReceipt {
                         status: CoverageStatus::Partial,
-                        limitations: vec![lim("unresolved_field_flow", 1)],
+                        limitations: vec![lim("unresolved_import_edge", 1)],
                     },
                 ),
             ]),
@@ -474,7 +473,7 @@ fn coverage_downgrade_detects_capability_and_limitation_regressions_within_parti
         .get_mut("rust")
         .unwrap()
         .capabilities
-        .get_mut("field_flow")
+        .get_mut("import_graph")
         .unwrap()
         .limitations[0]
         .count = 3;

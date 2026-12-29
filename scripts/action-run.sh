@@ -7,7 +7,6 @@ set -euo pipefail
 
 ACTION_SCRIPT_DIR="$(CDPATH= cd "$(dirname "$0")" && pwd -P)"
 ANALYSIS_CODEBASE="codebase"
-ANALYSIS_DATAFLOW="dataflow"
 FLAG_REPRODUCIBLE="--reproducible"
 FLAG_ANALYSIS="--analysis"
 GIT_REV_PARSE="rev-parse"
@@ -107,8 +106,8 @@ diff_range="$(trim "${INPUT_DIFF:-}")"
 analysis_raw="$(to_lower "$(trim "${INPUT_ANALYSIS:-$ANALYSIS_CODEBASE}")")"
 [ -n "$analysis_raw" ] || analysis_raw="$ANALYSIS_CODEBASE"
 case "$analysis_raw" in
-    "$ANALYSIS_CODEBASE"|"$ANALYSIS_DATAFLOW"|both) ;;
-    *) die "Unsupported analysis '$analysis_raw' (expected 'codebase', 'dataflow', or 'both')" ;;
+    "$ANALYSIS_CODEBASE") ;;
+    *) die "Unsupported analysis '$analysis_raw' (expected 'codebase')" ;;
 esac
 
 baseline_path="$(trim "${INPUT_BASELINE:-}")"
@@ -126,7 +125,6 @@ allow_config_changes="$(parse_bool "allow-config-changes" "${INPUT_ALLOW_CONFIG_
 step_summary_enabled="$(parse_bool "step-summary" "${INPUT_STEP_SUMMARY:-true}")"
 
 sarif_file="$(trim "${INPUT_SARIF_FILE:-}")"
-html_file="$(trim "${INPUT_HTML_FILE:-}")"
 json_file_input="$(trim "${INPUT_JSON_FILE:-}")"
 json_file="$json_file_input"
 extra_args_raw="${INPUT_EXTRA_ARGS:-}"
@@ -163,9 +161,6 @@ validate_analyze_extra_args() {
     if [ -n "$sarif_file" ] && extra_args_has_flag "--sarif-output"; then
         die "Conflicting '--sarif-output' in extra-args while 'sarif-file' input is already set"
     fi
-    if [ -n "$html_file" ] && extra_args_has_flag "--html-output"; then
-        die "Conflicting '--html-output' in extra-args while 'html-file' input is already set"
-    fi
     if [ -n "$json_file_input" ] && extra_args_has_flag "--json-output"; then
         die "Conflicting '--json-output' in extra-args while 'json-file' input is already set"
     fi
@@ -192,7 +187,7 @@ validate_mode_inputs() {
     validate_extra_args_collisions
     if is_check_mode; then
         [ -z "$gate_mode" ] && [ "${#GATE_RULES_ARR[@]}" -eq 0 ] || die "'gate' and 'gate-rules' are only supported when mode is 'analyze'"
-        [ -z "$sarif_file" ] && [ -z "$html_file" ] || die "'sarif-file' and 'html-file' are only supported when mode is 'analyze'"
+        [ -z "$sarif_file" ] || die "'sarif-file' is only supported when mode is 'analyze'"
         return
     fi
     [ "${#GATE_RULES_ARR[@]}" -eq 0 ] || [ -n "$gate_mode" ] || die "'gate-rules' requires 'gate' ('new' or 'all')"
@@ -309,13 +304,10 @@ resolve_check_diff_strategy() {
 mkdir -p "$(dirname "$json_file")"
 raw_exit_code=0
 emitted_sarif=""
-emitted_html=""
 
 append_analysis_flags() {
     case "$analysis_raw" in
         "$ANALYSIS_CODEBASE") cmd_args+=("$FLAG_ANALYSIS" "$ANALYSIS_CODEBASE") ;;
-        "$ANALYSIS_DATAFLOW") cmd_args+=("$FLAG_ANALYSIS" "$ANALYSIS_DATAFLOW") ;;
-        both) cmd_args+=("$FLAG_ANALYSIS" "$ANALYSIS_CODEBASE" "$FLAG_ANALYSIS" "$ANALYSIS_DATAFLOW") ;;
     esac
 }
 
@@ -378,7 +370,6 @@ run_analyze_mode() {
     fi
 
     append_analyze_sidecar_flag "$sarif_file" "--sarif-output"
-    append_analyze_sidecar_flag "$html_file" "--html-output"
 
     [ -z "$gate_mode" ] || cmd_args+=("--gate" "$gate_mode")
     for rule_id in ${GATE_RULES_ARR[@]+"${GATE_RULES_ARR[@]}"}; do cmd_args+=("--gate-rule" "$rule_id"); done
@@ -391,7 +382,6 @@ run_analyze_mode() {
     set -e
 
     verify_analyze_sidecar "$sarif_file" "SARIF" emitted_sarif
-    verify_analyze_sidecar "$html_file" "HTML" emitted_html
 }
 
 if is_check_mode; then
@@ -419,7 +409,6 @@ if [ -s "$json_file" ]; then
     )
     ! is_enabled "$advisory" || summary_args+=("--advisory")
     [ -z "$emitted_sarif" ] || summary_args+=("--sarif-file" "$emitted_sarif")
-    [ -z "$emitted_html" ] || summary_args+=("--html-file" "$emitted_html")
 
     if "${summary_args[@]}"; then
         valid_report=1
@@ -451,7 +440,6 @@ write_github_output "exit-code" "$raw_exit_code"
 write_github_output "findings-count" "$findings_count"
 write_github_output "json-file" "$emitted_json"
 write_github_output "sarif-file" "$emitted_sarif"
-write_github_output "html-file" "$emitted_html"
 write_github_output "binary-path" "$reforge_bin"
 
 if [ "$raw_exit_code" -ne 0 ]; then

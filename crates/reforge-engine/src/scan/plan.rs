@@ -7,6 +7,7 @@ use ignore::{DirEntry, WalkBuilder};
 use crate::execution::EffectiveConfig;
 use crate::index::is_test_path;
 
+use super::file_analysis::is_supported_source;
 use super::{DEFAULT_EXCLUDED_DIRS, IgnorePaths, WorkspacePlan, ignore_policy};
 
 pub(super) fn collect_source_scan_plan(
@@ -122,10 +123,6 @@ fn count_source_file_parent(path: &Path, directory_source_files: &mut BTreeMap<P
             .entry(parent.to_path_buf())
             .or_insert(0) += 1;
     }
-}
-
-pub(super) fn is_supported_source(path: &Path) -> bool {
-    crate::lang::language_name_for_path(path).is_some()
 }
 
 fn is_hidden(entry: &DirEntry) -> bool {

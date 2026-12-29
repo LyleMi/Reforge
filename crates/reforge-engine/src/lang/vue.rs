@@ -281,7 +281,6 @@ fn find_tag_end(source: &[u8], start: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lang::adapter_for_source;
 
     #[test]
     fn extracts_vue_scripts_while_preserving_offsets_and_lines() {
@@ -318,10 +317,12 @@ mod tests {
 <script setup lang="ts">
 const identity = <T>(value: T): T => value;
 </script>"#;
+        assert_eq!(vue_script_language(source), VueScriptLanguage::TypeScript);
         let extracted = vue_script_source(Path::new("Component.vue"), source).unwrap();
-        let adapter = adapter_for_source(Path::new("Component.vue"), source).unwrap();
         let mut parser = tree_sitter::Parser::new();
-        parser.set_language(&adapter.language()).unwrap();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
         let tree = parser.parse(&extracted, None).unwrap();
 
         assert!(

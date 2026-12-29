@@ -1,4 +1,12 @@
-use super::*;
+use std::collections::BTreeMap;
+
+use tree_sitter::Node;
+
+use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::index::ParsedSourceFile;
+#[cfg(test)]
+use crate::index::{SourceFile, parse_source_files};
+use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
 
 /// Only direct lexical children are compared. Conditional definitions and
 /// decorated names are deliberately excluded: their binding semantics differ.

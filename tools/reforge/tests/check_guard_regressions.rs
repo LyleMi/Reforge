@@ -28,7 +28,7 @@ fn check_baseline_without_reforge_toml_preserves_default_check_rules() {
         String::from_utf8_lossy(&base_out.stderr)
     );
 
-    // Introduce redefined_name (in the 15 default check rules, NOT in the 4 starter rules).
+    // Introduce redefined_name (in the 12 default check rules, NOT in the 4 starter rules).
     ws.write(
         "app.py",
         "def dup():\n    return 1\n\ndef dup():\n    return 2\n",
@@ -67,7 +67,7 @@ enable = [
   "reforge.codebase.large_file",
 ]
 disable = [
-  "reforge.codebase.debt_marker",
+  "reforge.codebase.duplicate_file",
 ]
 [codebase]
 preset = "balanced"
@@ -122,7 +122,7 @@ enable = [
   "reforge.codebase.large_file",
 ]
 disable = [
-  "reforge.codebase.debt_marker",
+  "reforge.codebase.duplicate_file",
   "reforge.codebase.complex_function",
 ]
 [codebase]
@@ -422,4 +422,95 @@ reason = "intentional test suppression"
         human_stdout.contains("Suppressions active: 1"),
         "expected suppression notice in human output:\n{human_stdout}"
     );
+}
+
+#[test]
+fn check_ignore_path_appends_to_config_ignore_paths_and_emits_canonical_families() {
+    let ws = TestWorkspace::git_repo("ignore-path-append-and-families");
+    ws.write(
+        "reforge.toml",
+        r#"version = 2
+[scope]
+ignore-paths = ["vendor/**", "tests/vendor/**"]
+[rules]
+enable = ["reforge.codebase.large_file"]
+[codebase]
+churn = "off"
+[architecture.ratchets]
+forbid-new-cli-flags = true
+"#,
+    );
+    ws.write("src/app.rs", "pub fn ok() {}\n");
+    ws.write("vendor/legacy.rs", "pub fn vendor_ok() {}\n");
+    ws.write("generated/cli.rs", "pub fn gen_ok() {}\n");
+    ws.write(
+        "tests/vendor/test_v.py",
+        "def test_v():\n    assert x == 1\n",
+    );
+    ws.write(
+        "tests/generated/test_g.py",
+        "def test_g():\n    assert y == 1\n",
+    );
+    ws.write("tests/test_real.py", "def test_r():\n    assert z == 1\n");
+    ws.commit_all("baseline");
+
+    // Violations in config-ignored paths (vendor/**, tests/vendor/**) AND CLI-ignored paths
+    // (generated/**, tests/generated/**) must BOTH be skipped when passing --ignore-path.
+    ws.write(
+        "vendor/legacy.rs",
+        "pub struct V {\n    #[arg(long)]\n    pub flag: bool,\n}\n",
+    );
+    ws.write(
+        "generated/cli.rs",
+        "pub struct G {\n    #[arg(long)]\n    pub flag: bool,\n}\n",
+    );
+    ws.write(
+        "tests/vendor/test_v.py",
+        "@pytest.mark.skip\ndef test_v():\n    assert 1 == 1\n",
+    );
+    ws.write(
+        "tests/generated/test_g.py",
+        "@pytest.mark.skip\ndef test_g():\n    assert 1 == 1\n",
+    );
+
+    let (clean_out, clean_json) = ws.check_json(&[
+        "--ignore-path",
+        "generated/**",
+        "--ignore-path",
+        "tests/generated/**",
+    ]);
+    assert!(
+        clean_out.status.success(),
+        "--ignore-path must append to (not replace) reforge.toml scope.ignore-paths: {clean_json}"
+    );
+
+    // Violations in non-ignored files must fire with canonical check-local families.
+    ws.write(
+        "src/app.rs",
+        "pub struct A {\n    #[arg(long)]\n    pub added_flag: bool,\n}\n",
+    );
+    ws.write(
+        "tests/test_real.py",
+        "@pytest.mark.skip\ndef test_r():\n    assert z == 1\n",
+    );
+
+    let (fail_out, fail_json) = ws.check_json(&[
+        "--ignore-path",
+        "generated/**",
+        "--ignore-path",
+        "tests/generated/**",
+    ]);
+    assert!(!fail_out.status.success());
+    let findings = fail_json["findings"].as_array().unwrap();
+    let ratchet = findings
+        .iter()
+        .find(|f| f["rule"] == "reforge.architecture.surface_ratchet")
+        .expect("expected surface_ratchet finding on src/app.rs");
+    assert_eq!(ratchet["family"], "reforge.check.boundary_integrity");
+
+    let guard = findings
+        .iter()
+        .find(|f| f["rule"] == "reforge.anti_gaming.test_weakening")
+        .expect("expected test_weakening finding on tests/test_real.py");
+    assert_eq!(guard["family"], "reforge.check.anti_gaming");
 }

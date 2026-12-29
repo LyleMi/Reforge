@@ -160,7 +160,7 @@ write_managed_block_body() {
 <!-- reforge:start -->
 # Reforge Code Quality Guardrail
 
-Reforge prevents architectural drift, duplicated logic, and test/config gaming through deterministic Codebase and Dataflow analyses, diff-scoped structural checks, and architectural truth tables.
+Reforge prevents architectural drift, duplicated logic, and test/config gaming through deterministic Codebase analysis, diff-scoped structural checks, and architectural truth tables.
 
 Use the installed \`reforge-analyze\` skill when scanning, inspecting, or refactoring code:
 
@@ -185,7 +185,7 @@ alwaysApply: true
 <!-- reforge:start -->
 # Reforge Code Quality Guardrail
 
-Use Reforge for diff-scoped structural review, architectural maps, and repository-scale Codebase/Dataflow analysis:
+Use Reforge for diff-scoped structural review, architectural maps, and repository-scale Codebase analysis:
 
 - Run `reforge check <target>` on changed files before finishing or committing, `reforge map <target>` for architectural orientation, and `reforge analyze <target> --output json` before broad cleanup or architecture recommendations.
 - Treat advisory findings as inspection prompts, not a blind zero-issue loop. Never clear findings by line-golfing, swallowing errors, adding bare waivers, slicing code into trivial pass-through wrappers, or skipping/weakening/deleting tests.

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use crate::detectors::facts::WorkspaceFacts;
 use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::facts::WorkspaceFacts;
 use crate::model::{DetectedEvidence, RelatedLocation, Rule};
 
 pub(super) fn detect(facts: &WorkspaceFacts) -> Vec<DetectedEvidence> {
