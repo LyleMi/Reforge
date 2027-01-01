@@ -42,6 +42,23 @@ pub(crate) fn is_number_literal_kind(kind: &str) -> bool {
         || NUMBER_LITERAL_EXTRA_KINDS.contains(&kind)
 }
 
+pub(crate) const JS_TS_CALLABLE_KINDS: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "method_definition",
+    "arrow_function",
+    "function_expression",
+    "generator_function",
+];
+
+pub(crate) const ANONYMOUS_CALLABLE_KINDS: &[&str] = &[
+    "closure_expression",
+    "func_literal",
+    "lambda",
+    "lambda_expression",
+    "anonymous_method_expression",
+];
+
 pub(crate) const LOOP_NODE_KINDS: &[&str] = &[
     "for_expression",
     "while_expression",
@@ -154,6 +171,7 @@ pub(crate) const COLLECTION_NODE_KINDS: &[&str] = &[
     "literal_value",
     "array_initializer",
     "collection_expression",
+    "initializer_expression",
 ];
 
 pub(crate) const SUBSCRIPT_KINDS: &[&str] = &[
@@ -168,3 +186,12 @@ pub(crate) const CALL_EXPRESSION_KINDS: &[&str] =
     &["call_expression", "call", "invocation_expression"];
 
 pub(crate) const METHOD_CALL_KINDS: &[&str] = &["method_invocation"];
+
+pub(crate) const CSHARP_NAMESPACE_KINDS: &[&str] =
+    &["namespace_declaration", "file_scoped_namespace_declaration"];
+
+pub(crate) const CSHARP_SCOPE_KINDS: &[&str] = &[
+    "namespace_declaration",
+    "file_scoped_namespace_declaration",
+    "declaration_list",
+];

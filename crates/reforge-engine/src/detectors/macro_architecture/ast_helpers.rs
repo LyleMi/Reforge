@@ -4,8 +4,8 @@ use tree_sitter::Node;
 
 use crate::index::{ParsedSourceFile, is_test_path};
 use crate::lang::{
-    LanguageCapability, LanguageFamily, RustVisibility, is_comment_node_kind,
-    is_string_literal_kind, push_named_children, rust_visibility,
+    LanguageCapability, LanguageFamily, is_comment_node_kind, is_string_literal_kind, node_text,
+    node_trimmed_text, walk_named_tree,
 };
 
 #[derive(Clone, Copy)]
@@ -25,16 +25,15 @@ impl<'a> FileAst<'a> {
     }
 
     pub(super) fn raw_text(&self, node: Node<'_>) -> Option<&'a str> {
-        node.utf8_text(self.source.as_bytes()).ok()
+        node_text(node, self.source)
     }
 
     pub(super) fn text(&self, node: Node<'_>) -> Option<&'a str> {
-        self.raw_text(node).map(str::trim)
+        node_trimmed_text(node, self.source)
     }
 
     pub(super) fn is_rust_cfg_test(&self, node: Node<'_>) -> bool {
-        self.family == LanguageFamily::Rust
-            && self.family.spec().is_inline_test_item(node, self.source)
+        self.family.spec().is_inline_test_item(node, self.source)
     }
 
     fn rightmost_identifier(&self, node: Node<'_>) -> Option<&'a str> {
@@ -88,49 +87,29 @@ impl<'a> FileAst<'a> {
 
     pub(super) fn collect_idents(&self, node: Node<'_>) -> Vec<&'a str> {
         let mut identifiers = Vec::new();
-        let mut stack = vec![node];
-        while let Some(current) = stack.pop() {
-            let is_ident = matches!(current.kind(), "type_identifier" | "identifier");
-            if is_ident {
-                if let Some(text) = self.text(current).filter(|text| !text.is_empty()) {
+        walk_named_tree(node, |current| {
+            if matches!(current.kind(), "type_identifier" | "identifier") {
+                if let Some(text) = self.text(current) {
                     identifiers.push(text);
                 }
+                false
             } else {
-                push_named_children(current, &mut stack);
+                true
             }
-        }
+        });
         identifiers
     }
+}
 
-    pub(super) fn rust_is_private_record(&self, node: Node<'_>) -> bool {
-        !matches!(
-            rust_visibility(node, self.source),
-            Some(RustVisibility::Public | RustVisibility::Crate)
-        )
+pub(super) fn eligible_macro_rel_path(root: &Path, parsed: &ParsedSourceFile) -> Option<String> {
+    if !parsed
+        .family
+        .spec()
+        .capabilities
+        .contains(LanguageCapability::Typed)
+    {
+        return None;
     }
-}
-
-pub(super) fn rel_path(root: &Path, parsed: &ParsedSourceFile) -> String {
-    rel_path_str(root, &parsed.file.display_path)
-}
-
-pub(super) fn rel_path_str(root: &Path, raw: &str) -> String {
-    crate::pathing::relative_path(root, raw)
-}
-
-pub(super) fn is_supported_macro_file(root: &Path, parsed: &ParsedSourceFile) -> bool {
-    let rel = rel_path(root, parsed);
-    !is_test_path(Path::new(&rel))
-        && parsed
-            .family
-            .spec()
-            .capabilities
-            .contains(LanguageCapability::Typed)
-}
-
-pub(super) fn parent_dir(path: &str) -> String {
-    match path.rsplit_once('/') {
-        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
-        _ => ".".to_string(),
-    }
+    let rel = crate::pathing::relative_path(root, &parsed.file.display_path);
+    (!is_test_path(Path::new(&rel))).then_some(rel)
 }

@@ -1,18 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
-use std::path::Path;
 
 use tree_sitter::Node;
 
-use crate::index::{ParsedSourceFile, is_test_path};
+use crate::index::ParsedSourceFile;
 use crate::lang::{
     BRANCH_DECISION_KINDS, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM,
-    LanguageCapability, LanguageFamily, LanguageSpec, METHOD_DECLARATION, METHOD_DEFINITION,
-    NESTING_CONTAINER_KINDS, RustVisibility, call_arguments_node, child_by_kind,
-    collect_js_module_exports, extract_callee_text, has_modifier_token, is_call_node_kind,
-    is_comment_node_kind, rust_visibility, unwrap_argument_wrapper,
+    LanguageFamily, LanguageSpec, METHOD_DECLARATION, METHOD_DEFINITION, NESTING_CONTAINER_KINDS,
+    call_argument_nodes, callable_body_node, callable_parameters_node, collect_js_module_exports,
+    enclosing_rust_impl_trait, extract_callee_text, first_non_comment_named_child,
+    has_modifier_token, identifier_like, is_call_node_kind, node_line_span, node_trimmed_text,
+    non_comment_named_children, unwrap_argument_wrapper, walk_named_tree,
 };
-use crate::pathing::{relative_path, rust_module_subtree_prefix};
+use crate::pathing::{parent_dir, rust_module_subtree_prefix, rust_subtree_contains_file};
 
 use super::{GamingFinding, GamingKind};
 
@@ -60,20 +60,13 @@ struct FileSplitStats {
 }
 
 pub(crate) fn extract_trivial_wrappers(
-    root: &Path,
-    parsed_sources: &[&ParsedSourceFile],
+    gaming_files: &[(&str, &ParsedSourceFile)],
     package_identifier_counts: &BTreeMap<(LanguageFamily, String), BTreeMap<String, usize>>,
     file_identifier_counts: &BTreeMap<String, BTreeMap<String, usize>>,
     out: &mut Vec<GamingFinding>,
 ) {
-    for &parsed in parsed_sources {
+    for &(rel, parsed) in gaming_files {
         let spec = parsed.family.spec();
-        let rel = relative_path(root, &parsed.file.display_path);
-        if is_test_path(Path::new(&rel))
-            || !spec.capabilities.contains(LanguageCapability::AntiGaming)
-        {
-            continue;
-        }
         let source = parsed.file.source.as_ref();
         let root_node = parsed.tree.root_node();
         let (js_is_module, js_exported_names) =
@@ -82,21 +75,21 @@ pub(crate) fn extract_trivial_wrappers(
             } else {
                 (false, BTreeSet::new())
             };
-        let dir = rel.rsplit_once('/').map_or(".", |(p, _)| p).to_string();
+        let dir = parent_dir(rel).to_string();
         let ctx = WrapperScanContext {
             source,
-            path: &rel,
+            path: rel,
             family: parsed.family,
             spec,
             js_is_module,
             js_exported_names,
-            file_counts: file_identifier_counts.get(&rel),
+            file_counts: file_identifier_counts.get(rel),
             package_counts: package_identifier_counts.get(&(parsed.family, dir)),
             all_file_counts: file_identifier_counts,
         };
         let mut stats = FileSplitStats::default();
         walk_wrappers(root_node, &ctx, &mut stats, out);
-        emit_fragmented_split(&rel, &stats, out);
+        emit_fragmented_split(rel, &stats, out);
     }
 }
 
@@ -114,7 +107,7 @@ fn lookup_rust_subtree_count(
         return total;
     };
     let iter: Box<dyn Iterator<Item = (&String, &BTreeMap<String, usize>)>> = if prefix.is_empty() {
-        Box::new(all_counts.iter().filter(|(p, _)| !p.contains('/')))
+        Box::new(all_counts.iter())
     } else {
         Box::new(
             all_counts
@@ -124,7 +117,7 @@ fn lookup_rust_subtree_count(
     };
     for (path, counts) in iter {
         if path != rel
-            && path.ends_with(".rs")
+            && rust_subtree_contains_file(rel, &prefix, path)
             && let Some(&count) = counts.get(name)
         {
             total += count;
@@ -158,28 +151,27 @@ fn emit_fragmented_split(path: &str, stats: &FileSplitStats, out: &mut Vec<Gamin
 }
 
 fn walk_wrappers(
-    node: Node<'_>,
+    root: Node<'_>,
     ctx: &WrapperScanContext<'_>,
     stats: &mut FileSplitStats,
     out: &mut Vec<GamingFinding>,
 ) {
-    if ctx.spec.is_inline_test_item(node, ctx.source) {
-        return;
-    }
-    if matches!(
-        node.kind(),
-        FUNCTION_DEFINITION
-            | FUNCTION_DECLARATION
-            | FUNCTION_ITEM
-            | METHOD_DECLARATION
-            | METHOD_DEFINITION
-    ) {
-        inspect_callable_node(node, ctx, stats, out);
-    }
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        walk_wrappers(ch, ctx, stats, out);
-    }
+    walk_named_tree(root, |node| {
+        if ctx.spec.is_inline_test_item(node, ctx.source) {
+            return false;
+        }
+        if matches!(
+            node.kind(),
+            FUNCTION_DEFINITION
+                | FUNCTION_DECLARATION
+                | FUNCTION_ITEM
+                | METHOD_DECLARATION
+                | METHOD_DEFINITION
+        ) {
+            inspect_callable_node(node, ctx, stats, out);
+        }
+        true
+    });
 }
 
 fn inspect_callable_node(
@@ -192,7 +184,7 @@ fn inspect_callable_node(
         return;
     };
     let start_row = node.start_position().row;
-    let span = node.end_position().row.saturating_sub(start_row) + 1;
+    let span = node_line_span(node);
     let count = ctx.identifier_count(node, &name);
     if !is_method_callable(node, ctx.family) {
         stats.total_private += 1;
@@ -208,12 +200,6 @@ fn inspect_callable_node(
     }
 }
 
-fn callable_body_node(node: Node<'_>) -> Option<Node<'_>> {
-    node.child_by_field_name("body")
-        .or_else(|| child_by_kind(node, "function_body"))
-        .or_else(|| child_by_kind(node, "arrow_expression_clause"))
-}
-
 fn is_fragmented_micro_helper(node: Node<'_>, span: usize) -> bool {
     if span > FRAGMENTED_HELPER_MAX_LINES {
         return false;
@@ -225,13 +211,6 @@ fn is_fragmented_micro_helper(node: Node<'_>, span: usize) -> bool {
     stmts.len() == 1
         && !BRANCH_DECISION_KINDS.contains(&stmts[0].kind())
         && !NESTING_CONTAINER_KINDS.contains(&stmts[0].kind())
-}
-
-fn non_comment_named_children(node: Node<'_>) -> Vec<Node<'_>> {
-    let mut c = node.walk();
-    node.named_children(&mut c)
-        .filter(|ch| !is_comment_node_kind(ch.kind()))
-        .collect()
 }
 
 fn is_method_callable(node: Node<'_>, family: LanguageFamily) -> bool {
@@ -269,10 +248,7 @@ fn inspect_trivial_wrapper(
     if is_delegation_or_generic_specialization(call_node, ctx.source) {
         return None;
     }
-    let params = node
-        .child_by_field_name("parameters")
-        .or_else(|| child_by_kind(node, "formal_parameters"))
-        .or_else(|| child_by_kind(node, "parameter_list"))
+    let params = callable_parameters_node(node)
         .map(|p| ctx.spec.extract_parameters(p, ctx.source))
         .unwrap_or_default();
     if params.is_empty() || !call_forwards_exact_params(call_node, ctx.source, &params) {
@@ -331,51 +307,42 @@ fn is_delegation_or_generic_specialization(call_node: Node<'_>, source: &str) ->
 }
 
 fn call_forwards_exact_params(call_node: Node<'_>, source: &str, params: &[String]) -> bool {
-    let Some(args_node) = call_arguments_node(call_node) else {
+    let arg_nodes = call_argument_nodes(call_node);
+    if arg_nodes.len() != params.len() {
         return false;
-    };
-    let mut c = args_node.walk();
-    let args: Option<Vec<String>> = args_node
-        .named_children(&mut c)
-        .filter(|ch| !is_comment_node_kind(ch.kind()))
-        .map(|ch| extract_simple_forwarded_arg(ch, source))
-        .collect();
-    args.is_some_and(|args| args == params)
+    }
+    arg_nodes
+        .into_iter()
+        .zip(params)
+        .all(|(arg, param)| extract_simple_forwarded_arg(arg, source).as_deref() == Some(param))
 }
 
 fn extract_simple_forwarded_arg(node: Node<'_>, source: &str) -> Option<String> {
     let mut inner = unwrap_argument_wrapper(node);
     if inner.kind() == "reference_expression" {
-        let value = inner.child_by_field_name("value").or_else(|| {
-            let mut c = inner.walk();
-            inner
-                .named_children(&mut c)
-                .find(|ch| !is_comment_node_kind(ch.kind()))
-        })?;
+        let value = inner
+            .child_by_field_name("value")
+            .or_else(|| first_non_comment_named_child(inner))?;
         inner = unwrap_argument_wrapper(value);
     }
-    let text = inner.utf8_text(source.as_bytes()).ok()?.trim();
+    let text = node_trimmed_text(inner, source)?;
     let stripped = text
         .strip_prefix("&mut ")
         .or_else(|| text.strip_prefix('&'))
         .unwrap_or(text)
         .trim();
-    (!stripped.is_empty()
-        && stripped
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
-    .then(|| stripped.to_string())
+    identifier_like(stripped).then(|| stripped.to_string())
 }
 
 fn extract_private_helper_name(node: Node<'_>, ctx: &WrapperScanContext<'_>) -> Option<String> {
-    if is_exempt_callable(node, ctx.family, ctx.source) {
+    if node
+        .parent()
+        .is_some_and(|p| matches!(p.kind(), "decorated_definition" | "export_statement"))
+        || enclosing_rust_impl_trait(node).is_some()
+    {
         return None;
     }
-    let name = node
-        .child_by_field_name("name")?
-        .utf8_text(ctx.source.as_bytes())
-        .ok()?
-        .trim();
+    let name = node_trimmed_text(node.child_by_field_name("name")?, ctx.source)?;
     if name.starts_with("__") {
         return None;
     }
@@ -387,38 +354,4 @@ fn extract_private_helper_name(node: Node<'_>, ctx: &WrapperScanContext<'_>) -> 
         ctx.family.is_private_callable(node, name, ctx.source)
     };
     is_private.then(|| name.to_string())
-}
-
-fn is_exempt_callable(node: Node<'_>, family: LanguageFamily, source: &str) -> bool {
-    if node
-        .parent()
-        .is_some_and(|p| matches!(p.kind(), "decorated_definition" | "export_statement"))
-        || is_inside_rust_trait_impl(node)
-    {
-        return true;
-    }
-    if family == LanguageFamily::Rust {
-        return !matches!(
-            rust_visibility(node, source),
-            None | Some(RustVisibility::SelfOnly)
-        );
-    }
-    let Ok(text) = node.utf8_text(source.as_bytes()) else {
-        return true;
-    };
-    let trimmed = text.trim();
-    trimmed.starts_with("public ")
-        || trimmed.starts_with("export ")
-        || (family == LanguageFamily::Python && trimmed.starts_with('@'))
-}
-
-fn is_inside_rust_trait_impl(node: Node<'_>) -> bool {
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if p.kind() == "impl_item" && p.child_by_field_name("trait").is_some() {
-            return true;
-        }
-        cur = p.parent();
-    }
-    false
 }

@@ -1,12 +1,10 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use anyhow::Result;
-use reforge_engine::api::Config;
 use reforge_schema::Report;
 
-use super::git_diff::DiffScope;
-use super::hints::{CheckFinding, LocalFinding};
+use super::CheckEvalContext;
+use super::output::{CheckFinding, LocalFinding, LocalTarget};
 use super::rules::{
     ANTI_GAMING_FAMILY, ANTI_GAMING_RULE, CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE,
     TEST_WEAKENING_RULE, local_rule_selected,
@@ -15,31 +13,28 @@ use super::rules::{
 mod config_tampering;
 mod test_weakening;
 
-pub(super) struct GuardContext<'a> {
-    pub(super) root: &'a Path,
-    pub(super) config_path: Option<&'a Path>,
-    pub(super) config: &'a Config,
-    pub(super) scope: &'a DiffScope,
-    pub(super) selected_rules: &'a [String],
-    pub(super) allow_config_changes: bool,
+fn maybe_evaluate_config_tampering(
+    ctx: &CheckEvalContext<'_>,
+    out: &mut Vec<CheckFinding>,
+) -> Result<()> {
+    if !ctx.allow_config_changes && guard_selected(ctx.selected_rules, CONFIG_TAMPERING_RULE) {
+        config_tampering::evaluate_config_tampering(ctx, out)?;
+    }
+    Ok(())
 }
 
-pub(super) fn evaluate_diff_guards(ctx: &GuardContext<'_>) -> Result<Vec<CheckFinding>> {
+pub(super) fn evaluate_diff_guards(ctx: &CheckEvalContext<'_>) -> Result<Vec<CheckFinding>> {
     let mut findings = Vec::new();
-    if !ctx.allow_config_changes && guard_selected(ctx.selected_rules, CONFIG_TAMPERING_RULE) {
-        config_tampering::evaluate_config_tampering(ctx, &mut findings)?;
-    }
+    maybe_evaluate_config_tampering(ctx, &mut findings)?;
     if guard_selected(ctx.selected_rules, TEST_WEAKENING_RULE) {
         test_weakening::evaluate_test_weakening(ctx, &mut findings)?;
     }
     Ok(findings)
 }
 
-pub(super) fn evaluate_config_guard_only(ctx: &GuardContext<'_>) -> Result<Vec<CheckFinding>> {
+pub(super) fn evaluate_config_guard_only(ctx: &CheckEvalContext<'_>) -> Result<Vec<CheckFinding>> {
     let mut findings = Vec::new();
-    if !ctx.allow_config_changes && guard_selected(ctx.selected_rules, CONFIG_TAMPERING_RULE) {
-        config_tampering::evaluate_config_tampering(ctx, &mut findings)?;
-    }
+    maybe_evaluate_config_tampering(ctx, &mut findings)?;
     Ok(findings)
 }
 
@@ -132,21 +127,16 @@ fn repo_guard_finding(
     message: String,
     action: &str,
 ) -> CheckFinding {
-    let mut finding = CheckFinding::local(LocalFinding {
+    CheckFinding::local(LocalFinding {
         prefix: "guard",
         rule,
         family: ANTI_GAMING_FAMILY,
         title_prefix: "Anti-gaming guard",
         kind,
-        path: None,
-        line: None,
+        target: scope_id.map_or(LocalTarget::Repo, LocalTarget::Scope),
         message,
         action,
-    });
-    if let Some(scope_id) = scope_id {
-        finding.issue_id = format!("guard:{kind}:{scope_id}");
-    }
-    finding
+    })
 }
 
 pub(super) fn guard_finding(
@@ -163,8 +153,7 @@ pub(super) fn guard_finding(
         family: ANTI_GAMING_FAMILY,
         title_prefix: "Anti-gaming guard",
         kind,
-        path: Some(path),
-        line: Some(line),
+        target: LocalTarget::File { path, line },
         message,
         action,
     })

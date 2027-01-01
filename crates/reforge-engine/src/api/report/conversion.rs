@@ -1,28 +1,21 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use reforge_schema::{Evidence, Issue, Location, Measurement, Subject};
 
-use crate::api::config::{Config, owner_selected};
-use crate::model::{DetectedEvidence, IssueFamily, Rule, RunResult};
-
-use super::coverage::language_for_path;
+use crate::config::Config;
+use crate::evidence_analysis::next_ordinal;
+use crate::lang::language_name_for_path;
+use crate::model::{DetectedEvidence, IssueFamily, RunResult};
 
 pub(super) fn selected_detections<'a>(
     run: &'a RunResult,
     config: &Config,
 ) -> Vec<&'a DetectedEvidence> {
-    let mut selected: Vec<_> = run
-        .detected_evidence
+    run.detected_evidence
         .iter()
-        .filter(|det| {
-            owner_selected(&config.enabled, det.kind) && {
-                let rule = crate::manifest::rule_spec(det.kind);
-                config.rule_enabled(&rule.rule, rule.default_enabled)
-            }
-        })
-        .collect();
-    sort_detections_in_place(&mut selected);
-    selected
+        .filter(|det| config.is_rule_selected(det.kind))
+        .collect()
 }
 
 pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config) -> Vec<Issue> {
@@ -40,23 +33,20 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
     >::new();
 
     for detection in ordered {
-        let (rule, family, issue_family) = rule_definition(detection.kind);
+        let spec = crate::manifest::rule_spec(detection.kind);
+        let rule = detection.kind.rule_id();
+        let family = spec.family.qualified(spec.analysis);
         let subject_anchor = detection.semantic_anchor.as_str();
         let evidence_anchor = next_unique_anchor(rule, subject_anchor, &mut seen_rule_anchors);
         let subject = candidate_subject(detection, subject_anchor).canonicalized();
-        let kind = if config.rule_enforced(rule) {
+        let kind = if config.rule_enforced(detection.kind) {
             reforge_schema::IssueKind::Policy
         } else {
             reforge_schema::IssueKind::Advisory
         };
-        let entry = grouped.entry((family, subject)).or_insert_with(|| {
-            (
-                kind,
-                crate::manifest::analysis_name(detection.kind).into(),
-                issue_family,
-                Vec::new(),
-            )
-        });
+        let entry = grouped
+            .entry((family, subject))
+            .or_insert_with(|| (kind, spec.analysis.to_owned(), spec.family, Vec::new()));
         if kind == reforge_schema::IssueKind::Policy {
             entry.0 = reforge_schema::IssueKind::Policy;
         }
@@ -99,9 +89,8 @@ fn next_unique_anchor<'a>(
     base: &'a str,
     seen: &mut BTreeMap<(&'static str, &'a str), usize>,
 ) -> String {
-    let count = seen.entry((rule, base)).or_insert(0);
-    *count += 1;
-    if *count == 1 {
+    let count = next_ordinal(seen, (rule, base));
+    if count == 1 {
         base.to_string()
     } else {
         format!("{base}~{count}")
@@ -111,11 +100,6 @@ fn next_unique_anchor<'a>(
 fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
     use crate::model::DetectedSubject as DS;
     match &detection.subject {
-        DS::Repository => Subject::Repository,
-        DS::Directory if is_repository_root(&detection.path) => Subject::Repository,
-        DS::Directory => Subject::Directory {
-            entity: reforge_schema::EntityRef::new(anchor, detection.path.clone(), None),
-        },
         DS::File => Subject::File {
             entity: reforge_schema::EntityRef::new(anchor, detection.path.clone(), None),
         },
@@ -123,7 +107,7 @@ fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
             entity: reforge_schema::EntityRef::new(
                 anchor,
                 detection.path.clone(),
-                Some(name.clone()).filter(|v| !v.trim().is_empty()),
+                Some(name.clone()),
             ),
         },
         DS::Group => {
@@ -136,7 +120,7 @@ fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
                     let key = loc.entity_key.clone().unwrap_or_else(|| {
                         format!(
                             "{}:{}:{}",
-                            language_for_path(&canonical).unwrap_or("unknown"),
+                            language_name_for_path(Path::new(&canonical)).unwrap_or("unknown"),
                             canonical,
                             cleaned.as_deref().unwrap_or("member")
                         )
@@ -154,13 +138,6 @@ fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
             Subject::Group { members }
         }
     }
-}
-
-fn is_repository_root(path: &str) -> bool {
-    !path.is_empty()
-        && std::path::Path::new(path)
-            .components()
-            .all(|c| matches!(c, std::path::Component::CurDir))
 }
 
 fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
@@ -212,22 +189,13 @@ fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
     evidence
 }
 
-fn rule_definition(kind: Rule) -> (&'static str, String, IssueFamily) {
-    let meta = crate::manifest::rule_spec(kind);
-    (
-        kind.rule_id(),
-        meta.family.qualified(&meta.analysis),
-        meta.family,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use reforge_schema::ThresholdComparison;
 
     use super::*;
     use crate::evidence_analysis::DetectedEvidenceInput;
-    use crate::model::{DetectedMeasurement, MetricId, RelatedLocation};
+    use crate::model::{DetectedMeasurement, MetricId, RelatedLocation, Rule};
 
     fn rel_loc(path: &str, line: usize, name: &str) -> RelatedLocation {
         RelatedLocation {

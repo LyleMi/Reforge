@@ -6,4 +6,3 @@ pub(crate) mod macro_architecture;
 pub(crate) mod structure;
 
 pub(crate) use dependency_graph::scan_parsed_dependency_graph_report;
-pub(crate) use structure::{StructureOptions, collect_raw_structure_metrics};

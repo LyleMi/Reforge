@@ -1,10 +1,12 @@
 use std::path::Path;
 
 use anyhow::Result;
-use tree_sitter::Node;
 
-use crate::index::{ParsedSourceFile, SourceFile, is_test_path, parse_source_file};
-use crate::lang::{LanguageSpec, language_name_for_path, spec_for_path};
+use crate::detectors::structure::collect_file_outline;
+use crate::index::{
+    ParsedSourceFile, SourceFile, is_test_path, parse_source_file_preserving_partial,
+};
+use crate::lang::language_name_for_path;
 use crate::model::{
     FileRawMetric, FunctionRawMetric, ParseFailure, ParseFailureReason, SourceFailure,
     TypeRawMetric,
@@ -18,6 +20,7 @@ pub(super) struct AnalyzedFileOutcome {
     pub(super) types: Vec<TypeRawMetric>,
     pub(super) source_file: SourceFile,
     pub(super) parsed: Option<ParsedSourceFile>,
+    pub(super) partial_parsed: Option<ParsedSourceFile>,
     pub(super) parse_failure: Option<ParseFailure>,
 }
 
@@ -31,30 +34,29 @@ pub(super) fn is_supported_source(path: &Path) -> bool {
     language_name_for_path(path).is_some()
 }
 
-pub(super) fn is_parseable_source(path: &Path) -> bool {
-    spec_for_path(path).is_some()
-}
-
 pub(super) fn analyze_loaded_source_file(
     source_file: SourceFile,
     execution: ExecutionPlan,
 ) -> Result<ScannedFileOutcome> {
     let is_test = is_test_path(Path::new(&source_file.display_path));
 
-    let (parsed, parse_failure) = if execution.should_parse_path(&source_file.path) {
-        let parsed = parse_source_file(source_file.clone())?;
-        let failure = (parsed.is_none() && spec_for_path(&source_file.path).is_some()).then(|| {
-            ParseFailure {
-                path: source_file.display_path.clone(),
-                language: language_name_for_path(&source_file.path)
-                    .unwrap_or("unknown")
-                    .to_owned(),
-                reason: ParseFailureReason::SyntaxError,
+    let (parsed, partial_parsed, parse_failure) = if execution.should_parse_path(&source_file.path)
+    {
+        let language = language_name_for_path(&source_file.path);
+        let outcome = parse_source_file_preserving_partial(source_file.clone())?;
+        match (outcome.parsed, outcome.has_syntax_error) {
+            (Some(clean), false) => (Some(clean), None, None),
+            (partial, _) => {
+                let failure = language.map(|lang| ParseFailure {
+                    path: source_file.display_path.clone(),
+                    language: lang.to_owned(),
+                    reason: ParseFailureReason::SyntaxError,
+                });
+                (None, partial, failure)
             }
-        });
-        (parsed, failure)
+        }
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let file_metric = FileRawMetric {
@@ -65,11 +67,19 @@ pub(super) fn analyze_loaded_source_file(
         is_test,
     };
 
-    // Always extract function/type outline identically regardless of `--metrics-output`.
-    let (functions, types) = parsed.as_ref().map_or_else(
-        || (Vec::new(), Vec::new()),
-        |parsed| extract_lightweight_outline(parsed, is_test, execution.codebase),
-    );
+    // When `collect_raw_metrics` is enabled or the `structure` stage will run,
+    // the structure stage collects function/type metrics in the same single AST walk
+    // so we skip the separate outline walk here.
+    let deferred_to_structure =
+        execution.collect_raw_metrics || execution.wants_any(crate::detectors::structure::RULES);
+    let (functions, types) = if deferred_to_structure {
+        (Vec::new(), Vec::new())
+    } else {
+        parsed.as_ref().map_or_else(
+            || (Vec::new(), Vec::new()),
+            |parsed| collect_file_outline(parsed, is_test, execution.codebase),
+        )
+    };
 
     Ok(ScannedFileOutcome::Analyzed(Box::new(
         AnalyzedFileOutcome {
@@ -78,76 +88,10 @@ pub(super) fn analyze_loaded_source_file(
             types,
             source_file,
             parsed,
+            partial_parsed,
             parse_failure,
         },
     )))
-}
-
-fn extract_lightweight_outline(
-    parsed: &ParsedSourceFile,
-    is_test: bool,
-    include_types: bool,
-) -> (Vec<FunctionRawMetric>, Vec<TypeRawMetric>) {
-    let mut collector = OutlineCollector {
-        spec: parsed.family.spec(),
-        path: &parsed.file.display_path,
-        source: &parsed.file.source,
-        is_test,
-        include_types,
-        functions: Vec::new(),
-        types: Vec::new(),
-    };
-    collector.visit(parsed.tree.root_node(), false);
-    (collector.functions, collector.types)
-}
-
-struct OutlineCollector<'a> {
-    spec: &'static LanguageSpec,
-    path: &'a str,
-    source: &'a str,
-    is_test: bool,
-    include_types: bool,
-    functions: Vec<FunctionRawMetric>,
-    types: Vec<TypeRawMetric>,
-}
-
-impl OutlineCollector<'_> {
-    fn visit(&mut self, node: Node<'_>, in_inline_test: bool) {
-        let in_inline_test = in_inline_test || self.spec.is_inline_test_item(node, self.source);
-        let is_test = self.is_test || in_inline_test;
-        if let Some(callable) = self.spec.extract_callable(node, self.source) {
-            let start = node.start_position().row;
-            let end = node.end_position().row;
-            self.functions.push(FunctionRawMetric {
-                path: self.path.to_string(),
-                name: callable.name.unwrap_or_else(|| "<anonymous>".into()),
-                line: start + 1,
-                loc: end.saturating_sub(start) + 1,
-                complexity: 0,
-                nesting_depth: 0,
-                parameter_count: 0,
-                is_test,
-            });
-        }
-        if self.include_types
-            && let Some(name) = self.spec.extract_type_name(node, self.source)
-        {
-            let start = node.start_position().row;
-            let end = node.end_position().row;
-            self.types.push(TypeRawMetric {
-                path: self.path.to_string(),
-                name,
-                line: start + 1,
-                loc: end.saturating_sub(start) + 1,
-                member_count: 0,
-                is_test,
-            });
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.visit(child, in_inline_test);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -181,7 +125,7 @@ mod tests {
     #[test]
     fn tags_inline_rust_test_items_as_is_test_while_preserving_production_symbols() {
         let mut selected = [false; Rule::ALL.len()];
-        selected[Rule::LongFunction as usize] = true;
+        selected[Rule::DependencyCycle as usize] = true;
         let plan = ExecutionPlan {
             codebase: true,
             collect_raw_metrics: false,
@@ -212,7 +156,7 @@ mod tests {
 }
 "#,
         );
-        let outcome = analyze_loaded_source_file(source, plan).unwrap();
+        let outcome = analyze_loaded_source_file(source.clone(), plan).unwrap();
         let ScannedFileOutcome::Analyzed(analyzed) = outcome else {
             panic!("expected analyzed outcome");
         };
@@ -242,5 +186,23 @@ mod tests {
             type_flags,
             vec![("ProdStruct", false), ("TestHelperStruct", true)]
         );
+
+        // When a structure rule is selected, outline collection is deferred to the structure stage.
+        let mut structure_selected = [false; Rule::ALL.len()];
+        structure_selected[Rule::LongFunction as usize] = true;
+        let deferred = analyze_loaded_source_file(
+            source,
+            ExecutionPlan {
+                codebase: true,
+                collect_raw_metrics: false,
+                selected_rules: structure_selected,
+            },
+        )
+        .unwrap();
+        let ScannedFileOutcome::Analyzed(deferred) = deferred else {
+            panic!("expected analyzed outcome");
+        };
+        assert!(deferred.parsed.is_some());
+        assert!(deferred.functions.is_empty() && deferred.types.is_empty());
     }
 }

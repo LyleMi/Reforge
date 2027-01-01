@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use reforge_schema::{
     AnalysisCoverage, CoverageLimitation, CoverageStatus, LanguageCoverage, SuppressionSummary,
 };
 
-use crate::api::config::{Analysis, Config, owner_selected};
-use crate::model::{Rule, RunResult};
+use crate::config::{Analysis, Config};
+use crate::lang::language_name_for_path;
+use crate::model::{RunResult, parse_failure_limitation, source_read_failure_limitation};
 
 pub(super) fn analysis_coverage(
     run: &RunResult,
@@ -18,169 +19,96 @@ pub(super) fn analysis_coverage(
         .map(|analysis| {
             (
                 analysis.as_str().into(),
-                configured_analysis_coverage(run, config, *analysis),
+                configured_analysis_coverage(run, *analysis),
             )
         })
         .collect()
 }
 
-fn configured_analysis_coverage(
-    run: &RunResult,
-    config: &Config,
-    analysis: Analysis,
-) -> AnalysisCoverage {
-    let mut coverage =
-        analysis_coverage_entry(run, &config.enabled, analysis, language_coverage(run));
-    for spec in crate::manifest::rule_registry()
+fn configured_analysis_coverage(run: &RunResult, analysis: Analysis) -> AnalysisCoverage {
+    let limitations = match analysis {
+        Analysis::Codebase => codebase_limitations(run),
+    };
+    let rules = run
+        .rule_execution
         .iter()
-        .filter(|spec| spec.analysis == analysis.as_str())
-    {
-        if let Some(execution) = coverage.rules.get_mut(&spec.rule) {
-            execution.maturity = spec.maturity;
-            execution.enabled_source = rule_activation(spec, config);
-        }
-    }
-    let is_degraded = |s| matches!(s, CoverageStatus::Partial | CoverageStatus::Unsupported);
-    let degraded_lang = coverage
-        .languages
-        .values()
-        .any(|l| is_degraded(l.status) || l.capabilities.values().any(|c| is_degraded(c.status)));
-    let degraded_rule = coverage.rules.values().any(|r| {
-        r.enabled_source != reforge_schema::RuleActivation::Disabled && is_degraded(r.status)
-    });
-    if !coverage.limitations.is_empty() || degraded_lang || degraded_rule {
+        .filter(|(kind, _)| crate::manifest::analysis_name(**kind) == analysis.as_str())
+        .map(|(kind, exec)| (kind.rule_id().to_owned(), exec.clone()))
+        .collect();
+    let mut coverage = AnalysisCoverage {
+        status: CoverageStatus::Observed,
+        scanned_files: run.stats.source_files_analyzed,
+        languages: language_coverage(run),
+        rules,
+        limitations,
+    };
+    if !coverage.limitations.is_empty() || coverage.has_degraded_child_status() {
         coverage.status = CoverageStatus::Partial;
     }
     coverage
 }
 
-fn rule_activation(
-    spec: &crate::model::RuleSpec,
-    config: &Config,
-) -> reforge_schema::RuleActivation {
-    if config.rule_enforced(&spec.rule) {
-        reforge_schema::RuleActivation::Enforce
-    } else if config.rules.disabled.contains(&spec.rule) {
-        reforge_schema::RuleActivation::Disabled
-    } else if config.rules.enabled.contains(&spec.rule) {
-        reforge_schema::RuleActivation::Enable
-    } else if config.rule_enabled(&spec.rule, spec.default_enabled) {
-        reforge_schema::RuleActivation::Default
-    } else {
-        reforge_schema::RuleActivation::Disabled
-    }
-}
-
-fn analysis_coverage_entry(
-    run: &RunResult,
-    analyses: &BTreeSet<Analysis>,
-    analysis: Analysis,
-    languages: BTreeMap<String, LanguageCoverage>,
-) -> AnalysisCoverage {
-    let limitations = match analysis {
-        Analysis::Codebase => codebase_limitations(run),
-    };
-    let status = if limitations.is_empty() {
-        CoverageStatus::Observed
-    } else {
-        CoverageStatus::Partial
-    };
-    let rules = run
-        .rule_execution
-        .iter()
-        .filter(|(kind, _)| {
-            owner_selected(analyses, **kind)
-                && crate::manifest::analysis_name(**kind) == analysis.as_str()
-        })
-        .map(|(kind, exec)| (kind.rule_id().to_owned(), exec.clone()))
-        .collect();
-    AnalysisCoverage {
-        status,
-        scanned_files: run.stats.source_files_analyzed,
-        languages,
-        rules,
-        limitations,
-    }
-}
-
 fn language_coverage(run: &RunResult) -> BTreeMap<String, LanguageCoverage> {
     let mut languages = BTreeMap::<String, LanguageCoverage>::new();
+    let mut parse_failure_counts = BTreeMap::<&str, usize>::new();
+    let mut source_failure_counts = BTreeMap::<&str, usize>::new();
+
     for file in &run.raw_metrics.files {
-        if let Some(lang) = language_for_path(&file.path) {
+        if let Some(lang) = language_name_for_path(Path::new(&file.path)) {
             languages.entry(lang.into()).or_default().files += 1;
         }
     }
     for failure in &run.source_failures {
-        if let Some(lang) = language_for_path(&failure.path) {
+        if let Some(lang) = language_name_for_path(Path::new(&failure.path)) {
             languages.entry(lang.into()).or_default();
+            *source_failure_counts.entry(lang).or_insert(0) += 1;
         }
     }
     for failure in &run.parse_failures {
         if !failure.language.trim().is_empty() {
             languages.entry(failure.language.clone()).or_default();
+            *parse_failure_counts
+                .entry(failure.language.as_str())
+                .or_insert(0) += 1;
         }
     }
     for function in &run.raw_metrics.functions {
-        if let Some(lang) = language_for_path(&function.path) {
+        if let Some(lang) = language_name_for_path(Path::new(&function.path)) {
             languages.entry(lang.into()).or_default().functions += 1;
         }
     }
     for (language, coverage) in &mut languages {
-        let parse_failures = run
-            .parse_failures
-            .iter()
-            .filter(|f| f.language == *language)
-            .count();
-        if parse_failures > 0 {
+        if let Some(&count) = parse_failure_counts.get(language.as_str()) {
             coverage.status = CoverageStatus::Partial;
-            coverage.limitations.push(parse_failure(parse_failures));
+            coverage.limitations.push(parse_failure_limitation(count));
         }
-        let source_lims = crate::model::source_failure_limitations(
-            run.source_failures
-                .iter()
-                .filter(|f| language_for_path(&f.path) == Some(language.as_str())),
-        );
-        if !source_lims.is_empty() {
+        if let Some(&count) = source_failure_counts.get(language.as_str()) {
             coverage.status = CoverageStatus::Partial;
-            coverage.limitations.extend(source_lims);
+            coverage
+                .limitations
+                .push(source_read_failure_limitation(count));
         }
     }
     languages
 }
 
-fn parse_failure(count: usize) -> CoverageLimitation {
-    CoverageLimitation {
-        code: "parse_failure".into(),
-        count,
-        message: "source files could not be parsed".into(),
-    }
-}
-
-pub(super) fn language_for_path(path: &str) -> Option<&'static str> {
-    crate::lang::language_name_for_path(Path::new(path))
-}
-
 fn codebase_limitations(run: &RunResult) -> Vec<CoverageLimitation> {
-    let mut limitations = crate::model::source_failure_limitations(run.source_failures.iter());
+    let mut limitations = Vec::new();
+    if !run.source_failures.is_empty() {
+        limitations.push(source_read_failure_limitation(run.source_failures.len()));
+    }
     if !run.parse_failures.is_empty() {
-        limitations.push(parse_failure(run.parse_failures.len()));
+        limitations.push(parse_failure_limitation(run.parse_failures.len()));
     }
     limitations
 }
 
-fn rule_selected(config: &Config, kind: Rule) -> bool {
-    owner_selected(&config.enabled, kind) && {
-        let spec = crate::manifest::rule_spec(kind);
-        config.rule_enabled(&spec.rule, spec.default_enabled)
-    }
-}
-
-pub(super) fn unused_config_suppressions(run: &RunResult, config: &Config) -> Vec<String> {
+fn unused_config_suppressions(run: &RunResult, config: &Config) -> Vec<String> {
     let mut unused: Vec<_> = run
         .suppression_summary
         .unused_config_suppressions
         .iter()
-        .filter(|e| e.rule.is_none_or(|k| rule_selected(config, k)))
+        .filter(|e| config.is_rule_selected(e.rule))
         .map(|e| e.label.clone())
         .collect();
     unused.sort();
@@ -193,7 +121,7 @@ pub(super) fn suppression_summary(run: &RunResult, config: &Config) -> Suppressi
         .suppression_summary
         .suppressed_by_kind
         .iter()
-        .filter(|(k, _)| rule_selected(config, **k))
+        .filter(|(k, _)| config.is_rule_selected(**k))
         .map(|(k, count)| (k.rule_id().to_owned(), *count))
         .collect();
     SuppressionSummary {
@@ -208,39 +136,20 @@ mod tests {
     use reforge_schema::RuleExecution;
 
     use super::*;
-    use crate::model::{ParseFailure, ParseFailureReason, UnusedConfigSuppression};
-
-    fn empty_run() -> RunResult {
-        RunResult {
-            ignore_policy_digest: String::new(),
-            source_revision: None,
-            summary: crate::model::RunSummary {
-                scanned_files: 0,
-                detected_evidence_count: 0,
-                duration_ms: 0,
-            },
-            stats: Default::default(),
-            raw_metrics: Default::default(),
-            suppression_summary: Default::default(),
-            parse_failures: Vec::new(),
-            source_failures: Vec::new(),
-            rule_execution: BTreeMap::new(),
-            detected_evidence: Vec::new(),
-        }
-    }
+    use crate::model::{ParseFailure, ParseFailureReason, Rule, UnusedConfigSuppression};
 
     #[test]
     fn coverage_filters_suppressions_seeds_failed_languages_and_propagates_partial_rules() {
-        let mut run = empty_run();
+        let mut run = RunResult::default();
         run.suppression_summary.suppressed_by_kind =
             BTreeMap::from([(Rule::LargeFile, 2), (Rule::LongFunction, 3)]);
         run.suppression_summary.unused_config_suppressions = vec![
             UnusedConfigSuppression {
-                rule: Some(Rule::LargeFile),
+                rule: Rule::LargeFile,
                 label: "reforge.codebase.large_file @ src/stale.rs".into(),
             },
             UnusedConfigSuppression {
-                rule: Some(Rule::LongFunction),
+                rule: Rule::LongFunction,
                 label: "reforge.codebase.long_function @ src/disabled.rs".into(),
             },
         ];
@@ -282,20 +191,20 @@ mod tests {
         );
 
         run.parse_failures.clear();
-        let dep_en = Config::parse_toml(
-            "version = 2\n[rules]\nenable = [\"reforge.codebase.dependency_cycle\"]\n",
-        )
-        .unwrap();
-        let dep_dis = Config::parse_toml(
-            "version = 2\n[rules]\ndisable = [\"reforge.codebase.dependency_cycle\"]\n",
-        )
-        .unwrap();
+        run.rule_execution
+            .get_mut(&Rule::DependencyCycle)
+            .unwrap()
+            .enabled_source = reforge_schema::RuleActivation::Enable;
         assert_eq!(
-            configured_analysis_coverage(&run, &dep_en, Analysis::Codebase).status,
+            configured_analysis_coverage(&run, Analysis::Codebase).status,
             CoverageStatus::Partial
         );
+        run.rule_execution
+            .get_mut(&Rule::DependencyCycle)
+            .unwrap()
+            .enabled_source = reforge_schema::RuleActivation::Disabled;
         assert_eq!(
-            configured_analysis_coverage(&run, &dep_dis, Analysis::Codebase).status,
+            configured_analysis_coverage(&run, Analysis::Codebase).status,
             CoverageStatus::Observed
         );
 
@@ -303,14 +212,12 @@ mod tests {
         explicit
             .select_explicit_rules(&["reforge.codebase.long_function".into()])
             .unwrap();
-        let mut spec = crate::manifest::rule_spec(Rule::LargeFile).clone();
-        spec.default_enabled = true;
         assert_eq!(
-            rule_activation(&spec, &explicit),
+            explicit.rules.activation(Rule::LargeFile, true),
             reforge_schema::RuleActivation::Disabled
         );
         assert_eq!(
-            rule_activation(&spec, &Config::defaults()),
+            Config::defaults().rules.activation(Rule::LargeFile, true),
             reforge_schema::RuleActivation::Default
         );
     }

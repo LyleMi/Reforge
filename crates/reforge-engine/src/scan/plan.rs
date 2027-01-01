@@ -2,18 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use ignore::gitignore::Gitignore;
-use ignore::{DirEntry, Match, WalkBuilder};
+use ignore::{DirEntry, WalkBuilder};
 
 use crate::execution::EffectiveConfig;
 use crate::index::{is_test_dir_path, is_test_path};
 use crate::model::{SourceFailure, SourceFailureReason};
-use crate::pathing::{display_path, normalize_lookup_path, relative_path, strip_root_prefix};
+use crate::pathing::{
+    dir_of_path, display_path, normalize_lookup_path, relative_or_original, relative_path,
+    strip_root_prefix,
+};
 
 use super::file_analysis::is_supported_source;
+use super::ignore_policy::OverrideIgnoreCache;
 use super::{
-    DEFAULT_EXCLUDED_DIRS, IgnorePaths, SourceOverrides, WorkspacePlan, ignore_policy,
-    override_lookup_key,
+    IgnorePaths, SourceOverrides, WorkspacePlan, has_excluded_relative_segment, ignore_policy,
+    is_excluded_path_segment, override_lookup_key,
 };
 
 pub(super) fn collect_source_scan_plan(
@@ -23,11 +26,7 @@ pub(super) fn collect_source_scan_plan(
 ) -> Result<WorkspacePlan> {
     let policy = ignore_policy::IgnorePolicy::for_root(root, !args.filters.no_gitignore)?;
     let ignores = IgnorePaths::new(&args.filters.ignore_paths)?;
-    let ignore_root = if root.is_file() {
-        root.parent().unwrap_or(root)
-    } else {
-        root
-    };
+    let ignore_root = dir_of_path(root);
     let collector = PlanCollector {
         root,
         ignore_root,
@@ -55,10 +54,7 @@ struct PlanCollector<'a> {
 impl PlanCollector<'_> {
     fn collect_single_file(self) -> WorkspacePlan {
         let mut plan = WorkspacePlan::default();
-        let deleted = matches!(
-            self.source_overrides.get(&normalize_lookup_path(self.root)),
-            Some(None)
-        );
+        let deleted = matches!(self.source_overrides.get(self.root), Some(None));
         if !deleted
             && is_supported_source(self.root)
             && !is_excluded_test_path(self.root, self.ignore_root, false, self.args)
@@ -113,15 +109,17 @@ impl PlanCollector<'_> {
             };
             if ft.is_dir() {
                 plan.directories_scanned += 1;
-                self.policy
-                    .observe_directory(entry.path(), !self.args.filters.no_gitignore)?;
+                self.policy.observe_directory(
+                    entry.path(),
+                    !self.args.filters.no_gitignore,
+                    false,
+                )?;
             } else if ft.is_file() && is_supported_source(entry.path()) {
                 let path = entry.path().to_path_buf();
-                let norm = normalize_lookup_path(&path);
-                if matches!(self.source_overrides.get(&norm), Some(None)) {
+                if matches!(self.source_overrides.get(&path), Some(None)) {
                     continue;
                 }
-                seen.insert(override_lookup_key(&norm));
+                seen.insert(override_lookup_key(&normalize_lookup_path(&path)));
                 count_source_file_parent(&path, &mut plan.directory_source_files);
                 plan.source_files.push(path);
             }
@@ -137,20 +135,19 @@ impl PlanCollector<'_> {
             return;
         }
         let norm_root = normalize_lookup_path(self.root);
-        let mut ignore_cache = OverrideIgnoreCache::new(&norm_root, self.args.filters.no_gitignore);
-        for (override_path, content) in self.source_overrides.iter() {
-            if content.is_none() || seen.contains(&override_lookup_key(override_path)) {
+        let mut ignore_cache = self
+            .policy
+            .override_ignore_cache(self.args.filters.no_gitignore);
+        for (key, override_path, content) in self.source_overrides.iter() {
+            if content.is_none() || seen.contains(key) {
                 continue;
             }
             let Some(rel) = strip_root_prefix(override_path, &norm_root) else {
                 continue;
             };
-            let canonical = normalize_lookup_path(&norm_root.join(&rel));
-            let key = override_lookup_key(&canonical);
-            if seen.contains(&key)
-                || !is_supported_source(&canonical)
+            if !is_supported_source(override_path)
                 || !should_include_override_path(
-                    &canonical,
+                    override_path,
                     &rel,
                     &norm_root,
                     self.args,
@@ -160,9 +157,9 @@ impl PlanCollector<'_> {
             {
                 continue;
             }
-            seen.insert(key);
-            count_source_file_parent(&canonical, &mut plan.directory_source_files);
-            plan.source_files.push(canonical);
+            seen.insert(key.to_owned());
+            count_source_file_parent(override_path, &mut plan.directory_source_files);
+            plan.source_files.push(override_path.clone());
         }
     }
 }
@@ -178,117 +175,10 @@ fn should_include_override_path(
     if ignores.matches(path, root) || is_excluded_test_path(path, root, false, args) {
         return false;
     }
-    let mut components = rel.components().peekable();
-    while let Some(component) = components.next() {
-        let is_dir = components.peek().is_some();
-        let Some(name) = component.as_os_str().to_str() else {
-            continue;
-        };
-        if (!args.filters.include_hidden && name.starts_with('.'))
-            || (!args.filters.include_generated && is_dir && DEFAULT_EXCLUDED_DIRS.contains(&name))
-        {
-            return false;
-        }
+    if has_excluded_relative_segment(&rel.to_string_lossy(), &args.filters) {
+        return false;
     }
     !ignore_cache.is_ignored(path, rel, root)
-}
-
-struct OverrideIgnoreCache {
-    no_gitignore: bool,
-    git_root: Option<PathBuf>,
-    exclude_matcher: Option<Gitignore>,
-    global_matcher: Option<Gitignore>,
-    file_matchers: BTreeMap<PathBuf, Option<Gitignore>>,
-}
-
-impl OverrideIgnoreCache {
-    fn new(root: &Path, no_gitignore: bool) -> Self {
-        let git_root = root
-            .ancestors()
-            .find(|dir| !dir.as_os_str().is_empty() && dir.join(".git").exists())
-            .map(Path::to_path_buf);
-        let exclude_matcher = (!no_gitignore)
-            .then(|| {
-                let repo = git_root.as_deref()?;
-                let exclude =
-                    crate::pathing::git_stdout(repo, &["rev-parse", "--git-path", "info/exclude"])?;
-                let p = PathBuf::from(&exclude);
-                load_gitignore_file(&if p.is_absolute() { p } else { repo.join(p) })
-            })
-            .flatten();
-        Self {
-            no_gitignore,
-            git_root,
-            exclude_matcher,
-            global_matcher: (!no_gitignore).then(|| Gitignore::global().0),
-            file_matchers: BTreeMap::new(),
-        }
-    }
-
-    fn is_ignored(&mut self, path: &Path, rel: &Path, root: &Path) -> bool {
-        let mut cursor = root.to_path_buf();
-        let mut components = rel.components().peekable();
-        while let Some(component) = components.next() {
-            cursor.push(component.as_os_str());
-            if components.peek().is_some() && self.target_is_ignored(&cursor, true) {
-                return true;
-            }
-        }
-        self.target_is_ignored(path, false)
-    }
-
-    fn target_is_ignored(&mut self, target: &Path, is_dir: bool) -> bool {
-        if let Some(parent) = target.parent() {
-            let mut crossed_git_root = false;
-            for dir in parent.ancestors().take_while(|d| !d.as_os_str().is_empty()) {
-                if let Some(ignored) = self.check_file(&dir.join(".ignore"), target, is_dir) {
-                    return ignored;
-                }
-                if !self.no_gitignore
-                    && !crossed_git_root
-                    && let Some(ignored) = self.check_file(&dir.join(".gitignore"), target, is_dir)
-                {
-                    return ignored;
-                }
-                if self.git_root.as_deref() == Some(dir) || dir.join(".git").exists() {
-                    crossed_git_root = true;
-                }
-            }
-        }
-        !self.no_gitignore
-            && self
-                .exclude_matcher
-                .as_ref()
-                .and_then(|m| match_gitignore(m, target, is_dir))
-                .or_else(|| {
-                    self.global_matcher
-                        .as_ref()
-                        .and_then(|m| match_gitignore(m, target, is_dir))
-                })
-                .unwrap_or(false)
-    }
-
-    fn check_file(&mut self, ignore_file: &Path, target: &Path, is_dir: bool) -> Option<bool> {
-        let matcher = self
-            .file_matchers
-            .entry(ignore_file.to_path_buf())
-            .or_insert_with(|| load_gitignore_file(ignore_file));
-        matcher
-            .as_ref()
-            .and_then(|m| match_gitignore(m, target, is_dir))
-    }
-}
-
-fn load_gitignore_file(ignore_file: &Path) -> Option<Gitignore> {
-    ignore_file.is_file().then(|| Gitignore::new(ignore_file).0)
-}
-
-fn match_gitignore(gi: &Gitignore, target: &Path, is_dir: bool) -> Option<bool> {
-    match gi.matched_path_or_any_parents(target, is_dir) {
-        Match::Ignore(_) => Some(true),
-        Match::Whitelist(_) => Some(false),
-        Match::None => None,
-    }
 }
 
 fn count_source_file_parent(path: &Path, counts: &mut BTreeMap<PathBuf, usize>) {
@@ -307,11 +197,11 @@ fn should_visit_entry(
         return true;
     }
     let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-    let name = entry.file_name().to_str();
-    let hidden = name.is_some_and(|n| n.starts_with('.'));
-    let generated = is_dir && name.is_some_and(|n| DEFAULT_EXCLUDED_DIRS.contains(&n));
-    (args.filters.include_hidden || !hidden)
-        && (args.filters.include_generated || !generated)
+    let excluded_segment = entry
+        .file_name()
+        .to_str()
+        .is_some_and(|name| is_excluded_path_segment(name, is_dir, &args.filters));
+    !excluded_segment
         && !ignores.matches(entry.path(), root)
         && !is_excluded_test_path(entry.path(), root, is_dir, args)
 }
@@ -320,12 +210,11 @@ fn is_excluded_test_path(path: &Path, root: &Path, is_dir: bool, args: &Effectiv
     if !args.filters.exclude_tests {
         return false;
     }
-    let stripped = strip_root_prefix(path, root);
-    let rel = stripped.as_deref().unwrap_or(path);
+    let rel = relative_or_original(path, root);
     if is_dir {
-        is_test_dir_path(rel)
+        is_test_dir_path(&rel)
     } else {
-        is_test_path(rel)
+        is_test_path(&rel)
     }
 }
 
@@ -377,7 +266,7 @@ mod tests {
             ),
         ]);
         let overrides = SourceOverrides::new(&raw, &canonical, None);
-        let args = EffectiveConfig::defaults_for_path(canonical.clone());
+        let args = EffectiveConfig::default();
         let plan = collect_source_scan_plan(&canonical, &args, &overrides).unwrap();
         assert_eq!(plan.source_files, vec![canonical.join("src/added.rs")]);
 

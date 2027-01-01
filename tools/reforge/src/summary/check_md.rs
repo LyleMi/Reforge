@@ -7,9 +7,9 @@ use crate::check::{
 };
 
 use super::{
-    MAX_LIST_ITEMS, MAX_TABLE_ITEMS, SummaryCommand, append_stale_suppressions_section,
-    append_suppression_bullets, format_limitation_map, md_cell, md_code_cell,
-    merge_limitation_counts, status_label,
+    SummaryCommand, append_capped_bullet_section, append_coverage_table, append_findings_table,
+    append_stale_suppressions_section, append_suppression_bullets, format_coverage_row,
+    format_language_list, md_cell, md_code_cell, status_label,
 };
 
 pub(super) fn render_check_summary(
@@ -18,9 +18,7 @@ pub(super) fn render_check_summary(
 ) -> Result<(usize, String)> {
     let report: CheckOutput = serde_json::from_str(raw_json)
         .context("input JSON is not a valid `reforge check` report")?;
-    let report_failed = report.status == CheckStatus::Fail
-        || report.finding_count > 0
-        || !report.unknown_baseline.is_empty();
+    let report_failed = report.status == CheckStatus::Fail || !report.is_clean();
     let exit_code = cmd.exit_code.unwrap_or(if report_failed { 1 } else { 0 });
 
     let mut lines = vec![
@@ -63,62 +61,46 @@ pub(super) fn render_check_summary(
 }
 
 fn append_check_findings_table(lines: &mut Vec<String>, findings: &[CheckFinding]) {
-    if findings.is_empty() {
-        return;
-    }
-    lines.extend([
-        "### Top findings".to_string(),
-        String::new(),
-        "| Rule | Location | Message |".to_string(),
-        "| --- | --- | --- |".to_string(),
-    ]);
-    for finding in findings.iter().take(MAX_TABLE_ITEMS) {
-        let loc = finding
-            .changed_locations
-            .first()
-            .map(|loc| loc.display())
-            .unwrap_or_else(|| "-".to_string());
-        let msg = if finding.message.is_empty() {
-            finding.title.as_str()
-        } else {
-            finding.message.as_str()
-        };
-        lines.push(format!(
-            "| `{}` | `{}` | {} |",
-            md_code_cell(&finding.rule),
-            md_code_cell(&loc),
-            md_cell(msg)
-        ));
-    }
-    if findings.len() > MAX_TABLE_ITEMS {
-        lines.push(String::new());
-        lines.push(format!(
-            "_Showing top {MAX_TABLE_ITEMS} of {} findings._",
-            findings.len()
-        ));
-    }
-    lines.push(String::new());
+    append_findings_table(
+        lines,
+        findings,
+        "| Rule | Location | Message |",
+        "| --- | --- | --- |",
+        |finding| {
+            let loc = finding
+                .changed_locations
+                .first()
+                .map(|loc| loc.display())
+                .unwrap_or_else(|| "-".to_string());
+            let msg = if finding.message.is_empty() {
+                finding.title.as_str()
+            } else {
+                finding.message.as_str()
+            };
+            format!(
+                "| `{}` | `{}` | {} |",
+                md_code_cell(&finding.rule),
+                md_code_cell(&loc),
+                md_cell(msg)
+            )
+        },
+    );
 }
 
 fn append_unknown_baseline_section(lines: &mut Vec<String>, entries: &[UnknownBaselineEntry]) {
-    if entries.is_empty() {
-        return;
-    }
-    lines.extend(["### Unknown baseline states".to_string(), String::new()]);
-    for entry in entries.iter().take(MAX_LIST_ITEMS) {
-        lines.push(format!(
-            "- `{}`: {}",
-            md_code_cell(&entry.issue_id),
-            md_cell(&entry.reason)
-        ));
-    }
-    if entries.len() > MAX_LIST_ITEMS {
-        lines.push(format!(
-            "- _and {} more unknown baseline state(s)_",
-            entries.len() - MAX_LIST_ITEMS
-        ));
-    }
-    lines.push(String::new());
+    append_capped_bullet_section(
+        lines,
+        "### Unknown baseline states",
+        entries,
+        "unknown baseline state(s)",
+        |entry| {
+            format!(
+                "- `{}`: {}",
+                md_code_cell(&entry.issue_id),
+                md_cell(&entry.reason)
+            )
+        },
+    );
 }
 
 fn append_check_coverage_section(
@@ -126,70 +108,36 @@ fn append_check_coverage_section(
     coverage: &BTreeMap<String, CheckCoverageSummary>,
     changed_files: usize,
 ) {
-    lines.extend(["### Coverage receipts".to_string(), String::new()]);
-    if coverage.is_empty() {
-        if changed_files == 0 {
-            lines.push(
-                "No source files required full analysis for this diff scope (0 changed files; anti-gaming config guards still evaluated)."
-                    .to_string(),
-            );
-        } else {
-            lines.push(format!(
-                "No coverage receipt was included in this check report ({changed_files} changed file(s))."
-            ));
-        }
-        lines.push(String::new());
-        return;
-    }
-    lines.extend([
-        "| Analysis | Status | Scanned files | Languages | Limitations |".to_string(),
-        "| --- | --- | --- | --- | --- |".to_string(),
-    ]);
-    for (analysis, cov) in coverage {
-        let lang_entries = if cov.languages.is_empty() {
-            "none".to_string()
-        } else {
-            cov.languages
-                .iter()
-                .map(|(lang, status)| {
-                    format!("`{}` ({})", md_code_cell(lang), md_cell(status.as_str()))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let mut lims = BTreeMap::<String, usize>::new();
-        merge_limitation_counts(&mut lims, &cov.limitations);
-        lines.push(format!(
-            "| `{}` | `{}` | {} | {} | {} |",
-            md_code_cell(analysis),
-            md_code_cell(cov.status.as_str()),
+    let empty_note = if changed_files == 0 {
+        "No source files required full analysis for this diff scope (0 changed files; anti-gaming config guards still evaluated)."
+            .to_string()
+    } else {
+        format!(
+            "No coverage receipt was included in this check report ({changed_files} changed file(s))."
+        )
+    };
+    let rows = coverage.iter().map(|(analysis, cov)| {
+        let languages = format_language_list(&cov.languages, |lang, status| {
+            format!("`{}` ({})", md_code_cell(lang), md_cell(status.as_str()))
+        });
+        format_coverage_row(
+            analysis,
+            cov.status.as_str(),
             cov.scanned_files,
-            lang_entries,
-            format_limitation_map(&lims)
-        ));
-    }
-    lines.push(String::new());
+            &languages,
+            &cov.limitations,
+        )
+    });
+    append_coverage_table(lines, rows, Some(empty_note));
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
-    use crate::summary::SummaryMode;
+    use crate::summary::{SummaryMode, test_summary_cmd};
 
     fn cmd(exit_code: Option<i32>, advisory: bool) -> SummaryCommand {
-        SummaryCommand {
-            input: PathBuf::from("check.json"),
-            mode: SummaryMode::Check,
-            output_file: None,
-            append: false,
-            findings_count_file: None,
-            exit_code,
-            advisory,
-            analysis: None,
-            sarif_file: None,
-        }
+        test_summary_cmd(SummaryMode::Check, exit_code, advisory)
     }
 
     #[test]

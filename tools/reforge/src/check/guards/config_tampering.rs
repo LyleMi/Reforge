@@ -1,34 +1,31 @@
 use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use reforge_engine::api::{self, Config, resolve_scan_root, strip_verbatim_prefix};
+use reforge_engine::api::{self, Config, strip_verbatim_prefix};
 
-use crate::{CONFIG_NAME, dir_of_path};
-
-use super::super::git_diff::{
-    ConfigRevisions, DiffScope, ancestor_config_paths, is_test_or_fixture_path, normalize_rel_path,
-    paths_equal_platform, resolve_best_effort, resolve_path_preserving_leaf, strip_base_prefix,
+use crate::CONFIG_NAME;
+use crate::fs_util::{
+    ancestor_config_candidates, is_test_or_fixture_path, relative_path_between,
+    resolve_path_preserving_leaf, strip_base_prefix,
 };
-use super::super::hints::CheckFinding;
-use super::super::rules::CONFIG_TAMPERING_RULE;
-use super::{GuardContext, guard_finding};
 
-const CONFIG_TAMPERING_ACTION: &str = "Do not weaken reforge.toml (suppressions, ignore-paths, thresholds, contracts, or rules) to silence findings; fix the code or re-run with --allow-config-changes after human review.";
+use super::super::CheckEvalContext;
+use super::super::git_diff::{ConfigRevisions, normalize_rel_path};
+use super::super::output::CheckFinding;
+use super::super::rules::CONFIG_TAMPERING_RULE;
+use super::guard_finding;
 
 pub(super) fn evaluate_config_tampering(
-    ctx: &GuardContext<'_>,
+    ctx: &CheckEvalContext<'_>,
     out: &mut Vec<CheckFinding>,
 ) -> Result<()> {
     let Some(git_root) = ctx.scope.diff_source.git_root() else {
         return Ok(());
     };
     let git_root = strip_verbatim_prefix(git_root);
-    let canonical_root =
-        resolve_scan_root(ctx.root).unwrap_or_else(|_| resolve_best_effort(ctx.root));
-    let root_dir = dir_of_path(&canonical_root).to_path_buf();
-    let candidates =
-        collect_config_candidates(&root_dir, &git_root, ctx.config, ctx.config_path, ctx.scope)?;
+    let root_dir = ctx.scope.effective_root(ctx.root);
+    let candidates = collect_config_candidates(&root_dir, &git_root, ctx);
 
     let mut inspected_rels = BTreeSet::new();
     for candidate in candidates {
@@ -43,75 +40,63 @@ pub(super) fn evaluate_config_tampering(
     Ok(())
 }
 
+fn push_unique_path(candidates: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidates.contains(&candidate) {
+        candidates.push(candidate);
+    }
+}
+
+fn is_candidate_config_rel(rel: &str) -> bool {
+    Path::new(rel)
+        .file_name()
+        .is_some_and(|name| name == CONFIG_NAME)
+        && !is_test_or_fixture_path(rel)
+}
+
 fn collect_config_candidates(
     canonical_root: &Path,
     git_root: &Path,
-    config: &Config,
-    explicit_or_discovered: Option<&Path>,
-    scope: &DiffScope,
-) -> Result<Vec<PathBuf>> {
+    ctx: &CheckEvalContext<'_>,
+) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(path) = explicit_or_discovered {
+    if let Some(path) = ctx.config_path {
         candidates.push(resolve_path_preserving_leaf(path));
     }
-    for candidate in ancestor_config_paths(canonical_root, git_root) {
-        if !candidates.contains(&candidate) {
-            candidates.push(candidate);
-        }
+    for candidate in ancestor_config_candidates(canonical_root, Some(git_root)) {
+        push_unique_path(&mut candidates, candidate);
     }
-    let in_scan_paths: Vec<String> = scope
-        .files
-        .values()
-        .flat_map(|file| {
-            std::iter::once(file.path.clone()).chain(file.renamed_from.iter().cloned())
-        })
-        .collect();
-    let excluded = config.scope_excluded_relative_paths(&in_scan_paths)?;
-    for rel in &in_scan_paths {
-        if Path::new(rel)
-            .file_name()
-            .is_some_and(|name| name == CONFIG_NAME)
-            && !excluded.contains(rel)
-            && !is_test_or_fixture_path(rel)
-        {
-            let candidate = resolve_path_preserving_leaf(&canonical_root.join(rel));
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
+    for file in ctx.scope.files.values() {
+        for rel in std::iter::once(file.path.as_str()).chain(file.renamed_from.as_deref()) {
+            if is_candidate_config_rel(rel) && !ctx.is_excluded(rel) {
+                push_unique_path(
+                    &mut candidates,
+                    resolve_path_preserving_leaf(&canonical_root.join(rel)),
+                );
             }
         }
-    }
-    for old_git_rel in scope
-        .files
-        .values()
-        .filter_map(|file| file.renamed_from_outside_scan.as_deref())
-    {
-        if Path::new(old_git_rel)
-            .file_name()
-            .is_some_and(|name| name == CONFIG_NAME)
-            && !is_test_or_fixture_path(old_git_rel)
+        if let Some(old_git_rel) = file.renamed_from_outside_scan.as_deref()
+            && is_candidate_config_rel(old_git_rel)
         {
-            let candidate = resolve_path_preserving_leaf(&git_root.join(old_git_rel));
-            if !candidates.contains(&candidate) {
-                candidates.push(candidate);
-            }
+            push_unique_path(
+                &mut candidates,
+                resolve_path_preserving_leaf(&git_root.join(old_git_rel)),
+            );
         }
     }
-    Ok(candidates)
+    candidates
 }
 
 fn evaluate_candidate_revisions(
-    ctx: &GuardContext<'_>,
+    ctx: &CheckEvalContext<'_>,
     canonical_root: &Path,
-    candidate: &Path,
+    resolved_cfg: &Path,
     revisions: ConfigRevisions,
     out: &mut Vec<CheckFinding>,
 ) {
-    let resolved_cfg = resolve_path_preserving_leaf(candidate);
-    let in_root_rel =
-        strip_base_prefix(&resolved_cfg, canonical_root).filter(|rel| !rel.is_empty());
+    let in_root_rel = strip_base_prefix(resolved_cfg, canonical_root).filter(|rel| !rel.is_empty());
     let display_path = resolve_config_display_path(
         canonical_root,
-        &resolved_cfg,
+        resolved_cfg,
         in_root_rel.as_deref(),
         &revisions.git_rel,
     );
@@ -126,11 +111,13 @@ fn evaluate_candidate_revisions(
                 format!(
                     "Config diff deletes `{display_path}`; removing reforge.toml is blocked without --allow-config-changes"
                 ),
-                CONFIG_TAMPERING_ACTION,
+                api::CONFIG_ACTION,
             ));
         }
-        (Some(old_text), Some(new_text)) => {
-            if normalize_newlines(&old_text) == normalize_newlines(&new_text) {
+        (old_opt, Some(new_text)) => {
+            if let Some(old_text) = old_opt.as_deref()
+                && normalize_newlines(old_text) == normalize_newlines(&new_text)
+            {
                 return;
             }
             let added_lines = in_root_rel
@@ -138,15 +125,13 @@ fn evaluate_candidate_revisions(
                 .and_then(|rel| ctx.scope.get(rel))
                 .map(|file| file.added_lines.as_slice())
                 .unwrap_or(&[]);
-            evaluate_toml_diff(&display_path, Some(&old_text), &new_text, added_lines, out);
-        }
-        (None, Some(new_text)) => {
-            let added_lines = in_root_rel
-                .as_deref()
-                .and_then(|rel| ctx.scope.get(rel))
-                .map(|file| file.added_lines.as_slice())
-                .unwrap_or(&[]);
-            evaluate_toml_diff(&display_path, None, &new_text, added_lines, out);
+            evaluate_toml_diff(
+                &display_path,
+                old_opt.as_deref(),
+                &new_text,
+                added_lines,
+                out,
+            );
         }
         (None, None) => {}
     }
@@ -159,7 +144,8 @@ fn evaluate_toml_diff(
     added_lines: &[(usize, String)],
     out: &mut Vec<CheckFinding>,
 ) {
-    let new_cfg = match Config::parse_toml_with_default_profile(new_text, "starter") {
+    let new_cfg = match Config::parse_toml_with_default_profile(new_text, api::DEFAULT_RULE_PROFILE)
+    {
         Ok(cfg) => cfg,
         Err(err) => {
             out.push(guard_finding(
@@ -168,16 +154,17 @@ fn evaluate_toml_diff(
                 display_path,
                 1,
                 format!("Config diff in {display_path} produces an invalid configuration: {err}"),
-                CONFIG_TAMPERING_ACTION,
+                api::CONFIG_ACTION,
             ));
             return;
         }
     };
     let old_cfg = match old_text {
-        Some(text) => match Config::parse_toml_with_default_profile(text, "starter") {
-            Ok(cfg) => Some(cfg),
-            Err(err) => {
-                out.push(guard_finding(
+        Some(text) => {
+            match Config::parse_toml_with_default_profile(text, api::DEFAULT_RULE_PROFILE) {
+                Ok(cfg) => Some(cfg),
+                Err(err) => {
+                    out.push(guard_finding(
                     CONFIG_TAMPERING_RULE,
                     "baseline_config_invalid",
                     display_path,
@@ -185,11 +172,12 @@ fn evaluate_toml_diff(
                     format!(
                         "Base configuration in {display_path} could not be parsed ({err}); comparing against default check rules and blocking without --allow-config-changes"
                     ),
-                    CONFIG_TAMPERING_ACTION,
+                    api::CONFIG_ACTION,
                 ));
-                None
+                    None
+                }
             }
-        },
+        }
         None => None,
     };
     for relaxation in api::diff_config_relaxations(old_cfg.as_ref(), &new_cfg) {
@@ -222,69 +210,45 @@ fn resolve_config_display_path(
         .unwrap_or_else(|| normalize_rel_path(git_rel))
 }
 
-fn relative_path_between(base: &Path, target: &Path) -> Option<PathBuf> {
-    let base_parts: Vec<Component<'_>> = base.components().collect();
-    let target_parts: Vec<Component<'_>> = target.components().collect();
-    let mut shared: usize = 0;
-    while shared < base_parts.len()
-        && shared < target_parts.len()
-        && components_equal_platform(base_parts[shared], target_parts[shared])
-    {
-        shared += 1;
-    }
-    if shared == 0 {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for _ in shared..base_parts.len() {
-        out.push("..");
-    }
-    for part in &target_parts[shared..] {
-        out.push(part.as_os_str());
-    }
-    Some(out)
-}
-
-fn components_equal_platform(left: Component<'_>, right: Component<'_>) -> bool {
-    if left == right {
-        return true;
-    }
-    std::mem::discriminant(&left) == std::mem::discriminant(&right)
-        && left
-            .as_os_str()
-            .to_str()
-            .zip(right.as_os_str().to_str())
-            .is_some_and(|(a, b)| paths_equal_platform(a, b))
-}
-
 fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
 fn find_line_number(added_lines: &[(usize, String)], new_text: &str, needles: &[String]) -> usize {
+    find_matching_line(
+        needles,
+        added_lines
+            .iter()
+            .map(|(line_no, text)| (*line_no, text.as_str())),
+    )
+    .or_else(|| {
+        find_matching_line(
+            needles,
+            new_text
+                .lines()
+                .enumerate()
+                .map(|(index, text)| (index + 1, text)),
+        )
+    })
+    .unwrap_or(1)
+}
+
+fn find_matching_line<'a>(
+    needles: &[String],
+    lines: impl Iterator<Item = (usize, &'a str)> + Clone,
+) -> Option<usize> {
     for needle in needles {
         if needle.is_empty() {
             continue;
         }
-        if let Some((line_no, _)) = added_lines.iter().find(|(_, text)| {
+        if let Some((line_no, _)) = lines.clone().find(|(_, text)| {
             let trimmed = text.trim();
             !trimmed.starts_with('#') && trimmed.contains(needle.as_str())
         }) {
-            return *line_no;
+            return Some(line_no);
         }
     }
-    for needle in needles {
-        if needle.is_empty() {
-            continue;
-        }
-        if let Some((index, _)) = new_text.lines().enumerate().find(|(_, text)| {
-            let trimmed = text.trim();
-            !trimmed.starts_with('#') && trimmed.contains(needle.as_str())
-        }) {
-            return index + 1;
-        }
-    }
-    1
+    None
 }
 
 #[cfg(test)]

@@ -1,20 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use reforge_schema::{
-    AnalysisCoverage, AnalysisProvenance, CoverageLimitation, CoverageStatus, Evidence, Issue,
-    Location, Measurement, Report, Subject, SuppressionSummary,
-};
-use serde::{Deserialize, Serialize};
+use reforge_schema::{Evidence, Issue, Location, Subject};
 
 use super::git_diff::{DiffScope, normalize_rel_path};
+use super::output::{CheckFinding, MatchedIssue};
 use super::rules::{
     ANTI_GAMING_RULE, COMPLEX_FUNCTION_RULE, DEPENDENCY_CYCLE_RULE, FILE_GROWTH_RULES,
     LONG_FUNCTION_RULE, SHARED_REUSE_RULES,
 };
-
-mod render;
-
-pub(crate) use render::render_human;
 
 const SHARED_PATH_TOKENS: &[&str] = &[
     "shared", "common", "core", "lib", "domain", "service", "services", "adapter", "adapters",
@@ -35,151 +28,6 @@ const PERIPHERAL_PATH_TOKENS: &[&str] = &[
     "views",
     "pages",
 ];
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CheckStatus {
-    Pass,
-    Fail,
-}
-
-impl CheckStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Fail => "fail",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CheckFinding {
-    #[serde(default)]
-    pub(crate) issue_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) evidence_id: Option<String>,
-    pub(crate) rule: String,
-    #[serde(default)]
-    pub(crate) family: String,
-    #[serde(default)]
-    pub(crate) title: String,
-    #[serde(default)]
-    pub(crate) message: String,
-    #[serde(default)]
-    pub(crate) changed_locations: Vec<Location>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) reuse_candidates: Vec<Location>,
-    #[serde(default)]
-    pub(crate) action_hint: String,
-    #[serde(default)]
-    pub(crate) guidance: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) measurements: Vec<Measurement>,
-}
-
-pub(super) struct LocalFinding<'a> {
-    pub(super) prefix: &'a str,
-    pub(super) rule: &'a str,
-    pub(super) family: &'a str,
-    pub(super) title_prefix: &'a str,
-    pub(super) kind: &'a str,
-    pub(super) path: Option<&'a str>,
-    pub(super) line: Option<usize>,
-    pub(super) message: String,
-    pub(super) action: &'a str,
-}
-
-impl CheckFinding {
-    pub(super) fn local(spec: LocalFinding<'_>) -> Self {
-        let issue_id = match (spec.path, spec.line) {
-            (Some(path), Some(line)) => format!("{}:{}:{path}:{line}", spec.prefix, spec.kind),
-            (Some(path), None) => format!("{}:{}:{path}", spec.prefix, spec.kind),
-            (None, Some(line)) => format!("{}:{}:{line}", spec.prefix, spec.kind),
-            (None, None) => format!("{}:{}", spec.prefix, spec.kind),
-        };
-        let changed_locations = spec
-            .path
-            .map(|path| {
-                vec![Location {
-                    path: path.to_string(),
-                    line: spec.line,
-                    symbol: Some(spec.kind.to_string()),
-                }]
-            })
-            .unwrap_or_default();
-        Self {
-            issue_id,
-            evidence_id: None,
-            rule: spec.rule.to_string(),
-            family: spec.family.to_string(),
-            title: format!("{}: {}", spec.title_prefix, spec.kind),
-            message: spec.message,
-            changed_locations,
-            reuse_candidates: Vec::new(),
-            action_hint: spec.action.to_string(),
-            guidance: spec.action.to_string(),
-            measurements: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct UnknownBaselineEntry {
-    pub(crate) issue_id: String,
-    pub(crate) reason: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CheckCoverageSummary {
-    pub(crate) status: CoverageStatus,
-    #[serde(default)]
-    pub(crate) scanned_files: usize,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) languages: BTreeMap<String, CoverageStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) limitations: Vec<CoverageLimitation>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CheckProvenanceSummary {
-    pub(in crate::check) identity_scheme: String,
-    pub(in crate::check) scope_digest: String,
-    pub(in crate::check) analyses: BTreeMap<String, AnalysisProvenance>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CheckOutput {
-    pub(crate) status: CheckStatus,
-    pub(crate) scope: String,
-    #[serde(default)]
-    pub(crate) changed_files: Vec<String>,
-    pub(crate) finding_count: usize,
-    #[serde(default)]
-    pub(crate) skipped_preexisting: usize,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) config_changes_allowed: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) unknown_baseline: Vec<UnknownBaselineEntry>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) coverage: BTreeMap<String, CheckCoverageSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) provenance: Option<CheckProvenanceSummary>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) suppression: Option<SuppressionSummary>,
-    #[serde(default)]
-    pub(crate) findings: Vec<CheckFinding>,
-}
-
-impl CheckOutput {
-    pub(crate) fn is_clean(&self) -> bool {
-        self.finding_count == 0 && self.unknown_baseline.is_empty()
-    }
-}
-
-pub(super) struct MatchedIssue<'a> {
-    pub(super) issue: &'a Issue,
-    pub(super) evidence: Vec<&'a Evidence>,
-}
 
 pub(super) fn build_findings(matched: &[MatchedIssue<'_>], scope: &DiffScope) -> Vec<CheckFinding> {
     let mut findings = Vec::new();
@@ -258,19 +106,10 @@ fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<Location
 
     if let Some(ev) = evidence {
         append_evidence_locations(ev, &mut index, &mut out);
-    } else {
-        for ev in &issue.evidence {
-            append_evidence_locations(ev, &mut index, &mut out);
-        }
     }
 
-    if out.is_empty() {
-        let entities: &[reforge_schema::EntityRef] = match &issue.subject {
-            Subject::File { entity } | Subject::Symbol { entity } => std::slice::from_ref(entity),
-            Subject::Group { members } => members,
-            Subject::Repository | Subject::Directory { .. } => &[],
-        };
-        for entity in entities {
+    if out.is_empty() && !matches!(issue.subject, Subject::Directory { .. }) {
+        for entity in issue.subject.entities() {
             push_unique_location(
                 &mut index,
                 &mut out,
@@ -448,44 +287,12 @@ fn anti_pattern_hint(rule: &str, changed_summary: &str) -> Option<String> {
     Some(hint)
 }
 
-pub(super) fn summarize_report_metadata(
-    report: &Report,
-) -> (
-    BTreeMap<String, CheckCoverageSummary>,
-    CheckProvenanceSummary,
-    SuppressionSummary,
-) {
-    let coverage = report
-        .coverage
-        .iter()
-        .map(|(name, cov)| (name.clone(), summarize_analysis_coverage(cov)))
-        .collect();
-    let provenance = CheckProvenanceSummary {
-        identity_scheme: report.provenance.identity_scheme.clone(),
-        scope_digest: report.provenance.scope_digest.clone(),
-        analyses: report.provenance.analyses.clone(),
-    };
-    (coverage, provenance, report.suppression.clone())
-}
-
-fn summarize_analysis_coverage(cov: &AnalysisCoverage) -> CheckCoverageSummary {
-    let languages = cov
-        .languages
-        .iter()
-        .map(|(language, receipt)| (language.clone(), receipt.status))
-        .collect();
-    CheckCoverageSummary {
-        status: cov.status,
-        scanned_files: cov.scanned_files,
-        languages,
-        limitations: cov.aggregate_limitations(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::check::git_diff::ChangedFile;
+    use crate::check::output::CheckOutput;
+    use crate::check::render::render_human;
     use reforge_schema::{EntityRef, Evidence, IssueInput, IssueKind};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -520,20 +327,16 @@ mod tests {
             guidance: "Consolidate.".into(),
             evidence: vec![dup_ev],
         });
-        let scope = DiffScope {
-            source_label: "working-tree".into(),
-            files: BTreeMap::from([
-                (
-                    "forms/signup_email.py".into(),
-                    ChangedFile::empty("forms/signup_email.py".into(), true),
-                ),
-                (
-                    "src/app.py".into(),
-                    ChangedFile::empty("src/app.py".into(), true),
-                ),
-            ]),
-            ..Default::default()
-        };
+        let scope = DiffScope::for_test_files(BTreeMap::from([
+            (
+                "forms/signup_email.py".into(),
+                ChangedFile::empty("forms/signup_email.py".into(), true),
+            ),
+            (
+                "src/app.py".into(),
+                ChangedFile::empty("src/app.py".into(), true),
+            ),
+        ]));
         let dup_findings = build_findings(
             &[MatchedIssue {
                 issue: &dup_issue,
@@ -582,30 +385,27 @@ mod tests {
 
     #[test]
     fn render_human_shows_detail_and_push_unique_location_preserves_distinct_symbols() {
+        use super::super::output::{LocalFinding, LocalTarget};
         let finding = CheckFinding::local(LocalFinding {
             prefix: "guard",
             rule: "reforge.anti_gaming.config_tampering",
             family: "reforge.check.anti_gaming",
             title_prefix: "Anti-gaming guard",
             kind: "threshold_relaxed",
-            path: Some("reforge.toml"),
-            line: Some(5),
+            target: LocalTarget::File {
+                path: "reforge.toml",
+                line: 5,
+            },
             message: "Config diff relaxes threshold".into(),
             action: "Revert.",
         });
-        let output = CheckOutput {
-            status: CheckStatus::Fail,
-            scope: "working-tree".into(),
-            changed_files: vec!["reforge.toml".into()],
-            finding_count: 1,
-            skipped_preexisting: 0,
-            config_changes_allowed: false,
-            unknown_baseline: Vec::new(),
-            coverage: BTreeMap::new(),
-            provenance: None,
-            suppression: None,
-            findings: vec![finding],
-        };
+        let output = CheckOutput::new(
+            "working-tree".into(),
+            vec!["reforge.toml".into()],
+            vec![finding],
+            Vec::new(),
+            false,
+        );
         assert!(render_human(&output).contains("Detail:  Config diff relaxes threshold"));
 
         let (mut index, mut out) = (BTreeMap::new(), Vec::new());

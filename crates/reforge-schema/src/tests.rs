@@ -1,15 +1,13 @@
 use std::collections::BTreeMap;
 
+use super::test_support::{
+    default_provenance, large_file_issue_with_evidence, observed_rule as make_observed_rule,
+    report_with_coverage, without_issues,
+};
 use super::*;
 
 fn observed_rule() -> RuleExecution {
-    RuleExecution {
-        status: CoverageStatus::Observed,
-        maturity: RuleMaturity::Stable,
-        enabled_source: RuleActivation::Enable,
-        observations: Vec::new(),
-        limitations: Vec::new(),
-    }
+    make_observed_rule(RuleMaturity::Stable)
 }
 
 fn coverage_for_issues(issues: &[Issue]) -> BTreeMap<String, AnalysisCoverage> {
@@ -34,37 +32,11 @@ fn coverage_for_issues(issues: &[Issue]) -> BTreeMap<String, AnalysisCoverage> {
 }
 
 fn report(evidence: Vec<Evidence>) -> Report {
-    report_with_issues(vec![Issue::new(IssueInput {
-        kind: IssueKind::Advisory,
-        analysis: "codebase".into(),
-        family: "reforge.codebase.large_file".into(),
-        subject: Subject::File {
-            entity: EntityRef::new("file", "./src\\lib.rs", None),
-        },
-        title: "Large file: src/lib.rs".into(),
-        guidance: "Split cohesive responsibilities.".into(),
-        evidence,
-    })])
+    report_with_issues(vec![large_file_issue_with_evidence(evidence)])
 }
 
 fn report_with_issues(issues: Vec<Issue>) -> Report {
-    let coverage = coverage_for_issues(&issues);
-    Report::new(ReportInput {
-        producer: Producer {
-            name: "reforge.analyze".into(),
-            version: "1".into(),
-            revision: None,
-        },
-        target: Target {
-            root: "/tmp/checkout".into(),
-            workspace_identity: "rw5-test".into(),
-            source_revision: None,
-        },
-        provenance: default_provenance(&coverage, &issues),
-        suppression: SuppressionSummary::default(),
-        coverage,
-        issues,
-    })
+    report_with_coverage(coverage_for_issues(&issues), issues)
 }
 
 fn large_file_report() -> Report {
@@ -73,14 +45,6 @@ fn large_file_report() -> Report {
         "src/lib.rs",
         "large file",
     )])
-}
-
-fn without_issues(source: &Report) -> Report {
-    let mut cleared = source.clone();
-    cleared.issues.clear();
-    cleared.summary.issue_count = 0;
-    cleared.summary.evidence_count = 0;
-    cleared
 }
 
 fn large_file_issue(key: &str, path: &str, title: &str, evidence: Evidence) -> Issue {

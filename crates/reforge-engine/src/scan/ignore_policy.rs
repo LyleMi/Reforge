@@ -3,60 +3,73 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use ignore::Match;
+use ignore::gitignore::Gitignore;
 use sha2::{Digest, Sha256};
 
 #[derive(Default)]
 pub(super) struct IgnorePolicy {
     files: BTreeMap<PathBuf, Vec<u8>>,
+    git_root: Option<PathBuf>,
+    git_info_exclude: Option<PathBuf>,
+    git_global_exclude: Option<PathBuf>,
 }
 
 impl IgnorePolicy {
     pub(super) fn for_root(root: &Path, git_ignore: bool) -> Result<Self> {
         let mut policy = Self::default();
-        let directory = if root.is_file() {
-            root.parent().unwrap_or(root)
-        } else {
-            root
-        };
-        policy.observe_directory(directory, git_ignore)?;
+        let directory = crate::pathing::dir_of_path(root);
+        policy.observe_directory(directory, git_ignore, false)?;
         for parent in directory.ancestors().skip(1) {
-            policy.observe_ancestor_directory(parent, git_ignore)?;
+            policy.observe_directory(parent, git_ignore, true)?;
         }
+        let cleaned = crate::pathing::strip_verbatim_prefix(directory);
+        policy.git_root = cleaned
+            .ancestors()
+            .find(|dir| !dir.as_os_str().is_empty() && dir.join(".git").exists())
+            .map(Path::to_path_buf);
         if git_ignore {
-            policy.observe_git_excludes(directory)?;
+            policy.observe_git_excludes(&cleaned)?;
         }
         Ok(policy)
     }
 
-    pub(super) fn observe_directory(&mut self, directory: &Path, git_ignore: bool) -> Result<()> {
-        self.observe_file(directory.join(".ignore"), false)?;
-        if git_ignore {
-            self.observe_file(directory.join(".gitignore"), false)?;
-        }
-        Ok(())
+    pub(super) fn override_ignore_cache(&self, no_gitignore: bool) -> OverrideIgnoreCache {
+        OverrideIgnoreCache::new(
+            self.git_root.as_deref(),
+            self.git_info_exclude.as_deref(),
+            self.git_global_exclude.as_deref(),
+            no_gitignore,
+        )
     }
 
-    fn observe_ancestor_directory(&mut self, directory: &Path, git_ignore: bool) -> Result<()> {
-        self.observe_file(directory.join(".ignore"), true)?;
+    pub(super) fn observe_directory(
+        &mut self,
+        directory: &Path,
+        git_ignore: bool,
+        allow_permission_denied: bool,
+    ) -> Result<()> {
+        self.observe_file(directory.join(".ignore"), allow_permission_denied)?;
         if git_ignore {
-            self.observe_file(directory.join(".gitignore"), true)?;
+            self.observe_file(directory.join(".gitignore"), allow_permission_denied)?;
         }
         Ok(())
     }
 
     fn observe_git_excludes(&mut self, directory: &Path) -> Result<()> {
-        let directory = crate::pathing::strip_verbatim_prefix(directory);
-        let in_git_repo = directory.ancestors().any(|dir| dir.join(".git").exists());
-        if in_git_repo
-            && let Some(path) = git_path(&directory, &["rev-parse", "--git-path", "info/exclude"])
+        if self.git_root.is_some()
+            && let Some(path) =
+                crate::pathing::git_path(directory, &["rev-parse", "--git-path", "info/exclude"])
         {
-            self.observe_file(path, true)?;
+            self.observe_file(path.clone(), true)?;
+            self.git_info_exclude = Some(path);
         }
-        if let Some(path) = git_path(
-            &directory,
+        if let Some(path) = crate::pathing::git_path(
+            directory,
             &["config", "--path", "--get", "core.excludesFile"],
         ) {
-            self.observe_file(path, true)?;
+            self.observe_file(path.clone(), true)?;
+            self.git_global_exclude = Some(path);
         } else if let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
@@ -64,7 +77,9 @@ impl IgnorePolicy {
                 std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".config"))
             })
         {
-            self.observe_file(config.join("git/ignore"), true)?;
+            let global_ignore = config.join("git/ignore");
+            self.observe_file(global_ignore.clone(), true)?;
+            self.git_global_exclude = Some(global_ignore);
         }
         Ok(())
     }
@@ -113,8 +128,7 @@ fn stable_policy_path(root: &Path, path: &Path) -> String {
     let (parent_opt, file_name) = match trimmed.rsplit_once('/') {
         Some(("", name)) => (Some("/".to_string()), name),
         Some((parent, name)) => {
-            let bytes = parent.as_bytes();
-            let is_drive = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+            let is_drive = parent.len() == 2 && reforge_schema::is_windows_drive_prefix(parent);
             let parent_path = if is_drive {
                 format!("{parent}/")
             } else {
@@ -142,13 +156,104 @@ fn is_ignorable_policy_error(kind: std::io::ErrorKind, allow_permission_denied: 
     ) || (allow_permission_denied && kind == std::io::ErrorKind::PermissionDenied)
 }
 
-fn git_path(directory: &Path, args: &[&str]) -> Option<PathBuf> {
-    let path = PathBuf::from(crate::pathing::git_stdout(directory, args)?);
-    Some(if path.is_absolute() {
-        path
-    } else {
-        directory.join(path)
-    })
+pub(super) struct OverrideIgnoreCache {
+    no_gitignore: bool,
+    git_root: Option<PathBuf>,
+    exclude_matcher: Option<Gitignore>,
+    global_matcher: Option<Gitignore>,
+    file_matchers: BTreeMap<PathBuf, Option<Gitignore>>,
+}
+
+impl OverrideIgnoreCache {
+    fn new(
+        git_root: Option<&Path>,
+        git_info_exclude: Option<&Path>,
+        git_global_exclude: Option<&Path>,
+        no_gitignore: bool,
+    ) -> Self {
+        let exclude_matcher = (!no_gitignore)
+            .then(|| git_info_exclude.and_then(load_gitignore_file))
+            .flatten();
+        let global_matcher = (!no_gitignore)
+            .then(|| {
+                git_global_exclude
+                    .and_then(load_gitignore_file)
+                    .or_else(|| Some(Gitignore::global().0))
+            })
+            .flatten();
+        Self {
+            no_gitignore,
+            git_root: git_root.map(Path::to_path_buf),
+            exclude_matcher,
+            global_matcher,
+            file_matchers: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn is_ignored(&mut self, path: &Path, rel: &Path, root: &Path) -> bool {
+        let mut cursor = root.to_path_buf();
+        let mut components = rel.components().peekable();
+        while let Some(component) = components.next() {
+            cursor.push(component.as_os_str());
+            if components.peek().is_some() && self.target_is_ignored(&cursor, true) {
+                return true;
+            }
+        }
+        self.target_is_ignored(path, false)
+    }
+
+    fn target_is_ignored(&mut self, target: &Path, is_dir: bool) -> bool {
+        if let Some(parent) = target.parent() {
+            let mut crossed_git_root = false;
+            for dir in parent.ancestors().take_while(|d| !d.as_os_str().is_empty()) {
+                if let Some(ignored) = self.check_file(&dir.join(".ignore"), target, is_dir) {
+                    return ignored;
+                }
+                if !self.no_gitignore
+                    && !crossed_git_root
+                    && let Some(ignored) = self.check_file(&dir.join(".gitignore"), target, is_dir)
+                {
+                    return ignored;
+                }
+                if self.git_root.as_deref() == Some(dir) || dir.join(".git").exists() {
+                    crossed_git_root = true;
+                }
+            }
+        }
+        !self.no_gitignore
+            && self
+                .exclude_matcher
+                .as_ref()
+                .and_then(|m| match_gitignore(m, target, is_dir))
+                .or_else(|| {
+                    self.global_matcher
+                        .as_ref()
+                        .and_then(|m| match_gitignore(m, target, is_dir))
+                })
+                .unwrap_or(false)
+    }
+
+    fn check_file(&mut self, ignore_file: &Path, target: &Path, is_dir: bool) -> Option<bool> {
+        let matcher = self
+            .file_matchers
+            .entry(ignore_file.to_path_buf())
+            .or_insert_with(|| load_gitignore_file(ignore_file));
+        matcher
+            .as_ref()
+            .and_then(|m| match_gitignore(m, target, is_dir))
+    }
+}
+
+fn load_gitignore_file(ignore_file: &Path) -> Option<Gitignore> {
+    ignore_file.is_file().then(|| Gitignore::new(ignore_file).0)
+}
+
+fn match_gitignore(gi: &Gitignore, target: &Path, is_dir: bool) -> Option<bool> {
+    match gi.matched_path_or_any_parents(target, is_dir) {
+        Match::Ignore(_) => Some(true),
+        Match::Whitelist(_) => Some(false),
+        Match::None => None,
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +274,7 @@ mod tests {
                     contents.clone(),
                 ),
             ]),
+            ..Default::default()
         };
         assert_eq!(
             policy("first").digest(Path::new("/first/project")),

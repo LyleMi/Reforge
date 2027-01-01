@@ -1,15 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::index::{ParsedSourceFile, SourceFile, is_test_path, parse_source_file_lenient};
-use crate::pathing::relative_path;
+use crate::index::{ParsedSourceFile, ParsedSourceOverlay, SourceFile, is_test_path};
+use crate::pathing::{parent_dir, relative_path};
 
 mod capability_ast;
 mod context;
 mod gaming;
 
 pub(crate) use capability_ast::{AstLiteralOccurrence, FileCapabilityAst};
-pub(crate) use context::{FileContext, FileLayerFacts};
+pub(crate) use context::{AstSymbolOccurrence, FileContext, FileLayerFacts};
 pub(crate) use gaming::GamingFinding;
 
 /// Controls which AST fact families `extract_workspace_facts` computes so
@@ -42,6 +42,7 @@ pub(crate) struct WorkspaceFacts {
 pub(crate) fn extract_workspace_facts(
     root: &Path,
     parsed_sources: &[ParsedSourceFile],
+    partial_parsed_sources: &[ParsedSourceFile],
     sources: &[SourceFile],
     plan: FactExtractionPlan,
 ) -> WorkspaceFacts {
@@ -50,15 +51,18 @@ pub(crate) fn extract_workspace_facts(
         return facts;
     }
 
+    let overlay = ParsedSourceOverlay::build(
+        parsed_sources,
+        partial_parsed_sources,
+        sources,
+        |source| relative_path(root, &source.display_path),
+        |_source, rel| plan.architecture || !is_test_path(Path::new(rel)),
+    );
+
     let mut package_identifier_counts =
         BTreeMap::<(crate::lang::LanguageFamily, String), BTreeMap<String, usize>>::new();
     let mut file_identifier_counts = BTreeMap::<String, BTreeMap<String, usize>>::new();
-    let mut lenient_parsed: Vec<ParsedSourceFile> = Vec::new();
-
-    let parsed_by_path: BTreeMap<String, &ParsedSourceFile> = parsed_sources
-        .iter()
-        .map(|parsed| (relative_path(root, &parsed.file.display_path), parsed))
-        .collect();
+    let mut gaming_paths: Vec<String> = Vec::new();
 
     for source in sources {
         let rel = relative_path(root, &source.display_path);
@@ -66,12 +70,7 @@ pub(crate) fn extract_workspace_facts(
         if !plan.architecture && is_test {
             continue;
         }
-        let lenient = if parsed_by_path.contains_key(&rel) {
-            None
-        } else {
-            parse_source_file_lenient(source.clone())
-        };
-        let parsed = parsed_by_path.get(&rel).copied().or(lenient.as_ref());
+        let parsed = overlay.get(&rel);
 
         if plan.architecture {
             match (parsed, is_test) {
@@ -93,45 +92,45 @@ pub(crate) fn extract_workspace_facts(
             continue;
         }
 
+        let Some(parsed_file) = parsed.filter(|p| {
+            p.family
+                .spec()
+                .capabilities
+                .contains(crate::lang::LanguageCapability::AntiGaming)
+        }) else {
+            continue;
+        };
+
+        let ctx = FileContext::new(&rel, source, Some(parsed_file));
         let mut per_file_counts = BTreeMap::new();
-        collect_file_identifiers(source, parsed, &mut per_file_counts);
-        if let Some(family) = parsed
-            .map(|p| p.family)
-            .or_else(|| crate::lang::spec_for_path(&source.path).map(|spec| spec.family))
-            && matches!(
-                family,
-                crate::lang::LanguageFamily::Go | crate::lang::LanguageFamily::Java
-            )
-        {
-            let dir = rel
-                .rsplit_once('/')
-                .map_or(".", |(parent, _)| parent)
-                .to_string();
-            let pkg_counts = package_identifier_counts.entry((family, dir)).or_default();
+        for code_line in &ctx.code_lines {
+            context::tokenize_identifiers(code_line, &mut per_file_counts);
+        }
+        if matches!(
+            parsed_file.family,
+            crate::lang::LanguageFamily::Go | crate::lang::LanguageFamily::Java
+        ) {
+            let dir = parent_dir(&rel).to_string();
+            let pkg_counts = package_identifier_counts
+                .entry((parsed_file.family, dir))
+                .or_default();
             for (ident, count) in &per_file_counts {
                 *pkg_counts.entry(ident.clone()).or_insert(0) += *count;
             }
         }
         file_identifier_counts.insert(rel.clone(), per_file_counts);
 
-        let needs_gaming = parsed.map(|p| p.family.spec()).is_some_and(|spec| {
-            spec.capabilities
-                .contains(crate::lang::LanguageCapability::AntiGaming)
-        });
-        if needs_gaming {
-            let ctx = FileContext::new(&rel, source, parsed);
-            gaming::extract_file_gaming(&ctx, &mut facts.gaming);
-        }
-
-        lenient_parsed.extend(lenient);
+        gaming::extract_file_gaming(&ctx, &mut facts.gaming);
+        gaming_paths.push(rel);
     }
 
     if plan.gaming {
-        let all_parsed: Vec<&ParsedSourceFile> =
-            parsed_sources.iter().chain(lenient_parsed.iter()).collect();
+        let gaming_files: Vec<(&str, &ParsedSourceFile)> = gaming_paths
+            .iter()
+            .filter_map(|rel| overlay.get(rel).map(|parsed| (rel.as_str(), parsed)))
+            .collect();
         gaming::extract_trivial_wrappers(
-            root,
-            &all_parsed,
+            &gaming_files,
             &package_identifier_counts,
             &file_identifier_counts,
             &mut facts.gaming,
@@ -139,18 +138,6 @@ pub(crate) fn extract_workspace_facts(
     }
 
     facts
-}
-
-fn collect_file_identifiers(
-    source: &SourceFile,
-    parsed: Option<&ParsedSourceFile>,
-    counts: &mut BTreeMap<String, usize>,
-) {
-    if let Some(parsed) = parsed {
-        context::collect_ast_identifiers(parsed, counts);
-    } else {
-        context::tokenize_identifiers(&source.source, counts);
-    }
 }
 
 #[cfg(test)]

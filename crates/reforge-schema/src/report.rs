@@ -1,18 +1,11 @@
-use std::collections::BTreeMap;
-#[cfg(test)]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnalysisCoverage, BaselineComparison, BaselineState, Issue, REPORT_SCHEMA_VERSION,
-    ReportProvenance, baseline_comparability_unknowns, check_schema_version, comparison_entry,
-    coverage_is_downgraded, validate_baseline_comparison, validate_coverage, validate_issues,
-    validate_producer_and_target, validate_provenance, validate_suppression,
+    AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, Issue,
+    REPORT_SCHEMA_VERSION, ReportProvenance, RuleExecution,
 };
-#[cfg(test)]
-use crate::{AnalysisProvenance, RuleProvenance, stable_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +42,24 @@ pub struct SuppressionSummary {
     pub unused_config_suppressions: Vec<String>,
 }
 
+impl SuppressionSummary {
+    pub fn is_empty(&self) -> bool {
+        self.evidence_count == 0
+            && self.by_rule.is_empty()
+            && self.unused_config_suppressions.is_empty()
+    }
+
+    pub fn sorted_unused_config_suppressions(&self) -> Vec<&str> {
+        let mut unused = self
+            .unused_config_suppressions
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        unused.sort_unstable();
+        unused
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReportInput {
     pub producer: Producer,
@@ -75,7 +86,10 @@ pub struct Report {
 }
 
 impl ReportSummary {
-    fn from_contents(coverage: &BTreeMap<String, AnalysisCoverage>, issues: &[Issue]) -> Self {
+    pub(crate) fn from_contents(
+        coverage: &BTreeMap<String, AnalysisCoverage>,
+        issues: &[Issue],
+    ) -> Self {
         Self {
             issue_count: issues.len(),
             evidence_count: issues.iter().map(|issue| issue.evidence.len()).sum(),
@@ -113,134 +127,42 @@ impl Report {
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
-        check_schema_version(u64::from(self.schema_version))?;
-        validate_producer_and_target(&self.producer, &self.target)?;
-        validate_provenance(&self.provenance, &self.coverage)?;
-        validate_suppression(&self.suppression)?;
-        if self.coverage.is_empty() {
-            bail!("report coverage must name at least one analysis");
-        }
-        validate_coverage(&self.coverage)?;
-        validate_issues(&self.issues, &self.coverage)?;
-        validate_baseline_comparison(&self.baseline_comparison, &self.issues)?;
-        if self.summary != ReportSummary::from_contents(&self.coverage, &self.issues) {
-            bail!("report summary does not match coverage and issue contents");
-        }
-        Ok(())
+    pub fn baseline_entry(&self, issue_id: &str) -> Option<&BaselineEntry> {
+        self.baseline_comparison
+            .as_ref()
+            .and_then(|comparison| comparison.issues.get(issue_id))
     }
 
-    pub fn validate_baseline(&self, baseline: &Self) -> Result<()> {
-        for (label, current, previous) in [
-            ("producer", &self.producer.name, &baseline.producer.name),
-            (
-                "identity scheme",
-                &self.provenance.identity_scheme,
-                &baseline.provenance.identity_scheme,
-            ),
-            (
-                "workspace",
-                &self.target.workspace_identity,
-                &baseline.target.workspace_identity,
-            ),
-        ] {
-            if current != previous {
-                bail!("baseline {label} does not match the current report");
+    pub fn rule_execution(&self, rule: &str) -> Option<(&str, &RuleExecution)> {
+        self.coverage
+            .iter()
+            .find_map(|(analysis, cov)| cov.rules.get(rule).map(|exec| (analysis.as_str(), exec)))
+    }
+
+    pub fn unknown_baseline_reason(&self, issue_id: &str) -> Option<&str> {
+        match self.baseline_entry(issue_id) {
+            Some(entry) if entry.state == BaselineState::Unknown => Some(entry.unknown_reason()),
+            None => Some("missing_baseline_comparison"),
+            Some(_) => None,
+        }
+    }
+
+    pub fn non_present_baseline_entries(&self) -> (Vec<&str>, Vec<(&str, &BaselineEntry)>) {
+        let Some(comparison) = &self.baseline_comparison else {
+            return (Vec::new(), Vec::new());
+        };
+        let present: BTreeSet<&str> = self.issues.iter().map(|i| i.id.as_str()).collect();
+        let (mut absent, mut unknown) = (Vec::new(), Vec::new());
+        for (id, entry) in &comparison.issues {
+            if present.contains(id.as_str()) {
+                continue;
+            }
+            match entry.state {
+                BaselineState::Absent => absent.push(id.as_str()),
+                BaselineState::Unknown => unknown.push((id.as_str(), entry)),
+                _ => {}
             }
         }
-        Ok(())
-    }
-
-    pub fn coverage_downgrades(&self, baseline: &Self) -> Vec<String> {
-        baseline
-            .coverage
-            .iter()
-            .filter_map(|(analysis, previous)| {
-                let downgraded = self
-                    .coverage
-                    .get(analysis)
-                    .is_none_or(|current| coverage_is_downgraded(current, previous));
-                downgraded.then(|| analysis.clone())
-            })
-            .collect()
-    }
-
-    pub fn baseline_comparability_unknowns(&self, baseline: &Self) -> Vec<(String, String)> {
-        baseline_comparability_unknowns(self, baseline)
-    }
-
-    pub fn compare_to(&self, baseline: &Self) -> Result<BaselineComparison> {
-        self.validate_baseline(baseline)?;
-        let mut previous = baseline
-            .issues
-            .iter()
-            .map(|issue| (issue.id.as_str(), issue))
-            .collect::<BTreeMap<_, _>>();
-        let mut issues = BTreeMap::new();
-        for after in &self.issues {
-            let (previous_issue, state) = match previous.remove(after.id.as_str()) {
-                Some(before) if after.content_fingerprint == before.content_fingerprint => {
-                    (Some(before), BaselineState::Unchanged)
-                }
-                Some(before) => (Some(before), BaselineState::Updated),
-                None => (None, BaselineState::New),
-            };
-            issues.insert(
-                after.id.clone(),
-                comparison_entry(self, baseline, after, previous_issue, state),
-            );
-        }
-        for (id, before) in previous {
-            issues.insert(
-                id.to_owned(),
-                comparison_entry(self, baseline, before, None, BaselineState::Absent),
-            );
-        }
-        Ok(BaselineComparison { issues })
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn default_provenance(
-    coverage: &BTreeMap<String, AnalysisCoverage>,
-    issues: &[Issue],
-) -> ReportProvenance {
-    let analyses = coverage
-        .keys()
-        .map(|analysis| {
-            (
-                analysis.clone(),
-                AnalysisProvenance {
-                    config_digest: stable_id("cfg7", [analysis]),
-                    policy_digest: stable_id("pol7", [analysis]),
-                },
-            )
-        })
-        .collect();
-    let rules = coverage
-        .values()
-        .flat_map(|analysis| analysis.rules.keys().map(String::as_str))
-        .chain(
-            issues
-                .iter()
-                .flat_map(|issue| issue.evidence.iter().map(|evidence| evidence.rule.as_str())),
-        )
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|rule| {
-            (
-                rule.to_owned(),
-                RuleProvenance {
-                    semantic_version: "0.0.0".into(),
-                    evaluation_digest: stable_id("eval7", [rule]),
-                },
-            )
-        })
-        .collect();
-    ReportProvenance {
-        identity_scheme: crate::IDENTITY_SCHEME.into(),
-        scope_digest: stable_id("scope7", ["default"]),
-        analyses,
-        rules,
+        (absent, unknown)
     }
 }

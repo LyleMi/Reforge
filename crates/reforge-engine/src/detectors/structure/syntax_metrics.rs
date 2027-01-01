@@ -1,51 +1,20 @@
 use tree_sitter::Node;
 
-use crate::lang::{BRANCH_DECISION_KINDS, LanguageSpec, NESTING_CONTAINER_KINDS};
-
-use super::TypeMetric;
-
-pub(super) struct FunctionParts<'tree> {
-    pub(super) name: String,
-    pub(super) parameters: Option<Node<'tree>>,
-    pub(super) body: Node<'tree>,
-}
-
-pub(super) fn node_line_span(node: Node<'_>) -> usize {
-    node.end_position()
-        .row
-        .saturating_sub(node.start_position().row)
-        + 1
-}
-
-pub(super) fn function_parts<'tree>(
-    node: Node<'tree>,
-    source: &str,
-    spec: &'static LanguageSpec,
-) -> Option<FunctionParts<'tree>> {
-    let callable = spec.extract_callable(node, source)?;
-    Some(FunctionParts {
-        name: callable.name.unwrap_or_else(|| "<anonymous>".to_string()),
-        parameters: callable.parameters,
-        body: callable.body,
-    })
-}
-
-pub(super) fn type_metric(node: Node<'_>, source: &str, spec: &LanguageSpec) -> Option<TypeMetric> {
-    let name = spec.extract_type_name(node, source)?;
-    Some(TypeMetric {
-        name,
-        line: node.start_position().row + 1,
-        lines: node_line_span(node),
-        members: count_type_members(node, spec),
-    })
-}
+use crate::lang::{
+    ANONYMOUS_CALLABLE_KINDS, ATTRIBUTE_ANNOTATION_KINDS, BRANCH_DECISION_KINDS, LanguageSpec,
+    NESTING_CONTAINER_KINDS, count_record_parameters, direct_binary_operator,
+};
 
 /// Count direct type members without recursing into method/function bodies,
 /// nested type declarations, or initializer/expression/anonymous-class blocks.
 /// Also counts positional record components for Java and C# `record_declaration`.
-fn count_type_members(node: Node<'_>, spec: &LanguageSpec) -> usize {
-    let mut count = 0;
+pub(super) fn count_type_members(node: Node<'_>, spec: &LanguageSpec) -> usize {
     let parent_kind = node.kind();
+    let mut count = if parent_kind == "record_declaration" {
+        count_record_parameters(node)
+    } else {
+        0
+    };
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         let kind = child.kind();
@@ -53,16 +22,10 @@ fn count_type_members(node: Node<'_>, spec: &LanguageSpec) -> usize {
             count += 1;
             continue;
         }
-        if parent_kind == "record_declaration" {
-            if kind == "formal_parameters" {
-                count +=
-                    count_direct_named_children(child, &["formal_parameter", "spread_parameter"]);
-                continue;
-            }
-            if kind == "parameter_list" {
-                count += count_direct_named_children(child, &["parameter"]);
-                continue;
-            }
+        if parent_kind == "record_declaration"
+            && matches!(kind, "formal_parameters" | "parameter_list")
+        {
+            continue;
         }
         if is_type_member_traversal_boundary(kind, parent_kind, spec) {
             continue;
@@ -72,16 +35,11 @@ fn count_type_members(node: Node<'_>, spec: &LanguageSpec) -> usize {
     count
 }
 
-fn count_direct_named_children(node: Node<'_>, kinds: &[&str]) -> usize {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| kinds.contains(&child.kind()))
-        .count()
-}
-
 fn is_type_member_traversal_boundary(kind: &str, parent_kind: &str, spec: &LanguageSpec) -> bool {
     spec.type_kinds.contains(&kind)
         || spec.callable_kinds.contains(&kind)
+        || ANONYMOUS_CALLABLE_KINDS.contains(&kind)
+        || ATTRIBUTE_ANNOTATION_KINDS.contains(&kind)
         || matches!(
             kind,
             "static_initializer"
@@ -90,77 +48,69 @@ fn is_type_member_traversal_boundary(kind: &str, parent_kind: &str, spec: &Langu
                 | "anonymous_object_creation_expression"
                 | "new_expression"
                 | "class"
-                | "closure_expression"
-                | "lambda"
-                | "lambda_expression"
-                | "anonymous_method_expression"
-                | "func_literal"
                 | "initializer_expression"
                 | "superclasses"
                 | "argument_list"
-                | "decorator"
                 | "modifiers"
-                | "attribute_list"
-                | "attribute_item"
         )
         || (kind == "block" && matches!(parent_kind, "class_body" | "enum_body_declarations"))
 }
 
-pub(super) fn complexity(
-    node: Node<'_>,
+/// Compute `(cyclomatic_complexity, max_nesting_depth)` in a single AST pass over a
+/// function body while respecting nested-callable boundaries.
+pub(super) fn body_complexity_and_nesting(
+    body: Node<'_>,
     is_root: bool,
     source: &str,
     spec: &LanguageSpec,
-) -> usize {
-    let mut score = 1;
-    add_complexity(node, source, spec, &mut score, is_root);
-    score
+    want_complexity: bool,
+    want_nesting: bool,
+) -> (usize, usize) {
+    if !want_complexity && !want_nesting {
+        return (0, 0);
+    }
+    let mut visitor = BodyMetricsVisitor {
+        source,
+        spec,
+        want_complexity,
+        want_nesting,
+        score: usize::from(want_complexity),
+        max_depth: 0,
+    };
+    visitor.walk(body, 0, is_root);
+    (visitor.score, visitor.max_depth)
 }
 
-fn add_complexity(
-    node: Node<'_>,
-    source: &str,
-    spec: &LanguageSpec,
-    score: &mut usize,
-    is_root: bool,
-) {
-    if !is_root && is_nested_callable_boundary(node, spec) {
-        return;
-    }
-    if is_decision_node(node, source, spec) {
-        *score += 1;
-    }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        add_complexity(child, source, spec, score, false);
-    }
+struct BodyMetricsVisitor<'a> {
+    source: &'a str,
+    spec: &'a LanguageSpec,
+    want_complexity: bool,
+    want_nesting: bool,
+    score: usize,
+    max_depth: usize,
 }
 
-pub(super) fn max_nesting_depth(node: Node<'_>, is_root: bool, spec: &LanguageSpec) -> usize {
-    max_nesting_depth_inner(node, 0, spec, is_root)
-}
+impl BodyMetricsVisitor<'_> {
+    fn walk(&mut self, node: Node<'_>, current_depth: usize, is_root: bool) {
+        if !is_root && self.spec.callable_kinds.contains(&node.kind()) {
+            return;
+        }
+        if self.want_complexity && is_decision_node(node, self.source, self.spec) {
+            self.score += 1;
+        }
+        let next_depth = if self.want_nesting {
+            let depth = current_depth + usize::from(is_nesting_node(node));
+            self.max_depth = self.max_depth.max(depth);
+            depth
+        } else {
+            0
+        };
 
-fn max_nesting_depth_inner(
-    node: Node<'_>,
-    current_depth: usize,
-    spec: &LanguageSpec,
-    is_root: bool,
-) -> usize {
-    if !is_root && is_nested_callable_boundary(node, spec) {
-        return current_depth;
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            self.walk(child, next_depth, false);
+        }
     }
-    let next_depth = current_depth + usize::from(is_nesting_node(node));
-    let mut max_depth = next_depth;
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        max_depth = max_depth.max(max_nesting_depth_inner(child, next_depth, spec, false));
-    }
-    max_depth
-}
-
-fn is_nested_callable_boundary(node: Node<'_>, spec: &LanguageSpec) -> bool {
-    spec.callable_kinds.contains(&node.kind())
 }
 
 fn is_decision_node(node: Node<'_>, source: &str, spec: &LanguageSpec) -> bool {
@@ -182,24 +132,7 @@ fn is_decision_node(node: Node<'_>, source: &str, spec: &LanguageSpec) -> bool {
 /// sub-expressions or string literals are never double-counted on enclosing
 /// arithmetic/comparison nodes.
 fn direct_logical_operator(node: Node<'_>, source: &str, spec: &LanguageSpec) -> bool {
-    let bytes = source.as_bytes();
-    if let Some(op_node) = node
-        .child_by_field_name("operator")
-        .or_else(|| node.child_by_field_name("op"))
-        && let Ok(text) = op_node.utf8_text(bytes)
-    {
-        return spec.is_logical_op(text.trim());
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if !child.is_named()
-            && let Ok(text) = child.utf8_text(bytes)
-            && spec.is_logical_op(text.trim())
-        {
-            return true;
-        }
-    }
-    false
+    direct_binary_operator(node, source).is_some_and(|op| spec.is_logical_op(op))
 }
 
 /// Only count structural nesting containers — never child branch clauses

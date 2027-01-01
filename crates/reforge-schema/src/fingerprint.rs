@@ -1,16 +1,22 @@
-use std::borrow::Cow;
-
 use sha2::{Digest, Sha256};
 
-use crate::issue::normalize_zero;
+use crate::path::canonical_path_cow;
 use crate::{Evidence, Issue, Location, Measurement, Subject, ThresholdComparison};
 
+pub(crate) const ISSUE_ID_PREFIX: &str = "ri7";
+pub(crate) const EVIDENCE_ID_PREFIX: &str = "re7";
+pub(crate) const CONTENT_ID_PREFIX: &str = "rc7";
+
+pub fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
 pub fn issue_id(family: &str, subject: &Subject) -> String {
-    stable_id("ri7", [family, &subject.identity()])
+    stable_id(ISSUE_ID_PREFIX, [family, &subject.identity()])
 }
 
 pub fn evidence_id(rule: &str, semantic_anchor: &str) -> String {
-    stable_id("re7", [rule, semantic_anchor])
+    stable_id(EVIDENCE_ID_PREFIX, [rule, semantic_anchor])
 }
 
 pub fn content_fingerprint(issue: &Issue) -> String {
@@ -34,7 +40,7 @@ pub fn content_fingerprint(issue: &Issue) -> String {
     for evidence in ordered_evidence {
         hash_evidence(&mut digest, evidence);
     }
-    finish_id("rc7", digest)
+    finish_id(CONTENT_ID_PREFIX, digest)
 }
 
 pub(crate) fn evidence_digest(evidence: &Evidence) -> [u8; 32] {
@@ -57,7 +63,7 @@ fn hash_locations(digest: &mut Sha256, locations: &[Location]) {
         .iter()
         .map(|location| {
             (
-                canonical_path(&location.path),
+                canonical_path_cow(&location.path),
                 location.symbol.as_deref().unwrap_or_default(),
             )
         })
@@ -111,122 +117,4 @@ fn hash_part(digest: &mut Sha256, part: &str) {
 fn finish_id(prefix: &str, digest: Sha256) -> String {
     let hash = hex::encode(digest.finalize());
     format!("{prefix}-{}", &hash[..20])
-}
-
-pub fn canonical_path(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    if normalized.is_empty() {
-        return String::new();
-    }
-    let normalized = strip_windows_verbatim_prefix(&normalized);
-    let (prefix, rest, is_abs) = split_canonical_root(&normalized);
-    if prefix == "//?" {
-        return format!("//?/{rest}");
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for part in rest.split('/') {
-        push_canonical_segment(&mut parts, part, is_abs);
-    }
-    format_canonical_parts(prefix, &parts, is_abs)
-}
-
-fn strip_windows_verbatim_prefix(normalized: &str) -> Cow<'_, str> {
-    let Some(rest) = normalized.strip_prefix("//?/") else {
-        return Cow::Borrowed(normalized);
-    };
-    let bytes = rest.as_bytes();
-    if bytes.len() >= 4 && bytes[..3].eq_ignore_ascii_case(b"UNC") && bytes[3] == b'/' {
-        let after_unc = &rest[4..];
-        let mut segs = after_unc.splitn(3, '/');
-        if matches!(
-            (segs.next(), segs.next()),
-            (Some(s), Some(sh)) if !s.is_empty() && s != "?" && s != "." && !sh.is_empty()
-        ) {
-            return Cow::Owned(format!("//{after_unc}"));
-        }
-        return Cow::Borrowed(normalized);
-    }
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
-        return Cow::Borrowed(rest);
-    }
-    Cow::Borrowed(normalized)
-}
-
-fn split_canonical_root(normalized: &str) -> (&str, &str, bool) {
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let is_abs = bytes.get(2) == Some(&b'/');
-        let rest = if is_abs {
-            &normalized[3..]
-        } else {
-            &normalized[2..]
-        };
-        return (&normalized[..2], rest, is_abs);
-    }
-    if let Some(after_unc) = normalized.strip_prefix("//") {
-        let mut segments = after_unc.splitn(3, '/');
-        if let Some(server) = segments.next()
-            && !server.is_empty()
-        {
-            if server == "?" || server == "." {
-                let prefix_len = 2 + server.len();
-                let rest = normalized.get(prefix_len + 1..).unwrap_or("");
-                return (&normalized[..prefix_len], rest, true);
-            }
-            if let Some(share) = segments.next() {
-                if !share.is_empty() {
-                    let prefix_len = 2 + server.len() + 1 + share.len();
-                    let rest = segments.next().unwrap_or("");
-                    return (&normalized[..prefix_len], rest, true);
-                }
-                if let Some(tail) = segments.next() {
-                    let prefix_len = 2 + server.len() + 1;
-                    return (&normalized[..prefix_len], tail, true);
-                }
-            }
-            let prefix_len = 2 + server.len();
-            return (&normalized[..prefix_len], "", true);
-        }
-    }
-    if let Some(rest) = normalized.strip_prefix('/') {
-        return ("/", rest, true);
-    }
-    ("", normalized, false)
-}
-
-fn push_canonical_segment<'a>(parts: &mut Vec<&'a str>, part: &'a str, is_abs: bool) {
-    match part {
-        "" | "." => {}
-        ".." => {
-            if parts.last().is_some_and(|last| *last != "..") {
-                parts.pop();
-            } else if !is_abs {
-                parts.push("..");
-            }
-        }
-        other => parts.push(other),
-    }
-}
-
-fn format_canonical_parts(prefix: &str, parts: &[&str], is_abs: bool) -> String {
-    if prefix == "/" {
-        return if parts.is_empty() {
-            "/".into()
-        } else {
-            format!("/{}", parts.join("/"))
-        };
-    }
-    if !prefix.is_empty() {
-        return match (is_abs, parts.is_empty()) {
-            (true, true) => format!("{prefix}/"),
-            (true, false) => format!("{prefix}/{}", parts.join("/")),
-            (false, true) => prefix.to_owned(),
-            (false, false) => format!("{prefix}{}", parts.join("/")),
-        };
-    }
-    if parts.is_empty() {
-        ".".into()
-    } else {
-        parts.join("/")
-    }
 }

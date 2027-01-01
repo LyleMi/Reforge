@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
 
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{GlobSet, GlobSetBuilder};
 
 use crate::config::{ArchitectureConfig, LayerRuleConfig};
-use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::evidence_analysis::{
+    DetectedEvidenceInput, format_ordinal_key, next_ordinal, related_location,
+};
 use crate::facts::{FileLayerFacts, WorkspaceFacts};
 use crate::model::{DetectedEvidence, DetectedSubject, RelatedLocation, Rule};
+use crate::pathing::compile_architecture_glob;
 
 mod capabilities;
 mod imports;
-use imports::{call_matches, import_matches};
+use imports::{CompiledCallPattern, CompiledImportPattern, normalize_observed_call};
 
 pub(super) fn detect(facts: &WorkspaceFacts, config: &ArchitectureConfig) -> Vec<DetectedEvidence> {
     let mut detections = Vec::new();
@@ -17,7 +20,12 @@ pub(super) fn detect(facts: &WorkspaceFacts, config: &ArchitectureConfig) -> Vec
         evaluate_layer_rule(&facts.layer_facts, layer, &mut detections);
     }
     for capability in &config.capabilities {
-        capabilities::evaluate_capability_rule(&facts.capability_ast, capability, &mut detections);
+        capabilities::evaluate_capability_rule(
+            &facts.capability_ast,
+            &facts.layer_facts,
+            capability,
+            &mut detections,
+        );
     }
     detections
 }
@@ -31,125 +39,134 @@ fn evaluate_layer_rule(
         return;
     };
     let exempt_set = compile_globs(&rule.exempt);
+    let matchers =
+        CompiledRuleMatchers::new(&rule.name, &rule.forbid_import, &rule.forbid_call, None);
 
     for (path, file_facts) in layer_facts {
         if !from_set.is_match(path) || exempt_set.as_ref().is_some_and(|set| set.is_match(path)) {
             continue;
         }
-        check_file_layer_violations(path, &file_facts.imports, rule, MatchTarget::Import, out);
-        if !rule.forbid_call.is_empty() {
-            check_file_layer_violations(path, &file_facts.calls, rule, MatchTarget::Call, out);
-        }
+        matchers.emit_file_violations(path, file_facts, false, out);
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum MatchTarget {
-    Import,
-    Call,
+pub(super) struct CompiledRuleMatchers<'a> {
+    rule_name: &'a str,
+    owners_joined: Option<String>,
+    imports: Vec<CompiledImportPattern<'a>>,
+    calls: Vec<CompiledCallPattern<'a>>,
 }
 
-impl MatchTarget {
-    pub(super) fn matches(self, observed: &str, forbidden: &str) -> bool {
-        match self {
-            Self::Import => import_matches(observed, forbidden),
-            Self::Call => call_matches(observed, forbidden),
-        }
-    }
-
-    pub(super) fn key_segment(self) -> &'static str {
-        match self {
-            Self::Import => "import",
-            Self::Call => "call",
-        }
-    }
-
-    pub(super) fn verb(self) -> &'static str {
-        match self {
-            Self::Import => "importing",
-            Self::Call => "calling",
-        }
-    }
-
-    pub(super) fn emit_violations<'a>(
-        self,
-        rel_path: &str,
-        rule_name: &str,
-        items: impl Iterator<Item = (usize, &'a str)>,
-        forbidden_list: &[String],
+impl<'a> CompiledRuleMatchers<'a> {
+    pub(super) fn new(
+        rule_name: &'a str,
+        forbid_imports: &'a [String],
+        forbid_calls: &'a [String],
         capability_owners: Option<&[String]>,
+    ) -> Self {
+        Self {
+            rule_name,
+            owners_joined: capability_owners.map(|owners| owners.join(", ")),
+            imports: forbid_imports
+                .iter()
+                .filter_map(|item| CompiledImportPattern::compile(item))
+                .collect(),
+            calls: forbid_calls
+                .iter()
+                .filter_map(|item| CompiledCallPattern::compile(item))
+                .collect(),
+        }
+    }
+
+    pub(super) fn emit_file_violations(
+        &self,
+        rel_path: &str,
+        facts: &FileLayerFacts,
+        skip_inline_tests: bool,
         out: &mut Vec<DetectedEvidence>,
     ) {
-        if forbidden_list.is_empty() {
-            return;
+        let is_cap = self.owners_joined.is_some();
+        if !self.imports.is_empty() {
+            let key_prefix = if is_cap {
+                "capability:import"
+            } else {
+                "import"
+            };
+            self.emit_items(
+                rel_path,
+                key_prefix,
+                "importing",
+                facts
+                    .imports
+                    .iter()
+                    .filter(|item| !skip_inline_tests || !item.in_inline_test),
+                |observed, emit| {
+                    let lower = observed.to_ascii_lowercase();
+                    for pattern in &self.imports {
+                        if pattern.matches_lower(&lower) {
+                            emit(pattern.raw);
+                        }
+                    }
+                },
+                out,
+            );
         }
-        let key_prefix = match capability_owners {
-            Some(_) => format!("capability:{}", self.key_segment()),
-            None => self.key_segment().to_string(),
-        };
-        let owners_joined = capability_owners.map(|owners| owners.join(", "));
+        if !self.calls.is_empty() {
+            let key_prefix = if is_cap { "capability:call" } else { "call" };
+            self.emit_items(
+                rel_path,
+                key_prefix,
+                "calling",
+                facts
+                    .calls
+                    .iter()
+                    .filter(|item| !skip_inline_tests || !item.in_inline_test),
+                |observed, emit| {
+                    let normalized = normalize_observed_call(observed);
+                    for pattern in &self.calls {
+                        if pattern.matches_normalized(&normalized) {
+                            emit(pattern.raw);
+                        }
+                    }
+                },
+                out,
+            );
+        }
+    }
+
+    fn emit_items<'b>(
+        &self,
+        rel_path: &str,
+        key_prefix: &str,
+        verb: &str,
+        items: impl Iterator<Item = &'b crate::facts::AstSymbolOccurrence>,
+        mut for_each_match: impl FnMut(&str, &mut dyn FnMut(&'a str)),
+        out: &mut Vec<DetectedEvidence>,
+    ) {
         let mut ordinals = BTreeMap::<&str, usize>::new();
-        for (line_no, observed) in items {
-            for forbidden in forbidden_list {
-                if !self.matches(observed, forbidden) {
-                    continue;
-                }
-                let ord = next_ordinal(&mut ordinals, forbidden.as_str());
-                let message = match &owners_joined {
+        for item in items {
+            for_each_match(item.text.as_str(), &mut |forbidden: &'a str| {
+                let ord = next_ordinal(&mut ordinals, forbidden);
+                let message = match &self.owners_joined {
                     Some(owners) => format!(
-                        "architecture capability `{rule_name}` forbids {} `{forbidden}` in {rel_path} outside [{owners}]",
-                        self.verb()
+                        "architecture capability `{}` forbids {verb} `{forbidden}` in {rel_path} outside [{owners}]",
+                        self.rule_name
                     ),
                     None => format!(
-                        "architecture layer `{rule_name}` forbids {} `{forbidden}` in {rel_path}",
-                        self.verb()
+                        "architecture layer `{}` forbids {verb} `{forbidden}` in {rel_path}",
+                        self.rule_name
                     ),
                 };
                 out.push(contract_detection(
                     rel_path,
-                    line_no,
-                    rule_name,
-                    format_ordinal_key(&key_prefix, forbidden, ord),
+                    item.line,
+                    self.rule_name,
+                    format_ordinal_key(key_prefix, forbidden, ord),
                     message,
                     Vec::new(),
                 ));
-            }
+            });
         }
-    }
-}
-
-fn check_file_layer_violations(
-    rel_path: &str,
-    items: &[(usize, String)],
-    rule: &LayerRuleConfig,
-    target: MatchTarget,
-    out: &mut Vec<DetectedEvidence>,
-) {
-    let forbidden_list = match target {
-        MatchTarget::Import => &rule.forbid_import,
-        MatchTarget::Call => &rule.forbid_call,
-    };
-    target.emit_violations(
-        rel_path,
-        &rule.name,
-        items.iter().map(|(line, text)| (*line, text.as_str())),
-        forbidden_list,
-        None,
-        out,
-    );
-}
-
-pub(super) fn next_ordinal<K: Ord>(ordinals: &mut BTreeMap<K, usize>, key: K) -> usize {
-    let ord = ordinals.entry(key).or_insert(0);
-    *ord += 1;
-    *ord
-}
-
-pub(super) fn format_ordinal_key(prefix: &str, item: &str, ordinal: usize) -> String {
-    if ordinal == 1 {
-        format!("{prefix}:{item}")
-    } else {
-        format!("{prefix}:{item}#{ordinal}")
     }
 }
 
@@ -162,12 +179,12 @@ pub(super) fn contract_detection(
     mut related: Vec<RelatedLocation>,
 ) -> DetectedEvidence {
     if related.is_empty() {
-        related.push(RelatedLocation {
-            path: path.to_string(),
+        related.push(related_location(
+            path,
             line,
-            name: Some(rule_name.to_string()),
-            entity_key: Some(format!("contract:{rule_name}:{path}:{discriminator}")),
-        });
+            Some(rule_name.to_string()),
+            Some(format!("contract:{rule_name}:{path}:{discriminator}")),
+        ));
     }
     DetectedEvidence::from(
         DetectedEvidenceInput::with_subject(
@@ -193,15 +210,11 @@ pub(super) fn compile_scope_globs(patterns: &[String]) -> CompiledScopeGlobs {
     let mut non_empty = 0usize;
     let mut added = 0usize;
     for pattern in patterns {
-        let normalized = crate::pathing::normalize_glob_pattern(pattern);
-        if normalized.is_empty() {
+        if crate::pathing::normalize_glob_pattern(pattern).is_empty() {
             continue;
         }
         non_empty += 1;
-        if let Ok(glob) = GlobBuilder::new(&normalized)
-            .backslash_escape(false)
-            .build()
-        {
+        if let Ok(glob) = compile_architecture_glob(pattern) {
             builder.add(glob);
             added += 1;
         }

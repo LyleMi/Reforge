@@ -7,18 +7,15 @@ use anyhow::Result;
 
 use crate::index::SourceFile;
 use crate::model::{DirectoryRawMetric, SourceFailure, SourceFailureReason};
-use crate::pathing::{display_path, normalize_lookup_path, relative_path};
+use crate::pathing::{display_path, relative_path};
 
 use super::file_analysis::{ScannedFileOutcome, analyze_loaded_source_file, is_supported_source};
-use super::progress::{ProgressSink, report_file_scan_progress};
 use super::{ExecutionPlan, SourceOverrides, WorkspaceIndex, WorkspacePlan};
 
 pub(super) fn scan_sources(
     root: &Path,
     mut source_plan: WorkspacePlan,
     execution: ExecutionPlan,
-    total_source_files: Option<usize>,
-    progress: &mut dyn ProgressSink,
     source_overrides: &SourceOverrides,
     scan: &mut WorkspaceIndex,
 ) -> Result<()> {
@@ -30,9 +27,8 @@ pub(super) fn scan_sources(
 
     let files = &source_plan.source_files;
     let outcomes = scan_files_parallel(root, files, execution, source_overrides)?;
-    for (index, (path, outcome)) in files.iter().zip(outcomes).enumerate() {
+    for outcome in outcomes {
         record_file_outcome(scan, outcome);
-        report_file_scan_progress(progress, index + 1, total_source_files, path);
     }
     scan.source_failures
         .sort_by(|l, r| l.path.cmp(&r.path).then_with(|| l.reason.cmp(&r.reason)));
@@ -59,6 +55,9 @@ fn record_file_outcome(scan: &mut WorkspaceIndex, outcome: ScannedFileOutcome) {
             scan.raw_metrics.types.extend(analyzed.types);
             if let Some(parsed) = analyzed.parsed {
                 scan.parsed_sources.push(parsed);
+            }
+            if let Some(partial) = analyzed.partial_parsed {
+                scan.partial_parsed_sources.push(partial);
             }
             if let Some(failure) = analyzed.parse_failure {
                 scan.parse_failures.push(failure);
@@ -124,7 +123,7 @@ fn scan_single_file(
     source_overrides: &SourceOverrides,
 ) -> Result<ScannedFileOutcome> {
     let display = relative_path(root, &display_path(path));
-    let text_result = match source_overrides.get(&normalize_lookup_path(path)) {
+    let text_result = match source_overrides.get(path) {
         Some(None) => return Ok(ScannedFileOutcome::Skipped),
         Some(Some(bytes)) => decode_source_bytes(bytes),
         None => fs::read(path)
@@ -246,9 +245,12 @@ mod walk_tests {
 
         let overrides = SourceOverrides::new(
             &BTreeMap::from([
-                (normalize_lookup_path(&root.join("wide.rs")), Some(utf16)),
                 (
-                    normalize_lookup_path(&root.join("bad.rs")),
+                    crate::pathing::normalize_lookup_path(&root.join("wide.rs")),
+                    Some(utf16),
+                ),
+                (
+                    crate::pathing::normalize_lookup_path(&root.join("bad.rs")),
                     Some(vec![0x80, 0xff]),
                 ),
             ]),
@@ -257,7 +259,8 @@ mod walk_tests {
         );
         assert!(matches!(
             scan_single_file(&root, &root.join("wide.rs"), exec, &overrides).unwrap(),
-            ScannedFileOutcome::Analyzed(a) if a.functions.len() == 1
+            ScannedFileOutcome::Analyzed(a)
+                if a.parsed.is_some() && a.source_file.source.as_ref() == "pub fn w() {}\n"
         ));
         assert!(matches!(
             scan_single_file(&root, &root.join("bad.rs"), exec, &overrides).unwrap(),

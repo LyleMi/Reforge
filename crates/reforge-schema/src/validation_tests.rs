@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
+use crate::test_support::{
+    default_provenance, large_file_issue_with_evidence, observed_rule, report_with_coverage,
+};
 use crate::{
     AnalysisCoverage, AnalysisProvenance, BaselineComparison, BaselineEntry, BaselineState,
     CapabilityReceipt, CoverageLimitation, CoverageStatus, EntityRef, Evidence, Issue, IssueInput,
-    IssueKind, LanguageCoverage, Location, Measurement, Producer, Report, ReportInput,
-    RuleActivation, RuleExecution, RuleMaturity, RuleProvenance, Subject, SuppressionSummary,
-    Target, ThresholdComparison, canonical_path, content_fingerprint, default_provenance,
+    IssueKind, LanguageCoverage, Location, Measurement, Report, RuleActivation, RuleExecution,
+    RuleMaturity, RuleProvenance, Subject, ThresholdComparison, canonical_path,
+    content_fingerprint,
 };
 use BaselineState::{Absent, New, Unchanged, Unknown};
 use CoverageStatus::{NotApplicable, Observed, Partial, Unsupported};
@@ -63,7 +66,7 @@ fn rule(
 }
 
 fn obs_rule() -> RuleExecution {
-    rule(Observed, Enable, vec![])
+    observed_rule(RuleMaturity::Preview)
 }
 
 fn cov_mut(r: &mut Report) -> &mut AnalysisCoverage {
@@ -154,33 +157,7 @@ fn single_issue_report(evidence: Vec<Evidence>) -> Report {
             limitations: Vec::new(),
         },
     )]);
-    let issues = vec![Issue::new(IssueInput {
-        kind: IssueKind::Advisory,
-        analysis: "codebase".into(),
-        family: LF.into(),
-        subject: Subject::File {
-            entity: EntityRef::new("file", "./src\\lib.rs", None),
-        },
-        title: "Large file: src/lib.rs".into(),
-        guidance: "Split cohesive responsibilities.".into(),
-        evidence,
-    })];
-    Report::new(ReportInput {
-        producer: Producer {
-            name: "reforge.analyze".into(),
-            version: "1".into(),
-            revision: None,
-        },
-        target: Target {
-            root: "/tmp/checkout".into(),
-            workspace_identity: "rw5-test".into(),
-            source_revision: None,
-        },
-        provenance: default_provenance(&coverage, &issues),
-        suppression: SuppressionSummary::default(),
-        coverage,
-        issues,
-    })
+    report_with_coverage(coverage, vec![large_file_issue_with_evidence(evidence)])
 }
 
 fn large_file_report() -> Report {

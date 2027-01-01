@@ -3,19 +3,17 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
-use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::evidence_analysis::{DetectedEvidenceInput, related_location};
 use crate::index::{ParsedSourceFile, is_test_path};
 use crate::lang::{LanguageFamily, expand_rust_use_argument};
 use crate::model::{
     DependencyGraphSnapshot, DetectedEvidence, DetectedMeasurement, MetricId, PERCENT_SCALE, Rule,
     UNIT_FILES,
 };
-use crate::pathing::{RustScopeTarget, is_rust_crate_root_file};
+use crate::pathing::{is_dir_or_ancestor, is_rust_crate_root_file, parent_dir, relative_path};
 
-use super::super::ast_helpers::{FileAst, parent_dir, rel_path_str};
-use super::{
-    ResolvedRustVisibility, is_parent_basename, related_location, resolve_rust_item_visibility,
-};
+use super::super::ast_helpers::FileAst;
+use super::{ResolvedRustVisibility, resolve_rust_item_visibility};
 
 const MIN_SHRED_SIBLINGS: usize = 3;
 const MIN_CLUSTER_COUPLING_PERCENT: usize = 75;
@@ -109,8 +107,8 @@ pub(super) fn detect(
     let mut outgoing = EdgeMap::new();
     let mut incoming = EdgeMap::new();
     for edge in &dep_graph.edges {
-        let from = rel_path_str(root, &edge.from);
-        let to = rel_path_str(root, &edge.to);
+        let from = relative_path(root, &edge.from);
+        let to = relative_path(root, &edge.to);
         if from != to {
             outgoing.entry(from.clone()).or_default().insert(to.clone());
             incoming.entry(to).or_default().insert(from);
@@ -120,7 +118,7 @@ pub(super) fn detect(
     let mut signals_by_path: BTreeMap<String, FileSignals> = BTreeMap::new();
     let mut files_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (path, file) in eligible {
-        let dir = parent_dir(path);
+        let dir = parent_dir(path).to_string();
         let crate_root = rust_crate_roots
             .get(path.as_str())
             .map_or("", String::as_str);
@@ -199,25 +197,6 @@ fn select_parent_path(
         .map(|(_, path)| path.clone())
 }
 
-fn parent_basename_rank(path: &str) -> Option<usize> {
-    if !is_parent_basename(path) {
-        return None;
-    }
-    let base = path.rsplit('/').next().unwrap_or(path);
-    let rank = match base {
-        "mod.rs" => 0,
-        "lib.rs" => 1,
-        "main.rs" => 2,
-        "index.ts" => 3,
-        "index.tsx" => 4,
-        "index.js" => 5,
-        "index.jsx" => 6,
-        "__init__.py" => 8,
-        _ => 7,
-    };
-    Some(rank)
-}
-
 fn evaluate_directory_cluster(
     dir: &str,
     parent_path: &str,
@@ -276,15 +255,15 @@ fn evaluate_directory_cluster(
     let mut related_locations = vec![related_location(
         parent_path,
         1,
-        parent_label,
-        entity_key(parent_path),
+        Some(parent_label),
+        Some(entity_key(parent_path)),
     )];
     for (path, reason) in &stats.shredded {
         related_locations.push(related_location(
             path,
             1,
-            format!("shredded sibling ({reason})"),
-            entity_key(path),
+            Some(format!("shredded sibling ({reason})")),
+            Some(entity_key(path)),
         ));
     }
 
@@ -334,15 +313,11 @@ fn record_cluster_child(
         stats.line_counts.push(child_signals.line_count);
         stats.sibling_edges += sibling_out_count;
         stats.super_glob_files += usize::from(child_signals.has_super_glob);
-        for type_name in &child_signals.inherent_impls {
-            if parent_signals.defined_types.contains(type_name)
-                && !child_signals.defined_types.contains(type_name)
-            {
-                *stats
-                    .split_impl_counts
-                    .entry(type_name.clone())
-                    .or_default() += 1;
-            }
+        for type_name in split_parent_impls(child_signals, &parent_signals.defined_types) {
+            *stats
+                .split_impl_counts
+                .entry(type_name.to_string())
+                .or_default() += 1;
         }
         stats.shredded.push((child_path.to_string(), reason));
         return;
@@ -375,6 +350,19 @@ fn record_cluster_child(
     }
 }
 
+fn split_parent_impls<'a>(
+    signals: &'a FileSignals,
+    parent_types: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a str> {
+    signals
+        .inherent_impls
+        .iter()
+        .filter(|type_name| {
+            parent_types.contains(*type_name) && !signals.defined_types.contains(*type_name)
+        })
+        .map(String::as_str)
+}
+
 fn rust_shred_reason(signals: &FileSignals, parent_types: &BTreeSet<String>) -> Option<String> {
     let RustVisibilityCounts {
         public,
@@ -384,9 +372,8 @@ fn rust_shred_reason(signals: &FileSignals, parent_types: &BTreeSet<String>) -> 
     } = signals.visibility;
     let parent_restricted = super_visible + scoped_restricted;
     let restricted_label = format_restricted_label(super_visible, scoped_restricted);
-    if let Some(type_name) = signals.inherent_impls.iter().find(|type_name| {
-        parent_types.contains(*type_name) && !signals.defined_types.contains(*type_name)
-    }) && public <= parent_restricted
+    if let Some(type_name) = split_parent_impls(signals, parent_types).next()
+        && public <= parent_restricted
     {
         return Some(format!("impl {type_name}, {restricted_label}"));
     }
@@ -415,26 +402,16 @@ fn record_rust_item_visibility(
 ) {
     match resolve_rust_item_visibility(item, ast, crate_root, known_paths) {
         Some(ResolvedRustVisibility::Public) => counts.public += 1,
-        Some(
-            ResolvedRustVisibility::Crate
-            | ResolvedRustVisibility::Super(RustScopeTarget::CrateRoot)
-            | ResolvedRustVisibility::Restricted(RustScopeTarget::CrateRoot),
-        ) => counts.crate_visible += 1,
-        Some(ResolvedRustVisibility::Super(_)) => counts.super_visible += 1,
-        Some(ResolvedRustVisibility::Restricted(RustScopeTarget::ScopedDir(scope_dir)))
-            if is_dir_or_ancestor(dir, &scope_dir) =>
-        {
+        Some(ResolvedRustVisibility::Crate) => counts.crate_visible += 1,
+        Some(ResolvedRustVisibility::Scoped { is_super: true, .. }) => counts.super_visible += 1,
+        Some(ResolvedRustVisibility::Scoped {
+            is_super: false,
+            dir: scope_dir,
+        }) if is_dir_or_ancestor(&scope_dir, dir) => {
             counts.scoped_restricted += 1;
         }
         _ => {}
     }
-}
-
-fn is_dir_or_ancestor(dir: &str, scope_dir: &str) -> bool {
-    dir == scope_dir
-        || dir
-            .strip_prefix(scope_dir)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn extract_file_signals(
@@ -512,4 +489,28 @@ fn extract_file_signals(
         }
     }
     signals
+}
+
+fn parent_basename_rank(path: &str) -> Option<usize> {
+    let base = path.rsplit('/').next().unwrap_or(path);
+    match base {
+        "mod.rs" => Some(0),
+        "lib.rs" => Some(1),
+        "main.rs" => Some(2),
+        "index.ts" => Some(3),
+        "index.tsx" => Some(4),
+        "index.js" => Some(5),
+        "index.jsx" => Some(6),
+        "__init__.py" => Some(8),
+        _ if !base.ends_with(".rs")
+            && base.rsplit_once('.').map_or(base, |(stem, _)| stem) == "index" =>
+        {
+            Some(7)
+        }
+        _ => None,
+    }
+}
+
+fn is_parent_basename(path: &str) -> bool {
+    parent_basename_rank(path).is_some()
 }

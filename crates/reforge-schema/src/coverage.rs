@@ -1,6 +1,24 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+pub const LIMITATION_UNSUPPORTED_LANGUAGE: &str = "unsupported_language";
+pub const LIMITATION_PARSE_FAILURE: &str = "parse_failure";
+pub const LIMITATION_POLICY_NOT_CONFIGURED: &str = "policy_not_configured";
+pub const LIMITATION_SOURCE_READ_FAILURE: &str = "source_read_failure";
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReceiptRef<'a> {
+    pub status: CoverageStatus,
+    pub limitations: &'a [CoverageLimitation],
+}
+
+impl ReceiptRef<'_> {
+    pub(crate) fn is_degraded(self) -> bool {
+        self.status.is_degraded() || !self.limitations.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,7 +55,11 @@ impl CoverageStatus {
         matches!(self, Self::Observed | Self::Partial)
     }
 
-    pub fn rank(self) -> u8 {
+    pub const fn is_degraded(self) -> bool {
+        matches!(self, Self::Partial | Self::Unsupported)
+    }
+
+    const fn rank(self) -> u8 {
         match self {
             Self::Observed => 3,
             Self::Partial => 2,
@@ -65,6 +87,29 @@ pub struct LanguageCoverage {
     pub limitations: Vec<CoverageLimitation>,
 }
 
+impl LanguageCoverage {
+    pub(crate) fn as_receipt(&self) -> ReceiptRef<'_> {
+        ReceiptRef {
+            status: self.status,
+            limitations: &self.limitations,
+        }
+    }
+
+    pub(crate) fn is_degraded(&self) -> bool {
+        self.as_receipt().is_degraded()
+            || self
+                .capabilities
+                .values()
+                .any(|cap| cap.as_receipt().is_degraded())
+    }
+
+    pub(crate) fn has_degraded_capability_status(&self) -> bool {
+        self.capabilities
+            .values()
+            .any(|cap| cap.status.is_degraded())
+    }
+}
+
 impl Default for LanguageCoverage {
     fn default() -> Self {
         Self {
@@ -85,7 +130,16 @@ pub struct CapabilityReceipt {
     pub limitations: Vec<CoverageLimitation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl CapabilityReceipt {
+    pub(crate) fn as_receipt(&self) -> ReceiptRef<'_> {
+        ReceiptRef {
+            status: self.status,
+            limitations: &self.limitations,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageObservation {
     pub name: String,
@@ -127,6 +181,36 @@ pub struct RuleExecution {
     pub limitations: Vec<CoverageLimitation>,
 }
 
+impl RuleExecution {
+    pub const fn is_active(&self) -> bool {
+        self.enabled_source.is_active()
+    }
+
+    pub(crate) fn as_receipt(&self) -> ReceiptRef<'_> {
+        ReceiptRef {
+            status: self.status,
+            limitations: &self.limitations,
+        }
+    }
+
+    /// Returns whether this rule's coverage receipt satisfies strict gate completeness
+    /// (`Observed` or `NotApplicable` with no limitations, or `Partial` solely due to
+    /// `unsupported_language`).
+    pub fn has_complete_gate_coverage(&self) -> bool {
+        match self.status {
+            CoverageStatus::Observed | CoverageStatus::NotApplicable => self.limitations.is_empty(),
+            CoverageStatus::Partial => {
+                !self.limitations.is_empty()
+                    && self
+                        .limitations
+                        .iter()
+                        .all(|limitation| limitation.code == LIMITATION_UNSUPPORTED_LANGUAGE)
+            }
+            CoverageStatus::Unsupported => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleActivation {
@@ -147,6 +231,10 @@ impl RuleActivation {
             Self::Internal => "internal",
         }
     }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
 }
 
 impl std::fmt::Display for RuleActivation {
@@ -155,7 +243,7 @@ impl std::fmt::Display for RuleActivation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageLimitation {
     pub code: String,
@@ -177,29 +265,56 @@ pub struct AnalysisCoverage {
 }
 
 impl AnalysisCoverage {
+    pub(crate) fn as_receipt(&self) -> ReceiptRef<'_> {
+        ReceiptRef {
+            status: self.status,
+            limitations: &self.limitations,
+        }
+    }
+
+    pub fn has_degraded_child_status(&self) -> bool {
+        self.languages
+            .values()
+            .any(|lang| lang.status.is_degraded() || lang.has_degraded_capability_status())
+            || self
+                .rules
+                .values()
+                .any(|rule| rule.is_active() && rule.status.is_degraded())
+    }
+
     /// Aggregates `unresolved_*` limitation counts across analysis, language, and active
     /// (non-`Disabled`) rule receipts without double-counting shared rule or per-language
     /// capability receipts.
     pub fn unresolved_limitation_counts(&self) -> BTreeMap<String, usize> {
-        self.aggregate_limitations_inner()
+        self.aggregate_limitations_inner(false)
             .into_iter()
             .filter(|(code, _)| code.starts_with("unresolved_"))
-            .map(|(code, lim)| (code, lim.count))
+            .map(|(code, (count, _))| (code.to_owned(), count))
             .collect()
     }
 
     /// Aggregates analysis-level, per-language (including capabilities), and active
     /// (non-`Disabled`) rule limitations without double-counting within a language.
     pub fn aggregate_limitations(&self) -> Vec<CoverageLimitation> {
-        self.aggregate_limitations_inner().into_values().collect()
+        self.aggregate_limitations_inner(true)
+            .into_iter()
+            .map(|(code, (count, message))| CoverageLimitation {
+                code: code.to_owned(),
+                count,
+                message: message.into_owned(),
+            })
+            .collect()
     }
 
-    fn aggregate_limitations_inner(&self) -> BTreeMap<String, CoverageLimitation> {
-        let mut by_code = BTreeMap::<String, CoverageLimitation>::new();
+    fn aggregate_limitations_inner(
+        &self,
+        format_messages: bool,
+    ) -> BTreeMap<&str, (usize, Cow<'_, str>)> {
+        let mut by_code = BTreeMap::<&str, (usize, Cow<'_, str>)>::new();
         merge_slice_max(&mut by_code, &self.limitations);
-        merge_language_limitations(&mut by_code, &self.languages);
+        merge_language_limitations(&mut by_code, &self.languages, format_messages);
         for rule in self.rules.values() {
-            if rule.enabled_source != RuleActivation::Disabled {
+            if rule.is_active() {
                 merge_slice_max(&mut by_code, &rule.limitations);
             }
         }
@@ -207,50 +322,55 @@ impl AnalysisCoverage {
     }
 }
 
-fn merge_language_limitations(
-    by_code: &mut BTreeMap<String, CoverageLimitation>,
-    languages: &BTreeMap<String, LanguageCoverage>,
+fn merge_language_limitations<'a>(
+    by_code: &mut BTreeMap<&'a str, (usize, Cow<'a, str>)>,
+    languages: &'a BTreeMap<String, LanguageCoverage>,
+    format_messages: bool,
 ) {
-    let mut lang_totals = BTreeMap::<String, (usize, Vec<(&str, usize)>, String)>::new();
+    let mut lang_totals = BTreeMap::<&'a str, (usize, Vec<(&'a str, usize)>, Cow<'a, str>)>::new();
     for (lang_name, receipt) in languages {
-        let mut per_lang = BTreeMap::<String, CoverageLimitation>::new();
+        let mut per_lang = BTreeMap::<&'a str, (usize, Cow<'a, str>)>::new();
         merge_slice_max(&mut per_lang, &receipt.limitations);
         for cap in receipt.capabilities.values() {
             merge_slice_max(&mut per_lang, &cap.limitations);
         }
-        for (code, lim) in per_lang {
+        for (code, (count, message)) in per_lang {
             let entry = lang_totals
                 .entry(code)
-                .or_insert_with(|| (0, Vec::new(), lim.message));
-            entry.0 = entry.0.saturating_add(lim.count);
-            entry.1.push((lang_name.as_str(), lim.count));
+                .or_insert_with(|| (0, Vec::new(), message));
+            entry.0 = entry.0.saturating_add(count);
+            entry.1.push((lang_name.as_str(), count));
         }
     }
     for (code, (total_count, langs, first_message)) in lang_totals {
-        let message = if code == "unsupported_language" {
+        let message = if !format_messages {
+            Cow::Borrowed("")
+        } else if code == LIMITATION_UNSUPPORTED_LANGUAGE {
             let names: Vec<&str> = langs.iter().map(|(lang, _)| *lang).collect();
-            format!("unsupported language(s) skipped: {}", names.join(", "))
+            Cow::Owned(format!(
+                "unsupported language(s) skipped: {}",
+                names.join(", ")
+            ))
         } else if langs.len() > 1 {
             let breakdown: Vec<String> = langs
                 .iter()
                 .map(|(lang, count)| format!("{lang}: {count}"))
                 .collect();
-            format!(
+            Cow::Owned(format!(
                 "{total_count} `{code}` limitation(s) across {} languages ({})",
                 langs.len(),
                 breakdown.join(", ")
-            )
+            ))
         } else {
             first_message
         };
-        merge_limitation(by_code, &code, total_count, &message, true);
+        merge_limitation(by_code, code, total_count, message, true);
     }
 }
 
-fn merge_slice_max(
-    by_code: &mut BTreeMap<String, CoverageLimitation>,
+pub(crate) fn sum_slice_limitations(
     limitations: &[CoverageLimitation],
-) {
+) -> BTreeMap<&str, (usize, &str)> {
     let mut slice_totals = BTreeMap::<&str, (usize, &str)>::new();
     for lim in limitations {
         if lim.code.is_empty() || lim.count == 0 {
@@ -261,29 +381,32 @@ fn merge_slice_max(
             .and_modify(|(count, _)| *count = count.saturating_add(lim.count))
             .or_insert((lim.count, lim.message.as_str()));
     }
-    for (code, (count, message)) in slice_totals {
-        merge_limitation(by_code, code, count, message, false);
+    slice_totals
+}
+
+fn merge_slice_max<'a>(
+    by_code: &mut BTreeMap<&'a str, (usize, Cow<'a, str>)>,
+    limitations: &'a [CoverageLimitation],
+) {
+    for (code, (count, message)) in sum_slice_limitations(limitations) {
+        merge_limitation(by_code, code, count, Cow::Borrowed(message), false);
     }
 }
 
-fn merge_limitation(
-    by_code: &mut BTreeMap<String, CoverageLimitation>,
-    code: &str,
+fn merge_limitation<'a>(
+    by_code: &mut BTreeMap<&'a str, (usize, Cow<'a, str>)>,
+    code: &'a str,
     count: usize,
-    message: &str,
+    message: Cow<'a, str>,
     prefer_on_tie: bool,
 ) {
     by_code
-        .entry(code.to_owned())
-        .and_modify(|existing| {
-            if count > existing.count || (prefer_on_tie && count == existing.count) {
-                existing.count = count;
-                existing.message = message.to_owned();
+        .entry(code)
+        .and_modify(|(existing_count, existing_msg)| {
+            if count > *existing_count || (prefer_on_tie && count == *existing_count) {
+                *existing_count = count;
+                *existing_msg = message.clone();
             }
         })
-        .or_insert_with(|| CoverageLimitation {
-            code: code.to_owned(),
-            count,
-            message: message.to_owned(),
-        });
+        .or_insert((count, message));
 }

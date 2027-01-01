@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::evidence_analysis::{DetectedEvidenceInput, file_related_location};
 use crate::index::SourceFile;
-use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule, UNIT_FILES};
+
+pub(crate) const RULES: &[Rule] = &[Rule::DuplicateFile];
 
 /// Hash first, then compare full decoded contents. No source-pair matrix or
 /// syntax parsing is required, including for large generated case snapshots.
@@ -50,18 +52,15 @@ fn detection(group: &[&SourceFile], min_lines: usize) -> DetectedEvidence {
         Rule::DuplicateFile, &first.display_path, Some(1),
         format!("{} files contain identical decoded source ({} bytes each); review shared ownership or document intentional template/snapshot copies", group.len(), first.source.len()),
         vec![
-            DetectedMeasurement::measurement(MetricId::GroupSize, group.len(), "files"),
+            DetectedMeasurement::measurement(MetricId::GroupSize, group.len(), UNIT_FILES),
             DetectedMeasurement::threshold(MetricId::FileLoc, first.source.lines().count(), min_lines, "lines"),
         ],
-    ).with_related_locations(group.iter().map(|file| RelatedLocation {
-        path: file.display_path.clone(),
-        line: 1,
-        name: None,
-        entity_key: Some(format!(
-            "file:{}",
-            crate::pathing::normalize_control_path(&file.display_path)
-        )),
-    }).collect()).into()
+    ).with_related_locations(
+        group
+            .iter()
+            .map(|file| file_related_location(&file.display_path, None))
+            .collect(),
+    ).into()
 }
 
 #[cfg(test)]

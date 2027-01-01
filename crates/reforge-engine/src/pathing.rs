@@ -1,12 +1,24 @@
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
-use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
+use anyhow::{Context, Result, bail};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+
+mod git;
+mod rust_modules;
+
+#[cfg(test)]
+pub(crate) use git::canonicalize_remote_url;
+pub(crate) use git::{git_path, git_revision, workspace_identity};
+pub(crate) use rust_modules::{
+    RustScopeTarget, is_rust_crate_root_file, resolve_rust_restricted_scope,
+    rust_ancestor_scope_target, rust_crate_root, rust_crate_source_root, rust_module_directory,
+    rust_module_subtree_prefix, rust_subtree_contains_file,
+};
 
 pub(crate) fn normalize_glob_pattern(pattern: &str) -> String {
-    let normalized = pattern.replace('\\', "/");
-    let mut trimmed = normalized.as_str();
+    let normalized = reforge_schema::normalize_slashes(pattern);
+    let mut trimmed = normalized.as_ref();
     while let Some(rest) = trimmed
         .strip_prefix('/')
         .or_else(|| trimmed.strip_prefix("./"))
@@ -16,44 +28,108 @@ pub(crate) fn normalize_glob_pattern(pattern: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
-pub(crate) fn normalize_path_text(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    if normalized
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("//?/unc/"))
-    {
-        format!("//{}", &normalized[8..])
-    } else if let Some(rest) = normalized.strip_prefix("//?/") {
-        rest.to_owned()
-    } else {
-        normalized
+pub(crate) fn compile_architecture_glob(pattern: &str) -> Result<Glob> {
+    let normalized = normalize_glob_pattern(pattern);
+    if normalized.is_empty() {
+        bail!("invalid empty glob `{pattern}`");
+    }
+    GlobBuilder::new(&normalized)
+        .backslash_escape(false)
+        .build()
+        .map_err(|error| anyhow::anyhow!("invalid glob `{pattern}`: {error}"))
+}
+
+pub(crate) fn compile_ignore_glob_set(patterns: &[String]) -> Result<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for (index, original) in patterns.iter().enumerate() {
+        let normalized = normalize_glob_pattern(original);
+        let pattern = normalized.as_str();
+        // Preserve empty-exclusion semantics.
+        if pattern.is_empty() {
+            continue;
+        }
+        // `cases/**` also matches `cases` so directory traversal can prune the entire subtree.
+        for candidate in std::iter::once(pattern).chain(pattern.strip_suffix("/**")) {
+            let glob = GlobBuilder::new(candidate)
+                .literal_separator(true)
+                .backslash_escape(false)
+                .build()
+                .with_context(|| {
+                    format!("scope.ignore-paths[{index}] contains invalid glob {original:?}")
+                })?;
+            builder.add(glob);
+        }
+    }
+    builder.build().context("failed to compile ignore paths")
+}
+
+pub(crate) fn normalize_path_text(path: &str) -> Cow<'_, str> {
+    match reforge_schema::normalize_slashes(path) {
+        Cow::Borrowed(s) => reforge_schema::strip_windows_verbatim_prefix(s),
+        Cow::Owned(owned) => match reforge_schema::strip_windows_verbatim_prefix(&owned) {
+            Cow::Borrowed(s) if s.len() == owned.len() => Cow::Owned(owned),
+            other => Cow::Owned(other.into_owned()),
+        },
     }
 }
 
-pub(crate) fn normalize_control_path(path: &str) -> String {
+pub fn dir_of_path(path: &Path) -> &Path {
+    if path.is_file() {
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            Some(_) => Path::new("."),
+            None => path,
+        }
+    } else if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
+}
+
+pub(crate) fn relative_or_original<'a>(path: &'a Path, root: &Path) -> Cow<'a, Path> {
+    match strip_root_prefix(path, root) {
+        Some(rel) => Cow::Owned(rel),
+        None => Cow::Borrowed(path),
+    }
+}
+
+pub(crate) fn parent_dir(path: &str) -> &str {
+    path.rsplit_once('/').map_or(".", |(parent, _)| parent)
+}
+
+pub(crate) fn is_dir_or_ancestor(ancestor: &str, dir: &str) -> bool {
+    ancestor == "."
+        || dir == ancestor
+        || dir
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn normalize_control_path(path: &str) -> String {
     let normalized = normalize_path_text(path);
-    let mut trimmed = normalized.as_str();
-    while let Some(rest) = trimmed.strip_prefix("./") {
-        trimmed = rest;
-    }
-    trimmed.trim_end_matches('/').to_string()
+    normalized
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
 }
 
-pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim path prefixes while preserving normal paths.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
-    if text
+    let stripped = if text
         .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\unc\"))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\unc\"))
     {
-        PathBuf::from(format!(r"\\{}", &text[8..]))
-    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
+        Some(format!(r"\\{}", &text[8..]))
     } else {
-        path.to_path_buf()
-    }
+        text.strip_prefix(r"\\?\").map(str::to_owned)
+    };
+    stripped.map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
-pub(crate) fn resolve_scan_root(path: &Path) -> Result<PathBuf> {
+/// Canonicalize a scan root path and strip any Windows verbatim prefix.
+pub fn resolve_scan_root(path: &Path) -> Result<PathBuf> {
     let canonical = path
         .canonicalize()
         .with_context(|| format!("failed to resolve path {}", path.display()))?;
@@ -61,11 +137,12 @@ pub(crate) fn resolve_scan_root(path: &Path) -> Result<PathBuf> {
 }
 
 pub(crate) fn display_path(path: &Path) -> String {
-    normalize_path_text(&path.to_string_lossy())
+    normalize_path_text(&path.to_string_lossy()).into_owned()
 }
 
-/// Lexically normalize `.` and `..` path components without touching the filesystem.
-pub(crate) fn normalize_lookup_path(path: &Path) -> PathBuf {
+/// Lexically normalize `.` and `..` path components for deterministic lookup keys
+/// without touching the filesystem.
+pub fn normalize_lookup_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     let mut has_root = false;
     for component in path.components() {
@@ -88,17 +165,8 @@ pub(crate) fn normalize_lookup_path(path: &Path) -> PathBuf {
     out
 }
 
-fn is_windows_drive(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/'
-}
-
-fn is_unc_path(path: &str) -> bool {
-    path.starts_with("//") && path.as_bytes().get(2).is_some_and(|&b| b != b'/')
-}
-
 pub(crate) fn is_windows_absolute(path: &str) -> bool {
-    is_windows_drive(path) || is_unc_path(path)
+    reforge_schema::is_windows_drive_absolute(path) || reforge_schema::is_unc_path(path)
 }
 
 pub(crate) fn is_normalized_absolute(path: &str) -> bool {
@@ -112,240 +180,18 @@ pub(crate) fn paths_equal_normalized(left: &str, right: &str) -> bool {
             && left.eq_ignore_ascii_case(right))
 }
 
-pub(crate) fn is_rust_crate_root_file(file_name: &str) -> bool {
-    matches!(file_name, "lib.rs" | "main.rs")
-}
-
-pub(crate) fn rust_module_subtree_prefix(rel_path: &str) -> Option<String> {
-    if !rel_path.ends_with(".rs") {
-        return None;
-    }
-    let dir = display_path(&rust_module_directory(Path::new(rel_path), |_| false));
-    Some(if dir.is_empty() {
+fn lexical_path_text(path: &Path) -> String {
+    let canonical = reforge_schema::canonical_path(&path.to_string_lossy());
+    if canonical == "." {
         String::new()
     } else {
-        format!("{dir}/")
-    })
-}
-
-fn is_cargo_multi_target_dir(dir: &Path, has_path: &impl Fn(&Path) -> bool) -> bool {
-    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    if has_path(&dir.join("mod.rs")) {
-        return false;
-    }
-    let parent_is_src = dir
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-        == Some("src");
-    match name {
-        "bin" => parent_is_src && !has_path(&dir.with_extension("rs")),
-        "examples" | "tests" | "benches" => {
-            !parent_is_src
-                && !dir
-                    .ancestors()
-                    .skip(1)
-                    .any(|a| has_path(&a.join("lib.rs")) || has_path(&a.join("main.rs")))
-        }
-        _ => false,
+        canonical
     }
 }
 
-pub(crate) fn rust_module_directory(path: &Path, has_path: impl Fn(&Path) -> bool) -> PathBuf {
-    let norm = normalize_lookup_path(path);
-    let parent = norm.parent().unwrap_or_else(|| Path::new(""));
-    if is_cargo_multi_target_dir(parent, &has_path) {
-        return parent.to_path_buf();
-    }
-    match norm.file_name().and_then(|n| n.to_str()) {
-        Some("mod.rs" | "lib.rs" | "main.rs") => parent.to_path_buf(),
-        _ => norm
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map_or_else(|| parent.to_path_buf(), |stem| parent.join(stem)),
-    }
-}
-
-pub(crate) fn rust_crate_root(
-    source_path: &Path,
-    has_path: impl Fn(&Path) -> bool,
-    default_root: &Path,
-) -> PathBuf {
-    let norm = normalize_lookup_path(source_path);
-    let mut src_dir: Option<PathBuf> = None;
-    for ancestor in norm.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            let nested_src = src_dir
-                .as_ref()
-                .and_then(|s| s.parent())
-                .is_some_and(|p| !p.as_os_str().is_empty());
-            if !nested_src && (has_path(Path::new("lib.rs")) || has_path(Path::new("main.rs"))) {
-                return PathBuf::new();
-            }
-            break;
-        }
-        if has_path(&ancestor.join("lib.rs"))
-            || has_path(&ancestor.join("main.rs"))
-            || is_cargo_multi_target_dir(ancestor, &has_path)
-        {
-            return ancestor.to_path_buf();
-        }
-        if src_dir.is_none()
-            && ancestor.file_name().and_then(|n| n.to_str()) == Some("src")
-            && !has_path(&ancestor.join("mod.rs"))
-            && !has_path(&ancestor.with_extension("rs"))
-        {
-            src_dir = Some(ancestor.to_path_buf());
-        }
-    }
-    src_dir.unwrap_or_else(|| normalize_lookup_path(default_root))
-}
-
-pub(crate) fn rust_crate_source_root(
-    rel_path: &str,
-    has_rel_file: impl Fn(&str) -> bool,
-) -> String {
-    let root = rust_crate_root(
-        Path::new(rel_path),
-        |c| has_rel_file(&display_path(c)),
-        Path::new("."),
-    );
-    let text = display_path(&root);
-    if text.is_empty() { ".".into() } else { text }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RustScopeTarget {
-    CrateRoot,
-    SelfModule,
-    ScopedDir(String),
-}
-
-pub(crate) fn rust_ancestor_scope_target(
-    rel_path: &str,
-    up_levels: usize,
-    trailing: &[&str],
-    crate_root: &str,
-    has_rel_file: impl Fn(&str) -> bool,
-) -> RustScopeTarget {
-    let base_dir = display_path(&rust_module_directory(Path::new(rel_path), |c| {
-        has_rel_file(&display_path(c))
-    }));
-    let mut parts: Vec<&str> = base_dir.split('/').filter(|p| !p.is_empty()).collect();
-    let min_len = if crate_root == "." {
-        0
-    } else {
-        crate_root.split('/').filter(|p| !p.is_empty()).count()
-    };
-    parts.truncate(parts.len().saturating_sub(up_levels).max(min_len));
-    parts.extend(trailing.iter().copied());
-    let scope_dir = if parts.is_empty() {
-        ".".to_string()
-    } else {
-        parts.join("/")
-    };
-    if scope_dir == crate_root {
-        RustScopeTarget::CrateRoot
-    } else {
-        RustScopeTarget::ScopedDir(scope_dir)
-    }
-}
-
-fn join_crate_root(crate_root: &str, segments: &[&str]) -> String {
-    let rest = segments.join("/");
-    if crate_root == "." {
-        rest
-    } else {
-        format!("{crate_root}/{rest}")
-    }
-}
-
-pub(crate) fn resolve_rust_restricted_scope(
-    rel_path: &str,
-    segments: &[String],
-    crate_root: &str,
-    has_rel_file: impl Fn(&str) -> bool,
-) -> Option<RustScopeTarget> {
-    let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
-    match *segs.first()? {
-        "crate" if segs.len() == 1 => Some(RustScopeTarget::CrateRoot),
-        "crate" => Some(RustScopeTarget::ScopedDir(join_crate_root(
-            crate_root,
-            &segs[1..],
-        ))),
-        "self" if segs.len() == 1 => Some(RustScopeTarget::SelfModule),
-        "self" => Some(rust_ancestor_scope_target(
-            rel_path,
-            0,
-            &segs[1..],
-            crate_root,
-            has_rel_file,
-        )),
-        "super" => {
-            let up = segs.iter().take_while(|&&s| s == "super").count();
-            Some(rust_ancestor_scope_target(
-                rel_path,
-                up,
-                &segs[up..],
-                crate_root,
-                has_rel_file,
-            ))
-        }
-        _ => Some(RustScopeTarget::ScopedDir(join_crate_root(
-            crate_root, &segs,
-        ))),
-    }
-}
-
-fn lexical_path_text(path: &Path) -> String {
-    let text = normalize_path_text(&path.to_string_lossy());
-    let (prefix, rest, has_root) = if is_windows_drive(&text) {
-        (&text[..3], &text[3..], true)
-    } else if is_unc_path(&text) {
-        let mut parts = text[2..].splitn(3, '/');
-        let server = parts.next().unwrap_or("");
-        match parts.next().filter(|s| !s.is_empty()) {
-            Some(share) => (
-                &text[..3 + server.len() + share.len()],
-                parts.next().unwrap_or(""),
-                true,
-            ),
-            None => (&text[..2 + server.len()], "", true),
-        }
-    } else if let Some(after) = text.strip_prefix('/') {
-        ("/", after.trim_start_matches('/'), true)
-    } else {
-        ("", text.as_str(), false)
-    };
-
-    let mut segs: Vec<&str> = Vec::new();
-    for seg in rest.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if segs.last().is_some_and(|&last| last != "..") {
-                    segs.pop();
-                } else if !has_root {
-                    segs.push("..");
-                }
-            }
-            other => segs.push(other),
-        }
-    }
-    if segs.is_empty() {
-        return prefix.to_string();
-    }
-    let joined = segs.join("/");
-    if prefix.is_empty() || prefix.ends_with('/') {
-        format!("{prefix}{joined}")
-    } else {
-        format!("{prefix}/{joined}")
-    }
-}
-
-pub(crate) fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+/// Strip `root` from `path` lexically while enforcing path boundaries, Windows
+/// case-insensitivity, verbatim-prefix normalization, and rejecting `..` escapes.
+pub fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
     let path_str = lexical_path_text(path);
     let root_str = lexical_path_text(root);
     let win_abs = is_windows_absolute(&path_str);
@@ -380,120 +226,30 @@ pub(crate) fn relative_path(root: &Path, path: &str) -> String {
     if !is_normalized_absolute(&norm) {
         return norm.trim_start_matches("./").to_string();
     }
-    let base = if root.is_file() {
-        root.parent().unwrap_or(root)
-    } else {
-        root
-    };
-    match strip_root_prefix(Path::new(&norm), base) {
+    let base = dir_of_path(root);
+    match strip_root_prefix(Path::new(norm.as_ref()), base) {
         Some(rel) if rel.as_os_str().is_empty() => ".".into(),
         Some(rel) => display_path(&rel),
-        None => norm,
+        None => norm.into_owned(),
     }
 }
 
-fn git_working_dir(root: &Path) -> PathBuf {
-    let cleaned = strip_verbatim_prefix(root);
-    if cleaned.is_file() {
-        cleaned.parent().unwrap_or(&cleaned).to_path_buf()
-    } else {
-        cleaned
-    }
-}
-
-pub(crate) fn git_revision(root: &Path) -> Option<String> {
-    git_stdout(&git_working_dir(root), &["rev-parse", "HEAD"])
-}
-
-/// Identifies the logical repository independently of its checkout directory and transport.
-pub(crate) fn workspace_identity(root: &Path) -> String {
-    let git_dir = git_working_dir(root);
-    let identity = git_stdout(&git_dir, &["config", "--get", "remote.origin.url"])
-        .map(|url| canonicalize_remote_url(&url))
-        .or_else(|| {
-            git_stdout(&git_dir, &["rev-parse", "--show-toplevel"]).and_then(|top| {
-                Path::new(&top)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-            })
-        })
-        .unwrap_or_else(|| {
-            git_dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
-    let hash = hex::encode(Sha256::digest(
-        identity
-            .trim_end_matches(".git")
-            .replace('\\', "/")
-            .as_bytes(),
-    ));
-    format!("rw5-{}", &hash[..20])
-}
-
-pub(crate) fn canonicalize_remote_url(raw: &str) -> String {
-    let mut norm = raw.trim().replace('\\', "/");
-    while let Some(stripped) = norm.trim_end_matches('/').strip_suffix(".git") {
-        norm = stripped.to_string();
-    }
-    let norm = norm.trim_end_matches('/');
-
-    let (host, path) = if let Some((scheme, rest)) = norm.split_once("://") {
-        let scheme = scheme.to_ascii_lowercase();
-        if scheme == "file" {
-            return rest.trim_end_matches('/').to_string();
+/// Walk `steps` parent directories upward from `start` without escaping `boundary_root`
+/// (when `start` is within a non-empty `boundary_root`).
+pub(crate) fn walk_up_within_root(
+    start: &Path,
+    boundary_root: &Path,
+    steps: usize,
+) -> Option<PathBuf> {
+    let mut dir = normalize_lookup_path(start);
+    let normalized_root = normalize_lookup_path(boundary_root);
+    let clamp = !normalized_root.as_os_str().is_empty() && dir.starts_with(&normalized_root);
+    for _ in 0..steps {
+        if (clamp && dir == normalized_root) || !dir.pop() {
+            return None;
         }
-        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        (strip_default_port(host_port, &scheme), path)
-    } else if let Some((left, right)) = norm.split_once(':')
-        && !left.contains('/')
-        && !(left.len() == 1 && left.as_bytes()[0].is_ascii_alphabetic())
-    {
-        (left.rsplit_once('@').map_or(left, |(_, h)| h), right)
-    } else {
-        return norm.to_string();
-    };
-
-    let host = host.to_ascii_lowercase();
-    let path = path.trim_start_matches('/');
-    if path.is_empty() {
-        host
-    } else {
-        format!("{host}/{path}")
     }
-}
-
-fn strip_default_port<'a>(host_port: &'a str, scheme: &str) -> &'a str {
-    let Some((host, port)) = host_port.rsplit_once(':') else {
-        return host_port;
-    };
-    if host.contains(':') && !host.ends_with(']') {
-        return host_port;
-    }
-    match (scheme, port) {
-        ("ssh", "22") | ("https", "443") | ("http", "80") | ("git", "9418") => host,
-        _ => host_port,
-    }
-}
-
-pub(crate) fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    Command::new("git")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("LC_ALL", "C")
-        .env("LANGUAGE", "C")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    Some(dir)
 }
 
 #[cfg(test)]

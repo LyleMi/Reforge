@@ -1,6 +1,7 @@
 //! Canonical workspace source indexing types and unified test-path classification.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -28,6 +29,67 @@ pub(crate) struct ParsedSourceFile {
     pub tree: Tree,
 }
 
+#[derive(Clone, Copy)]
+enum OverlaySlot<'a> {
+    Existing(&'a ParsedSourceFile),
+    Lenient(usize),
+}
+
+/// Unified lookup over already-parsed + partial-parsed files plus leniently
+/// re-parsed fallbacks for missing sources matching a caller predicate.
+pub(crate) struct ParsedSourceOverlay<'a> {
+    extra: Vec<ParsedSourceFile>,
+    by_key: BTreeMap<String, OverlaySlot<'a>>,
+}
+
+impl<'a> ParsedSourceOverlay<'a> {
+    pub(crate) fn build(
+        parsed: &'a [ParsedSourceFile],
+        partial_parsed: &'a [ParsedSourceFile],
+        sources: &[SourceFile],
+        key_of: impl Fn(&SourceFile) -> String,
+        should_parse_missing: impl Fn(&SourceFile, &str) -> bool,
+    ) -> Self {
+        let mut by_key = BTreeMap::new();
+        for entry in parsed.iter().chain(partial_parsed.iter()) {
+            by_key
+                .entry(key_of(&entry.file))
+                .or_insert(OverlaySlot::Existing(entry));
+        }
+        let mut extra = Vec::new();
+        for source in sources {
+            let key = key_of(source);
+            if by_key.contains_key(&key) || !should_parse_missing(source, &key) {
+                continue;
+            }
+            if let Some(lenient) = parse_source_file_lenient(source.clone()) {
+                let idx = extra.len();
+                extra.push(lenient);
+                by_key.insert(key, OverlaySlot::Lenient(idx));
+            }
+        }
+        Self { extra, by_key }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&ParsedSourceFile> {
+        self.by_key.get(key).map(|slot| self.resolve(*slot))
+    }
+
+    pub(crate) fn as_borrowed_map(&self) -> BTreeMap<&str, &ParsedSourceFile> {
+        self.by_key
+            .iter()
+            .map(|(key, slot)| (key.as_str(), self.resolve(*slot)))
+            .collect()
+    }
+
+    fn resolve(&self, slot: OverlaySlot<'a>) -> &ParsedSourceFile {
+        match slot {
+            OverlaySlot::Existing(parsed) => parsed,
+            OverlaySlot::Lenient(idx) => &self.extra[idx],
+        }
+    }
+}
+
 #[cfg(test)]
 impl SourceFile {
     pub(crate) fn new(path: &str, source: &str) -> Self {
@@ -47,14 +109,36 @@ pub(crate) fn parse_source_files(files: &[SourceFile]) -> Result<Vec<ParsedSourc
         .collect()
 }
 
+pub(crate) struct ParseOutcome {
+    pub(crate) parsed: Option<ParsedSourceFile>,
+    pub(crate) has_syntax_error: bool,
+}
+
+pub(crate) fn parse_source_file_preserving_partial(file: SourceFile) -> Result<ParseOutcome> {
+    let Some(parsed) = parse_source_file_with_options(file, true, true)? else {
+        return Ok(ParseOutcome {
+            parsed: None,
+            has_syntax_error: false,
+        });
+    };
+    let has_syntax_error = parsed.tree.root_node().has_error();
+    Ok(ParseOutcome {
+        parsed: Some(parsed),
+        has_syntax_error,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn parse_source_file(file: SourceFile) -> Result<Option<ParsedSourceFile>> {
-    parse_source_file_with_options(file, false)
+    parse_source_file_with_options(file, false, true)
 }
 
 /// Leniently parse an already-loaded `SourceFile` without rejecting syntax
 /// errors, preserving its normalized `display_path`.
 pub(crate) fn parse_source_file_lenient(file: SourceFile) -> Option<ParsedSourceFile> {
-    parse_source_file_with_options(file, true).ok().flatten()
+    parse_source_file_with_options(file, true, false)
+        .ok()
+        .flatten()
 }
 
 /// Leniently parse a source buffer without rejecting syntax errors so partial
@@ -71,12 +155,13 @@ pub(crate) fn parse_source_lenient(path: &Path, source: &str) -> Option<ParsedSo
 fn parse_source_file_with_options(
     file: SourceFile,
     allow_errors: bool,
+    always_extract_vue: bool,
 ) -> Result<Option<ParsedSourceFile>> {
     let Some(adapter) = adapter_for_source(&file.path, &file.source) else {
         return Ok(None);
     };
     let mut file = file;
-    let should_extract_vue = !allow_errors || crate::lang::has_vue_sfc_tag(&file.source);
+    let should_extract_vue = always_extract_vue || crate::lang::has_vue_sfc_tag(&file.source);
     if should_extract_vue
         && let Some(source) = crate::lang::vue_script_source(&file.path, &file.source)
     {
@@ -117,16 +202,24 @@ fn parse_source_file_with_options(
 ///
 /// Pure path-based classification with zero filesystem probing.
 pub fn is_test_path(path: &Path) -> bool {
-    has_test_dir_segment(path) || has_test_file_name(path) || has_test_stem(path)
+    let lossy = path.to_string_lossy();
+    let normalized = crate::pathing::normalize_path_text(&lossy);
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (dir_part, file_name) = match trimmed.rsplit_once('/') {
+        Some((dir, name)) => (dir, name),
+        None => ("", trimmed),
+    };
+    has_test_dir_segment(dir_part) || has_test_file_name(file_name) || has_test_stem(file_name)
 }
 
 /// Classify whether a repository-relative directory path is a test directory.
 pub(crate) fn is_test_dir_path(path: &Path) -> bool {
-    let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
-    normalized
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .any(is_test_dir_name)
+    let lossy = path.to_string_lossy();
+    let normalized = crate::pathing::normalize_path_text(&lossy);
+    has_test_dir_segment(&normalized)
 }
 
 fn is_test_dir_name(segment: &str) -> bool {
@@ -138,32 +231,14 @@ fn is_test_dir_name(segment: &str) -> bool {
         || lower.ends_with("-tests")
 }
 
-fn has_test_dir_segment(path: &Path) -> bool {
-    let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
-    let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
-    // Inspect directory segments only; bare filenames are checked by `has_test_file_name`/`has_test_stem`.
-    let dir_segments = if segments.len() > 1 {
-        &segments[..segments.len() - 1]
-    } else {
-        &[]
-    };
-    dir_segments.iter().copied().any(is_test_dir_name)
+fn has_test_dir_segment(dir_part: &str) -> bool {
+    dir_part
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .any(is_test_dir_name)
 }
 
-fn normalized_file_name(path: &Path) -> Option<String> {
-    let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
-    let name = normalized
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|segment| !segment.is_empty())?;
-    Some(name.to_owned())
-}
-
-fn has_test_file_name(path: &Path) -> bool {
-    let Some(file_name) = normalized_file_name(path) else {
-        return false;
-    };
+fn has_test_file_name(file_name: &str) -> bool {
     let lower_name = file_name.to_ascii_lowercase();
     lower_name == "tests.rs"
         || lower_name.starts_with("test_")
@@ -171,11 +246,8 @@ fn has_test_file_name(path: &Path) -> bool {
         || lower_name.contains(".spec.")
 }
 
-fn has_test_stem(path: &Path) -> bool {
-    let Some(file_name) = normalized_file_name(path) else {
-        return false;
-    };
-    let Some(stem) = Path::new(&file_name).file_stem().and_then(|s| s.to_str()) else {
+fn has_test_stem(file_name: &str) -> bool {
+    let Some(stem) = Path::new(file_name).file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower_stem = stem.to_ascii_lowercase();

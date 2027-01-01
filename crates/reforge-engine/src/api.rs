@@ -5,23 +5,56 @@ use anyhow::{Context, Result};
 use reforge_schema::Report;
 use serde::{Deserialize, Serialize};
 
-use crate::model::ValidationBasis;
+use crate::config::owner_selected;
+pub use crate::config::{
+    AGENT_GUARD_RULE_PROFILE, Analysis, CONFIG_ACTION, Config, ConfigRelaxation,
+    DEFAULT_RULE_PROFILE, FULL_RULE_PROFILE, LayeredConfig, LayeredConfigOptions, SurfaceRatchets,
+    diff_config_relaxations,
+};
+pub use crate::execution::{ScopeConfig as ScopeOverrides, ThresholdSettings};
+pub use crate::index::is_test_path;
 pub use crate::model::{RuleLanguageCapability, RuleMaturity};
-use crate::scan::NoopProgress;
 
-mod config;
-use config::owner_selected;
-pub use config::{
-    Analysis, Config, ConfigRelaxation, LayeredConfig, LayeredConfigOptions, ScopeOverrides,
-    SurfaceRatchets, ThresholdSettings, diff_config_relaxations,
-};
+use crate::model::{MetricId, Rule};
 
-mod presets;
-pub use presets::{
-    ANTI_GAMING_RULE, ARCHITECTURE_CONTRACT_RULE, COMPLEX_FUNCTION_RULE, DEPENDENCY_CYCLE_RULE,
-    EXTRA_CROSS_FILE_RULES, FILE_GROWTH_RULES, LONG_FUNCTION_RULE, SHARED_REUSE_RULES,
-    SYMBOL_BODY_RULES, is_test_path, profile_rules,
-};
+pub const ARCHITECTURE_CONTRACT_RULE: &str = Rule::ArchitectureContract.rule_id();
+pub const ANTI_GAMING_RULE: &str = Rule::AntiGaming.rule_id();
+pub const LONG_FUNCTION_RULE: &str = Rule::LongFunction.rule_id();
+pub const COMPLEX_FUNCTION_RULE: &str = Rule::ComplexFunction.rule_id();
+pub const DEPENDENCY_CYCLE_RULE: &str = Rule::DependencyCycle.rule_id();
+
+pub const SPAN_METRIC_NAMES: &[&str] =
+    &[MetricId::FunctionLoc.as_str(), MetricId::TypeLoc.as_str()];
+
+pub fn analysis_for_rule(rule: &str) -> Option<&'static str> {
+    Rule::from_rule_id(rule).map(crate::manifest::analysis_name)
+}
+
+pub const SHARED_REUSE_RULES: &[&str] = &[Rule::DuplicateFile.rule_id()];
+
+pub const EXTRA_CROSS_FILE_RULES: &[&str] = &[Rule::DependencyCycle.rule_id()];
+
+pub const SYMBOL_BODY_RULES: &[&str] = &[
+    Rule::ComplexFunction.rule_id(),
+    Rule::DeepNesting.rule_id(),
+    Rule::AntiGaming.rule_id(),
+    Rule::LargeType.rule_id(),
+    Rule::ArchitectureContract.rule_id(),
+];
+
+pub const FILE_GROWTH_RULES: &[&str] = &[Rule::LargeFile.rule_id()];
+
+impl Config {
+    pub fn scope_excluded_relative_paths(&self, paths: &[String]) -> Result<BTreeSet<String>> {
+        let mut excluded = crate::scan::ignored_relative_paths(&self.scope.ignore_paths, paths)?;
+        for path in paths {
+            if crate::scan::has_excluded_relative_segment(path, &self.scope) {
+                excluded.insert(path.clone());
+            }
+        }
+        Ok(excluded)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleObservation {
@@ -47,27 +80,10 @@ pub struct RuleMetadata {
     pub measurements: Vec<String>,
 }
 
-/// Strip Windows `\\?\` / `\\?\UNC\` verbatim path prefixes while preserving normal paths.
-pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    crate::pathing::strip_verbatim_prefix(path)
-}
-
-/// Lexically normalize `.` and `..` path components for deterministic lookup keys
-/// without touching the filesystem.
-pub fn normalize_lookup_path(path: &Path) -> PathBuf {
-    crate::pathing::normalize_lookup_path(path)
-}
-
-/// Canonicalize a scan root path and strip any Windows verbatim prefix.
-pub fn resolve_scan_root(path: &Path) -> Result<PathBuf> {
-    crate::pathing::resolve_scan_root(path)
-}
-
-/// Strip `root` from `path` lexically while enforcing path boundaries, Windows
-/// case-insensitivity, verbatim-prefix normalization, and rejecting `..` escapes.
-pub fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
-    crate::pathing::strip_root_prefix(path, root)
-}
+pub use crate::pathing::{
+    dir_of_path, normalize_control_path, normalize_lookup_path, resolve_scan_root,
+    strip_root_prefix, strip_verbatim_prefix,
+};
 
 /// Decode raw source bytes using the engine's canonical UTF-8 / UTF-8-BOM / UTF-16-LE / UTF-16-BE decoder.
 pub fn decode_source_bytes(bytes: &[u8]) -> Option<String> {
@@ -97,23 +113,18 @@ pub fn analyze_with_overrides(
     source_overrides: &BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> Result<Report> {
     let root = crate::pathing::resolve_scan_root(&options.root)?;
-    let resolved = options
-        .config
-        .resolved_config(root.clone(), options.reproducible);
-    let mut progress = NoopProgress;
     let scan_plan = crate::scan::ExecutionPlan {
         codebase: options.config.enabled.contains(&Analysis::Codebase),
         collect_raw_metrics: options.metrics_output.is_some(),
         selected_rules: std::array::from_fn(|index| {
-            let spec = crate::manifest::rule_spec(crate::model::Rule::ALL[index]);
             options
                 .config
-                .rule_enabled(&spec.rule, spec.default_enabled)
+                .is_rule_selected(crate::model::Rule::ALL[index])
         }),
     };
     let run = crate::scan::run_with_plan_and_overrides(
-        &resolved,
-        &mut progress,
+        &root,
+        &options.config,
         scan_plan,
         source_overrides,
         Some(&options.root),
@@ -151,9 +162,9 @@ pub fn rules(analyses: &BTreeSet<Analysis>) -> Vec<RuleMetadata> {
         .iter()
         .filter(|entry| owner_selected(analyses, entry.kind))
         .map(|entry| RuleMetadata {
-            rule: entry.rule.clone(),
-            analysis: entry.analysis.clone(),
-            family: entry.family.qualified(&entry.analysis),
+            rule: entry.rule.to_owned(),
+            analysis: entry.analysis.to_owned(),
+            family: entry.family.qualified(entry.analysis),
             subjects: entry
                 .allowed_subjects
                 .iter()
@@ -163,27 +174,19 @@ pub fn rules(analyses: &BTreeSet<Analysis>) -> Vec<RuleMetadata> {
                 source: entry.observation_source.source_name().to_owned(),
                 unit: entry.observation_source.unit().to_owned(),
             },
-            description: entry.description.clone(),
+            description: entry.description.to_owned(),
             guidance: entry.family.guidance().to_owned(),
             maturity: entry.maturity,
-            semantic_version: entry.semantic_version.clone(),
-            validation_basis: validation_basis_label(entry.validation_basis).to_owned(),
+            semantic_version: entry.semantic_version.to_owned(),
+            validation_basis: entry.validation_basis.to_owned(),
             default_enabled: entry.default_enabled,
             enforceable: entry.maturity == RuleMaturity::Stable,
-            languages: entry.language_capabilities.clone(),
+            languages: entry.language_capabilities(),
             measurements: entry.measurements.iter().map(ToString::to_string).collect(),
         })
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| left.rule.cmp(&right.rule));
     entries
-}
-
-fn validation_basis_label(basis: ValidationBasis) -> &'static str {
-    match basis {
-        ValidationBasis::Fixture => "fixture",
-        ValidationBasis::Automated => "automated",
-        ValidationBasis::Maintainer => "maintainer",
-    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
@@ -8,40 +8,41 @@ use crate::model::{DetectedEvidence, Rule, SuppressionSummary, UnusedConfigSuppr
 
 use crate::config::ConfigSuppression;
 use crate::pathing::{
-    display_path, normalize_control_path, paths_equal_normalized, strip_root_prefix,
+    dir_of_path, display_path, normalize_control_path, paths_equal_normalized, strip_root_prefix,
     strip_verbatim_prefix,
 };
 
 const DIRECTIVE_PREFIX: &str = "reforge:";
 
-#[derive(Debug, Default)]
-pub(super) struct DetectionControlTelemetry {
-    pub suppression_summary: SuppressionSummary,
-}
-
 pub(super) fn apply_detection_controls(
     detections: &mut Vec<DetectedEvidence>,
     sources: &[SourceFile],
     parsed_sources: &[ParsedSourceFile],
+    partial_parsed_sources: &[ParsedSourceFile],
     root: &Path,
     config_suppressions: &[ConfigSuppression],
-) -> Result<DetectionControlTelemetry> {
-    let mut suppressions = Suppressions::load(root, sources, parsed_sources, config_suppressions)?;
-    let mut telemetry = DetectionControlTelemetry::default();
+) -> Result<SuppressionSummary> {
+    let mut suppressions = Suppressions::load(
+        root,
+        sources,
+        parsed_sources,
+        partial_parsed_sources,
+        config_suppressions,
+    )?;
+    let mut suppression_summary = SuppressionSummary::default();
     let mut retained = Vec::with_capacity(detections.len());
 
     for detection in detections.drain(..) {
         if suppressions.match_and_mark(&detection) {
-            telemetry.suppression_summary.record(&detection);
+            suppression_summary.record(&detection);
         } else {
             retained.push(detection);
         }
     }
 
-    telemetry.suppression_summary.unused_config_suppressions =
-        suppressions.unused_config_suppressions();
+    suppression_summary.unused_config_suppressions = suppressions.unused_config_suppressions();
     *detections = retained;
-    Ok(telemetry)
+    Ok(suppression_summary)
 }
 
 #[derive(Debug, Default)]
@@ -50,25 +51,24 @@ struct Suppressions {
     rules: Vec<SuppressionRule>,
 }
 
+fn relative_control_path(path: &str, root: &Path) -> Option<String> {
+    strip_root_prefix(Path::new(path), root).map(|rel| normalize_control_path(&display_path(&rel)))
+}
+
 impl Suppressions {
     fn load(
         root: &Path,
         sources: &[SourceFile],
         parsed_sources: &[ParsedSourceFile],
+        partial_parsed_sources: &[ParsedSourceFile],
         config_suppressions: &[ConfigSuppression],
     ) -> Result<Self> {
-        let suppression_root = if root.is_file() {
-            root.parent().unwrap_or(root)
-        } else {
-            root
-        };
-        let root = strip_verbatim_prefix(suppression_root);
+        let root = strip_verbatim_prefix(dir_of_path(root));
         let mut rules = Vec::new();
 
         for suppression in config_suppressions {
             let normalized_path = normalize_control_path(&suppression.path);
-            let match_path = strip_root_prefix(Path::new(&suppression.path), &root)
-                .map(|rel| normalize_control_path(&display_path(&rel)))
+            let match_path = relative_control_path(&suppression.path, &root)
                 .unwrap_or_else(|| normalized_path.clone());
             let label = match suppression.line {
                 Some(line) => format!("{} @ {normalized_path}:{line}", suppression.rule.rule_id()),
@@ -86,19 +86,21 @@ impl Suppressions {
 
         // Validate and load inline directives across ALL scanned files (not only files
         // that happened to emit detections on this run).
-        let parsed_by_path: BTreeMap<&str, &ParsedSourceFile> = parsed_sources
-            .iter()
-            .map(|parsed| (parsed.file.display_path.as_str(), parsed))
-            .collect();
+        let parsed_overlay = crate::index::ParsedSourceOverlay::build(
+            parsed_sources,
+            partial_parsed_sources,
+            sources,
+            |source| source.display_path.clone(),
+            |source, _| source.source.contains(DIRECTIVE_PREFIX),
+        );
         for file in sources {
             if !file.source.contains(DIRECTIVE_PREFIX) {
                 continue;
             }
-            let path = strip_root_prefix(Path::new(&file.display_path), &root)
-                .map(|rel| normalize_control_path(&display_path(&rel)))
+            let path = relative_control_path(&file.display_path, &root)
                 .unwrap_or_else(|| normalize_control_path(&file.display_path));
-            let parsed = parsed_by_path.get(file.display_path.as_str()).copied();
-            rules.extend(parse_inline_suppressions(file, parsed, &path)?);
+            let parsed = parsed_overlay.get(&file.display_path);
+            rules.extend(parse_inline_suppressions(parsed, &path)?);
         }
 
         Ok(Self { root, rules })
@@ -106,8 +108,7 @@ impl Suppressions {
 
     fn match_and_mark(&mut self, detection: &DetectedEvidence) -> bool {
         let detection_path = normalize_control_path(&detection.path);
-        let detection_relative = strip_root_prefix(Path::new(&detection.path), &self.root)
-            .map(|rel| normalize_control_path(&display_path(&rel)));
+        let detection_relative = relative_control_path(&detection.path, &self.root);
         let mut suppressed = false;
         for rule in &mut self.rules {
             if rule.matches(detection, &detection_path, detection_relative.as_deref()) {
@@ -124,10 +125,7 @@ impl Suppressions {
             .filter(|rule| rule.scope == SuppressionScope::Config && !rule.matched)
             .filter_map(|rule| {
                 let label = rule.label.clone()?;
-                let single_rule = rule
-                    .kinds
-                    .as_ref()
-                    .and_then(|kinds| (kinds.len() == 1).then(|| *kinds.iter().next().unwrap()));
+                let single_rule = *rule.kinds.as_ref()?.iter().next()?;
                 Some(UnusedConfigSuppression {
                     rule: single_rule,
                     label,
@@ -187,17 +185,11 @@ impl SuppressionRule {
 }
 
 fn parse_inline_suppressions(
-    file: &SourceFile,
     parsed: Option<&ParsedSourceFile>,
     normalized_path: &str,
 ) -> Result<Vec<SuppressionRule>> {
     let mut rules = Vec::new();
-    let fallback = if parsed.is_some() {
-        None
-    } else {
-        crate::index::parse_source_file_lenient(file.clone())
-    };
-    let Some(parsed) = parsed.or(fallback.as_ref()) else {
+    let Some(parsed) = parsed else {
         return Ok(rules);
     };
     for (line_number, comment) in
@@ -327,13 +319,14 @@ fn strip_reason_clause(text: &str) -> &str {
 }
 
 fn parse_detection_kind(kind: &str) -> Result<Rule> {
-    let normalized = kind.strip_prefix("reforge.codebase.").unwrap_or(kind);
-    Rule::from_name(normalized).ok_or_else(|| {
-        anyhow!(
-            "unknown detection kind '{kind}'; expected one of: {}",
-            known_detection_kinds().join(", ")
-        )
-    })
+    Rule::from_rule_id(kind)
+        .or_else(|| Rule::from_name(kind))
+        .ok_or_else(|| {
+            anyhow!(
+                "unknown detection kind '{kind}'; expected one of: {}",
+                known_detection_kinds().join(", ")
+            )
+        })
 }
 
 fn known_detection_kinds() -> Vec<&'static str> {

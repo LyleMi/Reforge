@@ -1,29 +1,40 @@
-//! Public Tree-sitter syntax helpers for CLI checks and diff-scoped guards.
+//! Public Tree-sitter syntax helpers and diff-hunk heuristics for CLI checks and guards.
 //!
-//! All helpers delegate to `crate::index::parse_source_lenient` and `crate::lang`
-//! specifications rather than hand-rolled delimiter or line-prefix scanners.
+//! AST parsing, symbol spans, comment/string stripping, and assertion extraction delegate
+//! to `crate::index::parse_source_lenient` and `crate::lang` Tree-sitter queries; diff-hunk
+//! flag, env-var, and skip heuristics run on comment/string-stripped buffers in
+//! `crate::lang::diff_syntax`.
 
+use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::index::parse_source_lenient;
 use crate::lang::{
-    LanguageFamily, assertions, diff_syntax, inline_rust_test_items_in_tree,
-    inline_rust_test_spans_in_tree, is_rust_test_attribute_in_tree, rust_test_functions_in_tree,
-    spec_for_path, syntax_queries,
+    LanguageFamily, assertions, collect_rust_test_summary_in_tree, diff_syntax, spec_for_path,
+    syntax_queries,
 };
 
-pub use crate::lang::{AssertionHit, RustTestItemKind, RustTestSpan};
+pub use crate::lang::{AssertionHit, RustTestItemKind, RustTestSpan, RustTestSummary};
 
 /// Reusable Tree-sitter parsed source buffer allowing multiple syntax queries
-/// on a single parse without re-parsing the source text.
+/// on a single parse with lazy memoization of stripped buffers and AST summaries.
 pub struct ParsedSource {
     inner: crate::index::ParsedSourceFile,
+    stripped_comments: OnceCell<String>,
+    stripped_comments_and_strings: OnceCell<String>,
+    assertions: OnceCell<Vec<AssertionHit>>,
+    rust_tests: OnceCell<RustTestSummary>,
 }
 
 impl ParsedSource {
     pub fn parse(path: &Path, source: &str) -> Option<Self> {
         Some(Self {
             inner: parse_source_lenient(path, source)?,
+            stripped_comments: OnceCell::new(),
+            stripped_comments_and_strings: OnceCell::new(),
+            assertions: OnceCell::new(),
+            rust_tests: OnceCell::new(),
         })
     }
 
@@ -35,52 +46,45 @@ impl ParsedSource {
         )
     }
 
+    pub fn rust_test_summary(&self) -> &RustTestSummary {
+        self.rust_tests.get_or_init(|| {
+            if self.inner.family != LanguageFamily::Rust {
+                RustTestSummary::default()
+            } else {
+                collect_rust_test_summary_in_tree(&self.inner.tree, &self.inner.file.source)
+            }
+        })
+    }
+
     pub fn inline_rust_test_spans(&self) -> Vec<(usize, usize)> {
-        if self.inner.family != LanguageFamily::Rust {
-            return Vec::new();
-        }
-        inline_rust_test_spans_in_tree(&self.inner.tree, &self.inner.file.source)
+        self.rust_test_summary().item_line_spans()
     }
 
-    pub fn inline_rust_test_items(&self) -> Vec<RustTestSpan> {
-        if self.inner.family != LanguageFamily::Rust {
-            return Vec::new();
-        }
-        inline_rust_test_items_in_tree(&self.inner.tree, &self.inner.file.source)
+    pub fn strip_comments(&self) -> &str {
+        self.stripped_comments.get_or_init(|| {
+            syntax_queries::strip_comments_in_tree(&self.inner.tree, &self.inner.file.source)
+        })
     }
 
-    pub fn rust_test_functions(&self) -> Vec<RustTestSpan> {
-        if self.inner.family != LanguageFamily::Rust {
-            return Vec::new();
-        }
-        rust_test_functions_in_tree(&self.inner.tree, &self.inner.file.source)
+    pub fn strip_comments_and_strings(&self) -> &str {
+        self.stripped_comments_and_strings.get_or_init(|| {
+            syntax_queries::strip_comments_and_strings_in_tree(
+                &self.inner.tree,
+                self.inner.family.spec(),
+                &self.inner.file.source,
+            )
+        })
     }
 
-    pub fn strip_comments(&self) -> String {
-        syntax_queries::strip_comments_in_tree(&self.inner.tree, &self.inner.file.source)
+    pub fn collect_assertions(&self) -> &[AssertionHit] {
+        self.assertions.get_or_init(|| {
+            assertions::collect_assertions_in_tree(
+                &self.inner.tree,
+                self.inner.family.spec(),
+                &self.inner.file.source,
+            )
+        })
     }
-
-    pub fn strip_comments_and_strings(&self) -> String {
-        syntax_queries::strip_comments_and_strings_in_tree(
-            &self.inner.tree,
-            &self.inner.file.source,
-        )
-    }
-
-    pub fn collect_assertions(&self) -> Vec<AssertionHit> {
-        assertions::collect_assertions_in_tree(
-            &self.inner.tree,
-            self.inner.family.spec(),
-            &self.inner.file.source,
-        )
-    }
-}
-
-/// Check if a Rust snippet line declares a test attribute (used for deleted-hunk fallback).
-pub fn is_rust_test_attribute_line(line: &str) -> bool {
-    let snippet = format!("{line}\nfn __reforge_stub__() {{}}");
-    parse_source_lenient(Path::new("inline.rs"), &snippet)
-        .is_some_and(|parsed| is_rust_test_attribute_in_tree(&parsed.tree, &snippet))
 }
 
 /// Replace all Tree-sitter comment and string-literal nodes with spaces while preserving
@@ -88,18 +92,39 @@ pub fn is_rust_test_attribute_line(line: &str) -> bool {
 pub fn strip_comments_and_strings_for_path(path: &Path, source: &str) -> String {
     ParsedSource::parse(path, source).map_or_else(
         || source.to_string(),
-        |parsed| parsed.strip_comments_and_strings(),
+        |parsed| parsed.strip_comments_and_strings().to_owned(),
     )
 }
 
-pub fn is_branch_or_fn_opener(line: &str) -> bool {
-    diff_syntax::is_branch_or_fn_opener(line)
+pub use crate::lang::diff_syntax::{
+    is_env_var_read, is_non_code_extension, matches_surface_branch_keyword,
+};
+
+pub fn detect_cli_flag_lines(
+    start_line: usize,
+    code_only: &str,
+    no_comments: &str,
+    full_parsed: Option<&ParsedSource>,
+    out_lines: &mut BTreeSet<usize>,
+) {
+    let file_has_yargs =
+        full_parsed.is_some_and(|parsed| parsed.strip_comments_and_strings().contains("yargs"));
+    diff_syntax::find_cli_flag_lines_in_chunk(
+        start_line,
+        code_only,
+        no_comments,
+        file_has_yargs,
+        out_lines,
+    );
 }
 
-pub fn is_test_skip_directive_for_path(path: &Path, sanitized: &str) -> bool {
+pub fn find_test_skip_lines_for_path(
+    path: &Path,
+    sanitized: &[(usize, String)],
+) -> BTreeSet<usize> {
     let allow_js_fit =
         spec_for_path(path).is_some_and(|spec| spec.family == LanguageFamily::JavaScriptTypeScript);
-    diff_syntax::is_test_skip_directive_with_js_fit(sanitized, allow_js_fit)
+    diff_syntax::find_test_skip_lines_in_sanitized(sanitized, allow_js_fit)
 }
 
 /// Extract assertions from a partial diff hunk snippet.
@@ -108,7 +133,7 @@ pub fn collect_snippet_assertions(path: &Path, snippet: &str) -> Vec<AssertionHi
         return Vec::new();
     };
     let prepared = if adapter.family == LanguageFamily::Python {
-        assertions::dedent_snippet(snippet)
+        diff_syntax::dedent_snippet(snippet)
     } else {
         snippet.to_string()
     };
@@ -168,11 +193,10 @@ mod tests {
         );
         assert_eq!(rs.inline_rust_test_spans(), vec![(5, 9), (12, 13)]);
         assert_eq!(rs.collect_assertions().len(), 2);
-        assert!(is_rust_test_attribute_line(
-            "#[tokio::test(flavor = \"multi_thread\")]"
-        ));
-        assert!(!is_rust_test_attribute_line("#[cfg(not(test))]"));
-        assert!(!is_rust_test_attribute_line("// #[cfg(test)]"));
+        let summary = rs.rust_test_summary();
+        assert!(summary.is_test_attr_line(5));
+        assert!(summary.is_test_attr_line(12));
+        assert!(!summary.is_test_attr_line(10));
 
         let py =
             ParsedSource::parse(Path::new("app.py"), "@dec\ndef f(x):\n    return x\n").unwrap();
@@ -182,12 +206,12 @@ mod tests {
         );
         assert!(py.inline_rust_test_spans().is_empty());
 
-        let stripped = ParsedSource::parse(
+        let parsed = ParsedSource::parse(
             Path::new("src/app.rs"),
             "/* drop */\nlet s = \"// keep\"; // drop\n",
         )
-        .unwrap()
-        .strip_comments();
+        .unwrap();
+        let stripped = parsed.strip_comments();
         assert!(stripped.contains("\"// keep\"") && !stripped.contains("drop"));
         let no_strings = strip_comments_and_strings_for_path(
             Path::new("src/app.rs"),

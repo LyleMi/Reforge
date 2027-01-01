@@ -1,23 +1,28 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use reforge_engine::api::{self, Analysis, AnalyzeOptions, Config};
-use reforge_output::{OutputFormat, load_report, write_report};
-use reforge_schema::Report;
-use serde::Serialize;
+use reforge_output::{OutputFormat, write_report};
+use reforge_schema::{Report, load_report};
 
 mod check;
 mod configuration;
+mod fs_util;
 mod gate;
 mod hook;
 mod summary;
-use configuration::*;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+use fs_util::{
+    ensure_parent_dir, ignore_broken_pipe, ignore_broken_pipe_anyhow, write_text_output,
+};
 
 const CONFIG_NAME: &str = "reforge.toml";
 
@@ -43,7 +48,7 @@ enum Command {
     /// Write a default versioned reforge.toml.
     Init(InitCommand),
     /// Inspect or validate configuration.
-    Config(ConfigCommand),
+    Config(configuration::ConfigCommand),
     /// Run built-in cross-platform coding-agent lifecycle hooks.
     Hook(hook::HookCommand),
     /// Render Markdown step summaries from Reforge JSON reports.
@@ -149,38 +154,6 @@ struct InitCommand {
     force: bool,
 }
 
-#[derive(Debug, Args)]
-struct ConfigCommand {
-    #[command(subcommand)]
-    command: ConfigSubcommand,
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigSubcommand {
-    /// Validate a discovered or explicit configuration.
-    Validate(ConfigPath),
-    /// Show final effective values and their sources.
-    Show(ConfigShow),
-}
-
-#[derive(Debug, Args)]
-struct ConfigPath {
-    #[arg(default_value = ".")]
-    path: PathBuf,
-    #[arg(long)]
-    config: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-struct ConfigShow {
-    #[command(flatten)]
-    source: ConfigPath,
-    #[arg(long = "set", value_name = "KEY=VALUE")]
-    overrides: Vec<String>,
-    #[arg(long, value_enum, default_value_t = TextFormatArg::Human)]
-    output: TextFormatArg,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum AnalysisArg {
     Codebase,
@@ -202,7 +175,7 @@ enum FormatArg {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum TextFormatArg {
+pub(crate) enum TextFormatArg {
     Human,
     Json,
 }
@@ -211,13 +184,6 @@ enum TextFormatArg {
 enum GateArg {
     New,
     All,
-}
-
-#[derive(Debug, Serialize)]
-struct EffectiveConfigView {
-    config_file: Option<String>,
-    values: toml::Value,
-    sources: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -243,9 +209,7 @@ impl CliError {
         match self {
             Self::Clap(error) => {
                 let code = ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
-                if let Err(io_err) = error.print()
-                    && io_err.kind() != ErrorKind::BrokenPipe
-                {
+                if let Err(io_err) = print_clap_error(&error) {
                     let _ = writeln!(std::io::stderr(), "{io_err}");
                 }
                 code
@@ -260,6 +224,10 @@ impl CliError {
             }
         }
     }
+}
+
+fn print_clap_error(error: &clap::Error) -> std::io::Result<()> {
+    ignore_broken_pipe(error.print())
 }
 
 impl fmt::Display for CliError {
@@ -293,11 +261,7 @@ where
                 clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
             ) =>
         {
-            if let Err(io_err) = error.print()
-                && io_err.kind() != ErrorKind::BrokenPipe
-            {
-                return Err(CliError::Runtime(io_err.into()));
-            }
+            print_clap_error(&error).map_err(|io_err| CliError::Runtime(io_err.into()))?;
             return Ok(());
         }
         Err(error) => return Err(CliError::Clap(error)),
@@ -311,7 +275,7 @@ fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
         Command::Analyze(command) => analyze(command),
         Command::Rules(command) => rules(command).map_err(CliError::Runtime),
         Command::Init(command) => init(command).map_err(CliError::Runtime),
-        Command::Config(command) => config(command).map_err(CliError::Runtime),
+        Command::Config(command) => configuration::run(command).map_err(CliError::Runtime),
         Command::Hook(command) => hook::run(command).map_err(CliError::Runtime),
         Command::Summary(command) => summary::run(command).map_err(CliError::Runtime),
     }
@@ -320,7 +284,7 @@ fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
 fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
     let (report, baseline, enforced_rules) =
         execute_analyze(&command).map_err(CliError::Runtime)?;
-    let failures = gate_failures(&report, command.gate).map_err(CliError::Runtime)?;
+    let failures = gate::gate_failures(&report, command.gate).map_err(CliError::Runtime)?;
     let selected_failures = gate::selected_rule_failures(
         &report,
         baseline.as_ref(),
@@ -352,7 +316,7 @@ fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
 }
 
 fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>, BTreeSet<String>)> {
-    let (_, mut layered) = resolve_analyze_config(
+    let (_, mut layered) = configuration::resolve_analyze_config(
         command.scope.config.as_deref(),
         &command.scope.path,
         &command.overrides,
@@ -362,7 +326,7 @@ fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>, 
         .scope
         .apply_to(&mut layered.config, &command.analysis)?;
     let engine_config = layered.config;
-    let enforced_rules = engine_config.enforced_rules().clone();
+    let enforced_rules = engine_config.enforced_rules();
     if command.gate.is_some() && command.gate_rules.is_empty() && enforced_rules.is_empty() {
         bail!(
             "--gate invoked with zero enforceable rules; configure `rules.enforce` in reforge.toml or pass at least one `--gate-rule <RULE_ID>`"
@@ -404,59 +368,6 @@ fn attach_loaded_baseline(report: &mut Report, baseline: Option<Report>) -> Resu
     Ok(None)
 }
 
-pub(crate) fn baseline_policy_failure_count(
-    report: &Report,
-    comparison: &reforge_schema::BaselineComparison,
-) -> usize {
-    let current_policy_failures = report
-        .issues
-        .iter()
-        .filter(|issue| issue.kind == reforge_schema::IssueKind::Policy)
-        .filter(|issue| {
-            comparison.issues.get(&issue.id).is_none_or(|entry| {
-                matches!(
-                    entry.state,
-                    reforge_schema::BaselineState::New
-                        | reforge_schema::BaselineState::Updated
-                        | reforge_schema::BaselineState::Unknown
-                )
-            })
-        })
-        .map(|issue| issue.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let absent_unknown_policy = comparison
-        .issues
-        .iter()
-        .filter(|(id, entry)| {
-            entry.state == reforge_schema::BaselineState::Unknown
-                && entry
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.starts_with("policy_issue:"))
-                && !current_policy_failures.contains(id.as_str())
-        })
-        .count();
-    current_policy_failures.len() + absent_unknown_policy
-}
-
-fn gate_failures(report: &Report, gate: Option<GateArg>) -> Result<usize> {
-    Ok(match gate {
-        None => 0,
-        Some(GateArg::All) => report
-            .issues
-            .iter()
-            .filter(|issue| issue.kind == reforge_schema::IssueKind::Policy)
-            .count(),
-        Some(GateArg::New) => {
-            let comparison = report
-                .baseline_comparison
-                .as_ref()
-                .context("--gate new requires --baseline")?;
-            baseline_policy_failure_count(report, comparison)
-        }
-    })
-}
-
 fn rules(command: RulesCommand) -> Result<()> {
     let analyses = if command.analysis.is_empty() {
         BTreeSet::from([Analysis::Codebase])
@@ -471,8 +382,51 @@ fn rules(command: RulesCommand) -> Result<()> {
     render_rules(&entries, command.output)
 }
 
+fn render_rules(entries: &[api::RuleMetadata], format: TextFormatArg) -> Result<()> {
+    let rendered = match format {
+        TextFormatArg::Json => serde_json::to_string_pretty(entries)?,
+        TextFormatArg::Human => {
+            let mut out = String::new();
+            for entry in entries {
+                let subjects = entry.subjects.join(", ");
+                let languages = entry
+                    .languages
+                    .iter()
+                    .map(|(language, capability)| {
+                        let capabilities = capability.capabilities.join("+");
+                        format!("{language}={}[{capabilities}]", capability.maturity)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                use std::fmt::Write as _;
+                let _ = writeln!(
+                    out,
+                    "{}\n  analysis: {}\n  family: {}\n  subjects: {}\n  maturity: {}\n  semantic version: {}\n  validation basis: {}\n  default enabled: {}\n  enforceable: {}\n  observation: {} ({})\n  description: {}\n  guidance: {}\n  languages: {}\n  measurements: {}\n",
+                    entry.rule,
+                    entry.analysis,
+                    entry.family,
+                    subjects,
+                    entry.maturity,
+                    entry.semantic_version,
+                    entry.validation_basis,
+                    entry.default_enabled,
+                    entry.enforceable,
+                    entry.observation.source,
+                    entry.observation.unit,
+                    entry.description,
+                    entry.guidance,
+                    languages,
+                    entry.measurements.join(", "),
+                );
+            }
+            out
+        }
+    };
+    write_text_output(None, &rendered)
+}
+
 fn init(command: InitCommand) -> Result<()> {
-    let path = config_destination(&command.path);
+    let path = configuration::config_destination(&command.path);
     if path.exists() && !command.force {
         bail!(
             "{} already exists; use --force to replace it",
@@ -480,49 +434,8 @@ fn init(command: InitCommand) -> Result<()> {
         );
     }
     ensure_parent_dir(&path)?;
-    std::fs::write(&path, init_config(command.profile))?;
+    std::fs::write(&path, configuration::init_config(command.profile)?)?;
     write_text_output(None, &format!("Wrote {}\n", path.display()))?;
-    Ok(())
-}
-
-pub(crate) fn dir_of_path(path: &Path) -> &Path {
-    if path.is_file() {
-        match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            Some(_) => Path::new("."),
-            None => path,
-        }
-    } else if path.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        path
-    }
-}
-
-pub(crate) fn ensure_parent_dir(path: &Path) -> Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> Result<()> {
-    match std::io::stdout().lock().write_all(bytes) {
-        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
-        result => Ok(result?),
-    }
-}
-
-pub(crate) fn write_text_output(path: Option<&Path>, rendered: &str) -> Result<()> {
-    if let Some(path) = path {
-        ensure_parent_dir(path)?;
-        std::fs::write(path, rendered)?;
-    } else {
-        write_stdout_bytes(rendered.as_bytes())?;
-    }
     Ok(())
 }
 
@@ -533,16 +446,7 @@ fn write_destination(path: Option<&Path>, report: &Report, format: OutputFormat)
     } else {
         write_report(std::io::stdout().lock(), report, format)
     };
-    match result {
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == ErrorKind::BrokenPipe) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
+    ignore_broken_pipe_anyhow(result)
 }
 
 impl From<FormatArg> for OutputFormat {

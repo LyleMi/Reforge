@@ -1,93 +1,60 @@
-use std::path::PathBuf;
-use std::str::FromStr;
-
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_MAX_FILE_LINES: usize = 2_000;
 pub const DEFAULT_MIN_DUPLICATE_FILE_LINES: usize = 20;
-pub const DEFAULT_MAX_FUNCTION_LINES: usize = 250;
-pub const DEFAULT_MAX_FUNCTION_COMPLEXITY: usize = 35;
-pub const DEFAULT_MAX_NESTING_DEPTH: usize = 7;
-pub const DEFAULT_MAX_TYPE_LINES: usize = 600;
-pub const DEFAULT_MAX_TYPE_MEMBERS: usize = 75;
 
-/// Canonical descriptor for the 6 preset-governed integer codebase thresholds.
-/// Single source of truth across config parsing, presets, diffs, and provenance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ThresholdField {
-    FileLines,
-    FunctionLines,
-    FunctionComplexity,
-    NestingDepth,
-    TypeLines,
-    TypeMembers,
+macro_rules! define_threshold_fields {
+    ($($variant:ident => ($field:ident, $short:literal, $toml:literal, $prov:literal)),+ $(,)?) => {
+        /// Canonical descriptor for the 6 preset-governed integer codebase thresholds.
+        /// Single source of truth across config parsing, presets, diffs, and provenance.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum ThresholdField {
+            $($variant),+
+        }
+
+        impl ThresholdField {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub const fn toml_key(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $toml),+
+                }
+            }
+
+            pub const fn short_key(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $short),+
+                }
+            }
+
+            pub const fn provenance_key(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $prov),+
+                }
+            }
+
+            pub const fn get(self, settings: &ThresholdSettings) -> usize {
+                match self {
+                    $(Self::$variant => settings.$field),+
+                }
+            }
+
+            pub fn set(self, settings: &mut ThresholdSettings, value: usize) {
+                match self {
+                    $(Self::$variant => settings.$field = value),+
+                }
+            }
+        }
+    };
 }
 
-impl ThresholdField {
-    pub const ALL: [Self; 6] = [
-        Self::FileLines,
-        Self::FunctionLines,
-        Self::FunctionComplexity,
-        Self::NestingDepth,
-        Self::TypeLines,
-        Self::TypeMembers,
-    ];
-
-    pub const fn toml_key(self) -> &'static str {
-        match self {
-            Self::FileLines => "codebase.max-file-lines",
-            Self::FunctionLines => "codebase.max-function-lines",
-            Self::FunctionComplexity => "codebase.max-function-complexity",
-            Self::NestingDepth => "codebase.max-nesting-depth",
-            Self::TypeLines => "codebase.max-type-lines",
-            Self::TypeMembers => "codebase.max-type-members",
-        }
-    }
-
-    pub const fn short_key(self) -> &'static str {
-        match self {
-            Self::FileLines => "max-file-lines",
-            Self::FunctionLines => "max-function-lines",
-            Self::FunctionComplexity => "max-function-complexity",
-            Self::NestingDepth => "max-nesting-depth",
-            Self::TypeLines => "max-type-lines",
-            Self::TypeMembers => "max-type-members",
-        }
-    }
-
-    pub const fn provenance_key(self) -> &'static str {
-        match self {
-            Self::FileLines => "max_file_lines",
-            Self::FunctionLines => "max_function_lines",
-            Self::FunctionComplexity => "max_function_complexity",
-            Self::NestingDepth => "max_nesting_depth",
-            Self::TypeLines => "max_type_lines",
-            Self::TypeMembers => "max_type_members",
-        }
-    }
-
-    pub const fn get(self, settings: &ThresholdSettings) -> usize {
-        match self {
-            Self::FileLines => settings.max_file_lines,
-            Self::FunctionLines => settings.max_function_lines,
-            Self::FunctionComplexity => settings.max_function_complexity,
-            Self::NestingDepth => settings.max_nesting_depth,
-            Self::TypeLines => settings.max_type_lines,
-            Self::TypeMembers => settings.max_type_members,
-        }
-    }
-
-    pub fn set(self, settings: &mut ThresholdSettings, value: usize) {
-        match self {
-            Self::FileLines => settings.max_file_lines = value,
-            Self::FunctionLines => settings.max_function_lines = value,
-            Self::FunctionComplexity => settings.max_function_complexity = value,
-            Self::NestingDepth => settings.max_nesting_depth = value,
-            Self::TypeLines => settings.max_type_lines = value,
-            Self::TypeMembers => settings.max_type_members = value,
-        }
-    }
-}
+define_threshold_fields!(
+    FileLines => (max_file_lines, "max-file-lines", "codebase.max-file-lines", "max_file_lines"),
+    FunctionLines => (max_function_lines, "max-function-lines", "codebase.max-function-lines", "max_function_lines"),
+    FunctionComplexity => (max_function_complexity, "max-function-complexity", "codebase.max-function-complexity", "max_function_complexity"),
+    NestingDepth => (max_nesting_depth, "max-nesting-depth", "codebase.max-nesting-depth", "max_nesting_depth"),
+    TypeLines => (max_type_lines, "max-type-lines", "codebase.max-type-lines", "max_type_lines"),
+    TypeMembers => (max_type_members, "max-type-members", "codebase.max-type-members", "max_type_members"),
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThresholdSettings {
@@ -101,12 +68,12 @@ pub struct ThresholdSettings {
 
 impl ThresholdSettings {
     pub const BALANCED: Self = Self {
-        max_file_lines: DEFAULT_MAX_FILE_LINES,
-        max_function_lines: DEFAULT_MAX_FUNCTION_LINES,
-        max_function_complexity: DEFAULT_MAX_FUNCTION_COMPLEXITY,
-        max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
-        max_type_lines: DEFAULT_MAX_TYPE_LINES,
-        max_type_members: DEFAULT_MAX_TYPE_MEMBERS,
+        max_file_lines: 2_000,
+        max_function_lines: 250,
+        max_function_complexity: 35,
+        max_nesting_depth: 7,
+        max_type_lines: 600,
+        max_type_members: 75,
     };
 
     pub const STRICT: Self = Self {
@@ -127,6 +94,7 @@ impl ThresholdSettings {
         max_type_members: 100,
     };
 
+    #[cfg(test)]
     pub const fn integer_entries(&self) -> [(&'static str, i64); ThresholdField::ALL.len()] {
         let mut entries = [("", 0i64); ThresholdField::ALL.len()];
         let mut index = 0;
@@ -174,19 +142,6 @@ impl ThresholdPreset {
     }
 }
 
-impl FromStr for ThresholdPreset {
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "strict" => Ok(Self::Strict),
-            "balanced" => Ok(Self::Balanced),
-            "relaxed" => Ok(Self::Relaxed),
-            _ => Err("codebase.preset must be one of strict, balanced, relaxed"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ScopeConfig {
@@ -208,9 +163,6 @@ pub struct ScopeConfig {
 
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
-    /// Directory or file to scan.
-    pub path: PathBuf,
-
     /// Effective codebase threshold settings after applying preset and overrides.
     pub thresholds: ThresholdSettings,
 
@@ -218,27 +170,15 @@ pub struct EffectiveConfig {
     pub min_duplicate_file_lines: usize,
 
     pub filters: ScopeConfig,
-
-    /// Zero volatile runtime measurements for reproducible serialized reports.
-    pub reproducible: bool,
-}
-
-#[cfg(test)]
-impl EffectiveConfig {
-    pub fn defaults_for_path(path: PathBuf) -> Self {
-        Self {
-            path,
-            thresholds: ThresholdSettings::BALANCED,
-            min_duplicate_file_lines: DEFAULT_MIN_DUPLICATE_FILE_LINES,
-            filters: ScopeConfig::default(),
-            reproducible: false,
-        }
-    }
 }
 
 #[cfg(test)]
 impl Default for EffectiveConfig {
     fn default() -> Self {
-        Self::defaults_for_path(PathBuf::from("."))
+        Self {
+            thresholds: ThresholdSettings::BALANCED,
+            min_duplicate_file_lines: DEFAULT_MIN_DUPLICATE_FILE_LINES,
+            filters: ScopeConfig::default(),
+        }
     }
 }

@@ -27,16 +27,18 @@ pub struct ParseFailure {
     pub reason: ParseFailureReason,
 }
 
-pub(crate) fn source_failure_limitations<'a>(
-    failures: impl Iterator<Item = &'a SourceFailure>,
-) -> Vec<reforge_schema::CoverageLimitation> {
-    let count = failures.count();
-    if count == 0 {
-        return Vec::new();
+pub(crate) fn parse_failure_limitation(count: usize) -> reforge_schema::CoverageLimitation {
+    reforge_schema::CoverageLimitation {
+        code: reforge_schema::LIMITATION_PARSE_FAILURE.into(),
+        count,
+        message: "source files could not be parsed".into(),
     }
-    vec![reforge_schema::CoverageLimitation {
-        code: "source_read_failure".into(),
+}
+
+pub(crate) fn source_read_failure_limitation(count: usize) -> reforge_schema::CoverageLimitation {
+    reforge_schema::CoverageLimitation {
+        code: reforge_schema::LIMITATION_SOURCE_READ_FAILURE.into(),
         count,
         message: "source files could not be read".into(),
-    }]
+    }
 }

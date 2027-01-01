@@ -37,10 +37,12 @@ fn init_default_agent_guard_profile_does_not_weaken_check() {
         "{}",
         String::from_utf8_lossy(&init_out.stderr)
     );
-    let generated_toml: toml::Value =
-        toml::from_str(&std::fs::read_to_string(ws.join("reforge.toml")).unwrap()).unwrap();
+    let generated_cfg = reforge_engine::api::Config::parse_toml(
+        &std::fs::read_to_string(ws.join("reforge.toml")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        generated_toml["rules"]["enable"].as_array().unwrap().len(),
+        generated_cfg.effective_enabled_rules().len(),
         11,
         "default agent-guard profile must expand to all 11 deterministic stable rules"
     );
@@ -78,9 +80,11 @@ fn init_default_agent_guard_profile_does_not_weaken_check() {
         .output()
         .unwrap();
     assert_eq!(starter.status.code(), Some(0));
-    let starter_toml: toml::Value =
-        toml::from_str(&std::fs::read_to_string(ws.join("reforge.toml")).unwrap()).unwrap();
-    assert_eq!(starter_toml["rules"]["enable"].as_array().unwrap().len(), 4);
+    let starter_cfg = reforge_engine::api::Config::parse_toml(
+        &std::fs::read_to_string(ws.join("reforge.toml")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(starter_cfg.effective_enabled_rules().len(), 4);
 
     let full = binary()
         .args(["init", ws.to_str().unwrap(), "--profile", "full", "--force"])

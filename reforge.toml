@@ -163,6 +163,7 @@ name = "cli-check-typed-config"
 from = [
   "tools/reforge/src/check.rs",
   "tools/reforge/src/check/**",
+  "tools/reforge/src/**",
 ]
 forbid-import = ["toml"]
 

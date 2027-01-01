@@ -5,9 +5,37 @@ use std::collections::BTreeSet;
 use tree_sitter::Node;
 
 use super::ast::{
-    FUNCTION_DECLARATION, FUNCTION_DEFINITION, METHOD_DECLARATION, NAME_FIELD, RustVisibility,
-    child_by_kind, has_modifier_token, lean_declaration_has_modifier, rust_visibility,
+    FUNCTION_DECLARATION, METHOD_DECLARATION, NAME_FIELD, RustVisibility, child_by_kind,
+    has_modifier_token, lean_declaration_has_modifier, rust_visibility,
+    unwrap_python_decorated_def,
 };
+
+pub(crate) fn count_rust_public_items(
+    root: Node<'_>,
+    source: &str,
+    callable_kinds: &[&str],
+    type_kinds: &[&str],
+    import_kinds: &[&str],
+    include_tests: bool,
+    is_inline_test: impl Fn(Node<'_>) -> bool,
+) -> usize {
+    const RUST_PUBLIC_EXTRA_KINDS: &[&str] =
+        &["type_item", "const_item", "static_item", "mod_item"];
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor)
+        .filter(|child| {
+            if !include_tests && is_inline_test(*child) {
+                return false;
+            }
+            let kind = child.kind();
+            let is_item = callable_kinds.contains(&kind)
+                || (type_kinds.contains(&kind) && kind != "impl_item")
+                || import_kinds.contains(&kind)
+                || RUST_PUBLIC_EXTRA_KINDS.contains(&kind);
+            is_item && has_unrestricted_rust_pub_visibility(*child, source)
+        })
+        .count()
+}
 
 pub(crate) fn has_unrestricted_rust_pub_visibility(node: Node<'_>, source: &str) -> bool {
     rust_visibility(node, source) == Some(RustVisibility::Public)
@@ -23,19 +51,12 @@ pub(crate) fn count_js_ts_public_items(root: Node<'_>, _source: &str) -> usize {
 pub(crate) fn count_python_public_items(root: Node<'_>, source: &str) -> usize {
     let mut cursor = root.walk();
     root.named_children(&mut cursor)
-        .filter_map(|child| {
-            if child.kind() == "decorated_definition" {
-                child.child_by_field_name("definition")
-            } else {
-                Some(child)
-            }
-        })
+        .filter_map(unwrap_python_decorated_def)
         .filter(|child| {
-            matches!(child.kind(), FUNCTION_DEFINITION | "class_definition")
-                && child
-                    .child_by_field_name(NAME_FIELD)
-                    .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-                    .is_some_and(|name| !name.starts_with('_'))
+            child
+                .child_by_field_name(NAME_FIELD)
+                .and_then(|name| name.utf8_text(source.as_bytes()).ok())
+                .is_some_and(|name| !name.starts_with('_'))
         })
         .count()
 }
@@ -82,7 +103,7 @@ pub(crate) fn count_java_public_items(
     let mut count = 0;
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
-        if is_java_type_decl(child.kind(), type_kinds) {
+        if type_kinds.contains(&child.kind()) {
             if has_modifier_token(child, source, &["public"]) {
                 count += 1;
                 count += count_java_public_members(child, source, type_kinds, member_kinds);
@@ -92,10 +113,6 @@ pub(crate) fn count_java_public_items(
         }
     }
     count
-}
-
-fn is_java_type_decl(kind: &str, type_kinds: &[&str]) -> bool {
-    type_kinds.contains(&kind) || kind == "record_declaration"
 }
 
 fn count_java_public_members(
@@ -142,7 +159,7 @@ fn count_java_public_body_members(
         let is_exposed = kind == "enum_constant"
             || has_modifier_token(member, source, &["public"])
             || (is_interface && !has_modifier_token(member, source, &["private"]));
-        if is_java_type_decl(kind, type_kinds) {
+        if type_kinds.contains(&kind) {
             if is_exposed {
                 count += 1;
                 count += count_java_public_members(member, source, type_kinds, member_kinds);
@@ -161,43 +178,49 @@ fn count_java_public_body_members(
     count
 }
 
-pub(crate) fn count_csharp_public_items(scope: Node<'_>, source: &str) -> usize {
-    count_csharp_public_items_in(scope, source, false)
+pub(crate) fn count_csharp_public_items(
+    scope: Node<'_>,
+    source: &str,
+    type_kinds: &[&str],
+) -> usize {
+    count_csharp_public_items_in(scope, source, type_kinds, false)
 }
 
-fn count_csharp_public_items_in(scope: Node<'_>, source: &str, in_public_interface: bool) -> usize {
+fn count_csharp_public_items_in(
+    scope: Node<'_>,
+    source: &str,
+    type_kinds: &[&str],
+    in_public_interface: bool,
+) -> usize {
     let mut count = 0;
     let mut cursor = scope.walk();
     for child in scope.named_children(&mut cursor) {
         let kind = child.kind();
-        if matches!(
-            kind,
-            "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list"
-        ) {
-            count += count_csharp_public_items_in(child, source, in_public_interface);
+        if super::node_kinds::CSHARP_SCOPE_KINDS.contains(&kind) {
+            count += count_csharp_public_items_in(child, source, type_kinds, in_public_interface);
             continue;
         }
         let is_exposed = has_modifier_token(child, source, &["public"])
             || (in_public_interface
                 && !has_modifier_token(child, source, &["private", "internal", "protected"])
-                && matches!(
-                    kind,
-                    "method_declaration"
-                        | "property_declaration"
-                        | "event_field_declaration"
-                        | "event_declaration"
-                        | "indexer_declaration"
-                        | "class_declaration"
-                        | "struct_declaration"
-                        | "interface_declaration"
-                        | "record_declaration"
-                        | "enum_declaration"
-                ));
+                && (type_kinds.contains(&kind)
+                    || matches!(
+                        kind,
+                        METHOD_DECLARATION
+                            | "property_declaration"
+                            | "event_field_declaration"
+                            | "event_declaration"
+                            | "indexer_declaration"
+                    )));
         if is_exposed {
             count += 1;
             if let Some(body) = child_by_kind(child, "declaration_list") {
-                count +=
-                    count_csharp_public_items_in(body, source, kind == "interface_declaration");
+                count += count_csharp_public_items_in(
+                    body,
+                    source,
+                    type_kinds,
+                    kind == "interface_declaration",
+                );
             }
         }
     }

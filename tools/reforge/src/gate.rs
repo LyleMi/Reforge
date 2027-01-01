@@ -1,8 +1,49 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use reforge_schema::{BaselineState, CoverageStatus, Issue, IssueKind, Report, RuleActivation};
+use anyhow::{Context, Result};
+use reforge_schema::{BaselineState, Issue, IssueKind, Report, RuleActivation};
 
 use super::GateArg;
+
+pub(crate) fn baseline_policy_failure_count(report: &Report) -> usize {
+    let current_policy_failures = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == IssueKind::Policy)
+        .filter(|issue| {
+            report.baseline_entry(&issue.id).is_none_or(|entry| {
+                matches!(
+                    entry.state,
+                    BaselineState::New | BaselineState::Updated | BaselineState::Unknown
+                )
+            })
+        })
+        .count();
+    let (_, missing_unknown) = report.non_present_baseline_entries();
+    let absent_unknown_policy = missing_unknown
+        .into_iter()
+        .filter(|(_, entry)| entry.is_policy_unknown())
+        .count();
+    current_policy_failures + absent_unknown_policy
+}
+
+pub(super) fn gate_failures(report: &Report, gate: Option<GateArg>) -> Result<usize> {
+    Ok(match gate {
+        None => 0,
+        Some(GateArg::All) => report
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::Policy)
+            .count(),
+        Some(GateArg::New) => {
+            report
+                .baseline_comparison
+                .as_ref()
+                .context("--gate new requires --baseline")?;
+            baseline_policy_failure_count(report)
+        }
+    })
+}
 
 /// Explicit repository acceptance rules (and configured `rules.enforce` policy rules)
 /// fail closed on zero scanned files, incomplete coverage, and baseline contract drift.
@@ -26,6 +67,13 @@ pub(super) fn selected_rule_failures(
     if report.summary.scanned_files == 0 {
         failures.insert("no source files were analyzed".into());
     }
+    if matches!(mode, Some(GateArg::New))
+        && let Some(before) = baseline
+        && report.provenance.scope_digest != before.provenance.scope_digest
+    {
+        failures
+            .insert("scan scope or suppressions changed; review and refresh the baseline".into());
+    }
     for rule in &contract_rules {
         check_rule_coverage(report, rule, &mut failures);
         if matches!(mode, Some(GateArg::New))
@@ -35,7 +83,17 @@ pub(super) fn selected_rule_failures(
         }
     }
     if !selected_rules.is_empty() {
-        check_current_issues(report, baseline, &selected_rules, mode, &mut failures);
+        let baseline_by_id: HashMap<&str, &Issue> = baseline
+            .map(|b| b.issues.iter().map(|i| (i.id.as_str(), i)).collect())
+            .unwrap_or_default();
+        check_current_issues(
+            report,
+            baseline.is_some(),
+            &baseline_by_id,
+            &selected_rules,
+            mode,
+            &mut failures,
+        );
         if matches!(mode, Some(GateArg::New))
             && let Some(before) = baseline
         {
@@ -47,7 +105,8 @@ pub(super) fn selected_rule_failures(
 
 fn check_current_issues(
     report: &Report,
-    baseline: Option<&Report>,
+    has_baseline: bool,
+    baseline_by_id: &HashMap<&str, &Issue>,
     rules: &BTreeSet<&str>,
     mode: Option<GateArg>,
     failures: &mut BTreeSet<String>,
@@ -61,9 +120,16 @@ fn check_current_issues(
                 failures.insert(format!("{}: {}", issue.id, issue.title));
             }
             Some(GateArg::New) => {
-                if let Some(reason) = unknown_baseline_reason(report, baseline, &issue.id) {
+                if let Some(reason) = has_baseline
+                    .then(|| report.unknown_baseline_reason(&issue.id))
+                    .flatten()
+                {
                     failures.insert(format!("{}: baseline state unknown ({reason})", issue.id));
-                } else if selected_issue_changed(issue, baseline, rules) {
+                } else if selected_issue_changed(
+                    issue,
+                    baseline_by_id.get(issue.id.as_str()).copied(),
+                    rules,
+                ) {
                     failures.insert(format!("{}: {}", issue.id, issue.title));
                 }
             }
@@ -72,32 +138,8 @@ fn check_current_issues(
     }
 }
 
-fn unknown_baseline_reason<'a>(
-    report: &'a Report,
-    baseline: Option<&Report>,
-    issue_id: &str,
-) -> Option<&'a str> {
-    baseline?;
-    let Some(comparison) = report.baseline_comparison.as_ref() else {
-        return Some("missing_baseline_comparison");
-    };
-    match comparison.issues.get(issue_id) {
-        Some(e) if e.state == BaselineState::Unknown => {
-            Some(e.reason.as_deref().unwrap_or("baseline_state_unknown"))
-        }
-        None => Some("missing_baseline_comparison"),
-        Some(_) => None,
-    }
-}
-
-fn selected_issue_changed(
-    issue: &Issue,
-    baseline: Option<&Report>,
-    rules: &BTreeSet<&str>,
-) -> bool {
-    let Some(previous) =
-        baseline.and_then(|report| report.issues.iter().find(|b| b.id == issue.id))
-    else {
+fn selected_issue_changed(issue: &Issue, previous: Option<&Issue>, rules: &BTreeSet<&str>) -> bool {
+    let Some(previous) = previous else {
         return true;
     };
     let fingerprint = |item: &Issue| {
@@ -118,8 +160,7 @@ fn is_selected(issue: &Issue, rules: &BTreeSet<&str>) -> bool {
 }
 
 fn check_rule_coverage(report: &Report, rule: &str, failures: &mut BTreeSet<String>) {
-    let receipt = report.coverage.values().find_map(|a| a.rules.get(rule));
-    match receipt {
+    match report.rule_execution(rule).map(|(_, exec)| exec) {
         None => {
             failures.insert(format!("{rule}: rule was not evaluated"));
         }
@@ -134,19 +175,7 @@ fn check_rule_coverage(report: &Report, rule: &str, failures: &mut BTreeSet<Stri
             ));
         }
         Some(r) => {
-            let complete = match r.status {
-                CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-                    r.limitations.is_empty()
-                }
-                CoverageStatus::Partial => {
-                    !r.limitations.is_empty()
-                        && r.limitations
-                            .iter()
-                            .all(|l| l.code == "unsupported_language")
-                }
-                _ => false,
-            };
-            if !complete {
+            if !r.has_complete_gate_coverage() {
                 failures.insert(format!("{rule}: incomplete coverage ({:?})", r.status));
             }
         }
@@ -159,16 +188,17 @@ fn check_baseline_contract(
     rule: &str,
     failures: &mut BTreeSet<String>,
 ) {
-    if report.provenance.scope_digest != baseline.provenance.scope_digest {
-        failures
-            .insert("scan scope or suppressions changed; review and refresh the baseline".into());
-    }
     if !report.provenance.rules.contains_key(rule)
         || report.provenance.rules.get(rule) != baseline.provenance.rules.get(rule)
     {
         failures.insert(format!("{rule}: rule configuration or semantics changed"));
     }
-    let analysis = rule.split('.').nth(1).unwrap_or_default();
+    let analysis = report
+        .rule_execution(rule)
+        .or_else(|| baseline.rule_execution(rule))
+        .map(|(analysis, _)| analysis)
+        .or_else(|| reforge_engine::api::analysis_for_rule(rule))
+        .unwrap_or_else(|| rule.split('.').nth(1).unwrap_or_default());
     if !report.provenance.analyses.contains_key(analysis)
         || !baseline.provenance.analyses.contains_key(analysis)
     {
@@ -185,17 +215,16 @@ fn check_absent_unknown(
     rules: &BTreeSet<&str>,
     failures: &mut BTreeSet<String>,
 ) {
-    let Some(comparison) = &report.baseline_comparison else {
+    let (_, missing_unknown) = report.non_present_baseline_entries();
+    let missing_unknown_ids: HashSet<&str> =
+        missing_unknown.into_iter().map(|(id, _)| id).collect();
+    if missing_unknown_ids.is_empty() {
         return;
-    };
+    }
     for issue in &baseline.issues {
         if issue.kind != IssueKind::Policy
             && is_selected(issue, rules)
-            && !report.issues.iter().any(|c| c.id == issue.id)
-            && comparison
-                .issues
-                .get(&issue.id)
-                .is_some_and(|e| e.state == BaselineState::Unknown)
+            && missing_unknown_ids.contains(issue.id.as_str())
         {
             failures.insert(format!(
                 "{}: absent baseline issue remains unknown",

@@ -3,33 +3,26 @@ use std::fmt::Write as _;
 
 use reforge_schema::{
     BaselineEntry, BaselineState, CoverageStatus, Evidence, Issue, IssueKind, Location, Report,
-    RuleActivation, Subject,
+    Subject, is_unc_path, is_windows_drive_absolute, normalize_slashes,
 };
 
 use crate::sorted_evidence;
 
 fn percent_encode_uri_path(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    let bytes = normalized.as_bytes();
-    let is_windows_drive =
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/';
+    let normalized = normalize_slashes(path);
     let mut encoded = String::with_capacity(normalized.len() + 8);
-    let tail = if is_windows_drive {
+    let tail = if is_windows_drive_absolute(&normalized) {
         encoded.push_str("file:///");
-        encoded.push(bytes[0] as char);
-        encoded.push(':');
+        encoded.push_str(&normalized[..2]);
         &normalized[2..]
-    } else if let Some(after_unc) = normalized.strip_prefix("//").filter(|rest| {
-        let host = rest.split('/').next().unwrap_or("");
-        !host.is_empty() && host != "?" && host != "."
-    }) {
+    } else if is_unc_path(&normalized) {
         encoded.push_str("file://");
-        after_unc
+        &normalized[2..]
     } else if normalized.starts_with('/') {
         encoded.push_str("file://");
-        normalized.as_str()
+        normalized.as_ref()
     } else {
-        normalized.as_str()
+        normalized.as_ref()
     };
     for byte in tail.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
@@ -51,21 +44,17 @@ fn physical_location(path: &str, line: Option<usize>) -> serde_json::Value {
     obj
 }
 
+fn sarif_location(path: &str, line: Option<usize>) -> serde_json::Value {
+    serde_json::json!({ "physicalLocation": physical_location(path, line) })
+}
+
 fn sorted_locations(issue: &Issue) -> Vec<(&Evidence, &Location)> {
     let mut locations = issue
         .evidence
         .iter()
         .flat_map(|evidence| evidence.locations.iter().map(move |loc| (evidence, loc)))
         .collect::<Vec<_>>();
-    locations.sort_by_key(|(evidence, loc)| {
-        (
-            evidence.rule.as_str(),
-            loc.path.as_str(),
-            loc.line.unwrap_or(0),
-            loc.symbol.as_deref().unwrap_or_default(),
-            evidence.id.as_str(),
-        )
-    });
+    locations.sort_by_key(|&(evidence, loc)| (evidence.rule.as_str(), loc, evidence.id.as_str()));
     locations
 }
 
@@ -96,39 +85,21 @@ fn result_message(ordered_evidence: &[&Evidence], issue: &Issue) -> String {
 pub(super) fn sarif(report: &Report) -> serde_json::Value {
     let rules = sarif_rules(report);
     let mut issues = report.issues.iter().collect::<Vec<_>>();
-    issues.sort_by_key(|issue| {
-        (
-            issue.id.as_str(),
-            issue.analysis.as_str(),
-            issue.family.as_str(),
-            issue.content_fingerprint.as_str(),
-        )
-    });
-    let present_ids = issues
-        .iter()
-        .map(|issue| issue.id.as_str())
-        .collect::<BTreeSet<_>>();
+    issues.sort_by_key(|issue| issue.id.as_str());
     let results = issues
         .into_iter()
         .map(|issue| sarif_result(report, issue))
         .collect::<Vec<_>>();
-    let mut absent_baseline_issues = Vec::new();
-    let mut unknown_baseline_issues = Vec::new();
-    if let Some(comparison) = &report.baseline_comparison {
-        for (id, entry) in &comparison.issues {
-            if present_ids.contains(id.as_str()) {
-                continue;
-            }
-            match entry.state {
-                BaselineState::Absent => absent_baseline_issues.push(id.as_str()),
-                BaselineState::Unknown => unknown_baseline_issues.push(serde_json::json!({
-                    "id": id,
-                    "reason": entry.reason.as_deref().unwrap_or_default()
-                })),
-                _ => {}
-            }
-        }
-    }
+    let (absent_baseline_issues, missing_unknown) = report.non_present_baseline_entries();
+    let unknown_baseline_issues = missing_unknown
+        .into_iter()
+        .map(|(id, entry)| {
+            serde_json::json!({
+                "id": id,
+                "reason": entry.unknown_reason()
+            })
+        })
+        .collect::<Vec<_>>();
     let mut run = serde_json::json!({
         "tool": { "driver": {
             "name": report.producer.name,
@@ -166,44 +137,36 @@ pub(super) fn sarif(report: &Report) -> serde_json::Value {
     })
 }
 
-fn is_active_sarif_rule(report: &Report, rule: &str) -> bool {
-    let mut executions = report
-        .coverage
-        .values()
-        .filter_map(|analysis| analysis.rules.get(rule))
-        .peekable();
-    if executions.peek().is_some() {
-        return executions.any(|exec| exec.enabled_source != RuleActivation::Disabled);
-    }
-    report
-        .issues
-        .iter()
-        .any(|issue| issue.evidence.iter().any(|ev| ev.rule == rule))
-}
-
 fn pascal_rule_name(rule: &str) -> String {
-    rule.split('.')
-        .map(|segment| {
-            segment
-                .split(['_', '-'])
-                .filter_map(|word| {
-                    let mut chars = word.chars();
-                    chars
-                        .next()
-                        .map(|first| format!("{}{}", first.to_ascii_uppercase(), chars.as_str()))
-                })
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut out = String::with_capacity(rule.len());
+    for (idx, segment) in rule.split('.').enumerate() {
+        if idx > 0 {
+            out.push('.');
+        }
+        for word in segment.split(['_', '-']) {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out
 }
 
 fn sarif_rules(report: &Report) -> Vec<serde_json::Value> {
+    let active_coverage_rules: BTreeSet<&str> = report
+        .coverage
+        .values()
+        .flat_map(|analysis| analysis.rules.iter())
+        .filter(|(_, exec)| exec.is_active())
+        .map(|(rule, _)| rule.as_str())
+        .collect();
     let active_rules = report
         .provenance
         .rules
         .iter()
-        .filter(|(rule, _)| is_active_sarif_rule(report, rule))
+        .filter(|(rule, _)| active_coverage_rules.contains(rule.as_str()))
         .map(|(rule, provenance)| (rule, provenance, pascal_rule_name(rule)))
         .collect::<Vec<_>>();
     let mut candidate_counts = BTreeMap::<&str, usize>::new();
@@ -231,25 +194,14 @@ fn sarif_rules(report: &Report) -> Vec<serde_json::Value> {
 }
 
 fn subject_locations(subject: &Subject) -> Vec<serde_json::Value> {
-    match subject {
-        Subject::Repository => Vec::new(),
-        Subject::Directory { entity } | Subject::File { entity } | Subject::Symbol { entity } => {
-            vec![serde_json::json!({
-                "physicalLocation": physical_location(&entity.path, None)
-            })]
-        }
-        Subject::Group { members } => members
-            .iter()
-            .map(|member| member.path.as_str())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|path| {
-                serde_json::json!({
-                    "physicalLocation": physical_location(path, None)
-                })
-            })
-            .collect(),
-    }
+    subject
+        .entities()
+        .iter()
+        .map(|entity| entity.path.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|path| sarif_location(path, None))
+        .collect()
 }
 
 fn sarif_result(report: &Report, issue: &Issue) -> serde_json::Value {
@@ -263,16 +215,9 @@ fn sarif_result(report: &Report, issue: &Issue) -> serde_json::Value {
     let related_locations = sarif_related_locations(&all_locations);
     let locations = primary_location.map_or_else(
         || subject_locations(&issue.subject),
-        |loc| {
-            vec![serde_json::json!({
-                "physicalLocation": physical_location(&loc.path, loc.line)
-            })]
-        },
+        |loc| vec![sarif_location(&loc.path, loc.line)],
     );
-    let baseline = report
-        .baseline_comparison
-        .as_ref()
-        .and_then(|comparison| comparison.issues.get(&issue.id));
+    let baseline = report.baseline_entry(&issue.id);
     let mut result = serde_json::json!({
         "ruleId": primary_rule,
         "level": match issue.kind {
@@ -349,8 +294,8 @@ fn sarif_properties(
     if let Some(entry) = baseline {
         if entry.state == BaselineState::Unknown {
             properties["baselineState"] = "unknown".into();
-        }
-        if let Some(reason) = entry.reason.as_deref() {
+            properties["baselineReason"] = entry.unknown_reason().into();
+        } else if let Some(reason) = entry.reason.as_deref() {
             properties["baselineReason"] = reason.into();
         }
     }
@@ -369,18 +314,7 @@ fn sarif_coverage_disclosure(report: &Report) -> Option<serde_json::Value> {
             "scannedFiles": coverage.scanned_files,
         });
         if !limitations.is_empty() {
-            entry["limitations"] = serde_json::Value::Array(
-                limitations
-                    .into_iter()
-                    .map(|lim| {
-                        serde_json::json!({
-                            "code": lim.code,
-                            "count": lim.count,
-                            "message": lim.message,
-                        })
-                    })
-                    .collect(),
-            );
+            entry["limitations"] = serde_json::json!(limitations);
         }
         disclosed.insert(analysis.clone(), entry);
     }
@@ -389,7 +323,7 @@ fn sarif_coverage_disclosure(report: &Report) -> Option<serde_json::Value> {
 
 fn sarif_suppression_disclosure(report: &Report) -> Option<serde_json::Value> {
     let suppression = &report.suppression;
-    if suppression.evidence_count == 0 && suppression.unused_config_suppressions.is_empty() {
+    if suppression.is_empty() {
         return None;
     }
     let mut obj = serde_json::json!({
@@ -398,9 +332,8 @@ fn sarif_suppression_disclosure(report: &Report) -> Option<serde_json::Value> {
     if !suppression.by_rule.is_empty() {
         obj["byRule"] = serde_json::json!(suppression.by_rule);
     }
-    if !suppression.unused_config_suppressions.is_empty() {
-        let mut unused = suppression.unused_config_suppressions.clone();
-        unused.sort();
+    let unused = report.suppression.sorted_unused_config_suppressions();
+    if !unused.is_empty() {
         obj["unusedConfigSuppressions"] = serde_json::json!(unused);
     }
     Some(obj)

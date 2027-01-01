@@ -1,68 +1,55 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Result;
 use reforge_engine::api::is_test_path;
 use reforge_engine::api::syntax::{
-    AssertionHit, ParsedSource, RustTestItemKind, RustTestSpan, is_rust_test_attribute_line,
-    is_test_skip_directive_for_path, strip_comments_and_strings_for_path,
+    AssertionHit, ParsedSource, RustTestItemKind, RustTestSummary, find_test_skip_lines_for_path,
+    strip_comments_and_strings_for_path,
 };
 
-use super::super::diff_lines::extract_sanitized_added_lines;
+use super::super::CheckEvalContext;
 #[cfg(test)]
 use super::super::git_diff::LineRange;
-use super::super::git_diff::{ChangedFile, RemovedLine};
-use super::super::hints::CheckFinding;
+use super::super::git_diff::{
+    ChangedFile, RemovedLine, group_contiguous_added, line_in_spans, slice_added_lines_from_source,
+};
+use super::super::output::CheckFinding;
 use super::super::rules::TEST_WEAKENING_RULE;
-use super::{GuardContext, guard_finding};
+use super::guard_finding;
 
-mod vacuous;
-use vacuous::{
+mod assertions;
+mod rust_attrs;
+
+use assertions::{
     collect_added_assertions, collect_removed_assertions, count_real_assertions_in_spans,
 };
-
-const MAX_MULTILINE_SKIP_WINDOW: usize = 5;
+use rust_attrs::{check_rust_test_attribute_weakening, test_module_count};
 
 pub(super) fn evaluate_test_weakening(
-    ctx: &GuardContext<'_>,
+    ctx: &CheckEvalContext<'_>,
     out: &mut Vec<CheckFinding>,
 ) -> Result<()> {
-    let dest_paths = ctx.scope.changed_paths();
-    let ignored_dests = ctx.config.scope_excluded_relative_paths(&dest_paths)?;
-    let source_paths: Vec<String> = ctx
-        .scope
-        .files
-        .values()
-        .filter_map(|f| f.renamed_from.clone())
-        .collect();
-    let ignored_sources = ctx.config.scope_excluded_relative_paths(&source_paths)?;
-
     for file in ctx.scope.files.values() {
-        if ignored_dests.contains(&file.path) {
-            check_renamed_away_tests(ctx, file, &ignored_sources, true, out)?;
+        if ctx.is_excluded(&file.path) {
+            check_renamed_away_tests(ctx, file, true, out)?;
             continue;
         }
         let is_test = is_test_path(Path::new(&file.path));
         if !is_test {
-            check_renamed_away_tests(ctx, file, &ignored_sources, false, out)?;
+            check_renamed_away_tests(ctx, file, false, out)?;
             if !file.path.ends_with(".rs") {
                 continue;
             }
         }
-        let old_source = (!file.is_new)
-            .then(|| ctx.scope.read_base_file_for(file))
-            .transpose()?
-            .flatten();
-        let new_source = (!file.is_deleted)
-            .then(|| ctx.scope.read_target_file(&file.path))
-            .transpose()?
-            .flatten();
+        let old_parsed = ctx.existing_base_parsed(file)?;
+        let new_parsed = ctx.existing_target_parsed(file)?;
         if is_test {
-            check_test_file_weakening(old_source.as_deref(), new_source.as_deref(), file, out);
+            check_test_file_weakening(old_parsed.as_deref(), new_parsed.as_deref(), file, out);
         } else {
             check_rust_inline_test_weakening(
-                old_source.as_deref(),
-                new_source.as_deref(),
+                old_parsed.as_deref(),
+                new_parsed.as_deref(),
                 file,
                 out,
             );
@@ -72,16 +59,15 @@ pub(super) fn evaluate_test_weakening(
 }
 
 fn check_renamed_away_tests(
-    ctx: &GuardContext<'_>,
+    ctx: &CheckEvalContext<'_>,
     file: &ChangedFile,
-    ignored_sources: &BTreeSet<String>,
     dest_is_excluded: bool,
     out: &mut Vec<CheckFinding>,
 ) -> Result<()> {
     let Some(old_path) = file.rename_source_path() else {
         return Ok(());
     };
-    if ignored_sources.contains(old_path) {
+    if ctx.is_excluded(old_path) {
         return Ok(());
     }
     if is_test_path(Path::new(old_path)) {
@@ -100,18 +86,8 @@ fn check_renamed_away_tests(
         ));
     } else if (dest_is_excluded || !file.path.ends_with(".rs")) && old_path.ends_with(".rs") {
         let has_inline = ctx
-            .scope
-            .read_base_file_for(file)?
-            .and_then(|src| ParsedSource::parse(Path::new(old_path), &src))
-            .is_some_and(|parsed| {
-                !parsed.rust_test_functions().is_empty()
-                    || parsed.inline_rust_test_items().iter().any(|i| {
-                        matches!(
-                            i.kind,
-                            RustTestItemKind::TestModule | RustTestItemKind::TestFunction
-                        )
-                    })
-            });
+            .existing_base_parsed(file)?
+            .is_some_and(|parsed| has_inline_rust_tests(parsed.rust_test_summary()));
         if has_inline {
             let target_desc = if dest_is_excluded {
                 "excluded"
@@ -132,47 +108,6 @@ fn check_renamed_away_tests(
         }
     }
     Ok(())
-}
-
-struct SurvivingLineMapper<'a> {
-    old_lines: Vec<&'a str>,
-    removed_old_lines: BTreeSet<usize>,
-    added_new_lines: BTreeSet<usize>,
-}
-
-impl<'a> SurvivingLineMapper<'a> {
-    fn new(old_stripped: &'a str, file: &ChangedFile) -> Self {
-        Self {
-            old_lines: old_stripped.lines().collect(),
-            removed_old_lines: file.removed_lines.iter().map(|r| r.old_line).collect(),
-            added_new_lines: file.added_lines.iter().map(|(l, _)| *l).collect(),
-        }
-    }
-
-    fn surviving_lines(&self, span: RustTestSpan) -> Vec<usize> {
-        (span.start_line..=span.end_line)
-            .filter(|&old_line| {
-                self.old_lines
-                    .get(old_line.saturating_sub(1))
-                    .is_some_and(|t| t.bytes().any(|b| b.is_ascii_alphanumeric()))
-            })
-            .filter_map(|old_line| {
-                if self.removed_old_lines.contains(&old_line) {
-                    return None;
-                }
-                let mut pos =
-                    old_line.checked_sub(self.removed_old_lines.range(..old_line).count())?;
-                for &added in &self.added_new_lines {
-                    if added <= pos {
-                        pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                Some(pos)
-            })
-            .collect()
-    }
 }
 
 fn push_deleted_test_finding(
@@ -197,20 +132,103 @@ fn push_deleted_test_finding(
     ));
 }
 
+fn count_removed_real_assertions(
+    old_parsed: Option<&ParsedSource>,
+    path: &str,
+    removed_lines: &[RemovedLine],
+    allowed_spans: Option<&[(usize, usize)]>,
+) -> usize {
+    collect_removed_assertions(old_parsed, path, removed_lines, allowed_spans)
+        .into_iter()
+        .filter(|h| !h.is_vacuous)
+        .count()
+}
+
+fn has_inline_rust_tests(summary: &RustTestSummary) -> bool {
+    !summary.functions.is_empty()
+        || summary.items.iter().any(|i| {
+            matches!(
+                i.kind,
+                RustTestItemKind::TestModule | RustTestItemKind::TestFunction
+            )
+        })
+}
+
+enum TestHunkScope<'a> {
+    WholeFile,
+    InlineRust {
+        skip_added: &'a [(usize, String)],
+        assertion_added: &'a [(usize, String)],
+        removed: &'a [RemovedLine],
+        spans: SpanPair<'a>,
+    },
+}
+
+fn evaluate_test_hunks(
+    old_parsed: Option<&ParsedSource>,
+    new_parsed: Option<&ParsedSource>,
+    file: &ChangedFile,
+    scope: TestHunkScope<'_>,
+    out: &mut Vec<CheckFinding>,
+) {
+    let (skip_added, assertion_added, removed_lines, spans, is_whole_file) = match scope {
+        TestHunkScope::WholeFile => (
+            file.added_lines.as_slice(),
+            file.added_lines.as_slice(),
+            file.removed_lines.as_slice(),
+            None,
+            true,
+        ),
+        TestHunkScope::InlineRust {
+            skip_added,
+            assertion_added,
+            removed,
+            spans,
+        } => (skip_added, assertion_added, removed, Some(spans), false),
+    };
+    let findings_before = out.len();
+    let stripped = new_parsed.map(ParsedSource::strip_comments_and_strings);
+    let skip_lines = check_test_skip_directives(stripped, &file.path, skip_added, out);
+    let assertions_deleted = check_assertions(
+        old_parsed,
+        new_parsed,
+        file,
+        assertion_added,
+        removed_lines,
+        spans,
+        out,
+    );
+    if !file.is_deleted
+        && file.path.ends_with(".rs")
+        && let (Some(old_p), Some(new_p)) = (old_parsed, new_parsed)
+    {
+        let had_prior_findings = out.len() > findings_before;
+        let flag_outer_deletions = if is_whole_file {
+            !had_prior_findings
+        } else {
+            !assertions_deleted
+        };
+        check_rust_test_attribute_weakening(
+            file,
+            old_p,
+            new_p,
+            &skip_lines,
+            had_prior_findings,
+            flag_outer_deletions,
+            out,
+        );
+    }
+}
+
 fn check_test_file_weakening(
-    old_source: Option<&str>,
-    new_source: Option<&str>,
+    old_parsed: Option<&ParsedSource>,
+    new_parsed: Option<&ParsedSource>,
     file: &ChangedFile,
     out: &mut Vec<CheckFinding>,
 ) {
-    let old_path = Path::new(file.rename_source_path().unwrap_or(&file.path));
-    let old_parsed = old_source.and_then(|src| ParsedSource::parse(old_path, src));
     if file.is_deleted {
         let removed_real =
-            collect_removed_assertions(old_parsed.as_ref(), &file.path, &file.removed_lines, None)
-                .into_iter()
-                .filter(|h| !h.is_vacuous)
-                .count();
+            count_removed_real_assertions(old_parsed, &file.path, &file.removed_lines, None);
         push_deleted_test_finding(
             &file.path,
             &format!("test file {}", file.path),
@@ -223,101 +241,45 @@ fn check_test_file_weakening(
     if !file.has_hunk_data {
         return;
     }
-    let findings_before = out.len();
-    let new_parsed = new_source.and_then(|src| ParsedSource::parse(Path::new(&file.path), src));
-    let stripped = new_parsed
-        .as_ref()
-        .map(ParsedSource::strip_comments_and_strings);
-    let skip_lines =
-        check_test_skip_directives(stripped.as_deref(), &file.path, &file.added_lines, out);
-    check_assertions(
-        old_parsed.as_ref(),
-        new_parsed.as_ref(),
-        file,
-        &file.added_lines,
-        &file.removed_lines,
-        None,
-        out,
-    );
-    if file.path.ends_with(".rs")
-        && let (Some(old_p), Some(new_p)) = (old_parsed.as_ref(), new_parsed.as_ref())
-    {
-        let (old_items, new_items) = (
-            old_p.inline_rust_test_items(),
-            new_p.inline_rust_test_items(),
-        );
-        let (old_fns, new_fns) = (old_p.rust_test_functions(), new_p.rust_test_functions());
-        check_rust_test_attribute_weakening(
-            file,
-            (old_p, &old_items, &old_fns),
-            (new_p, &new_items, &new_fns),
-            &skip_lines,
-            findings_before,
-            out.len() == findings_before,
-            out,
-        );
-    }
+    evaluate_test_hunks(old_parsed, new_parsed, file, TestHunkScope::WholeFile, out);
 }
 
 fn check_rust_inline_test_weakening(
-    old_source: Option<&str>,
-    new_source: Option<&str>,
+    old_parsed: Option<&ParsedSource>,
+    new_parsed: Option<&ParsedSource>,
     file: &ChangedFile,
     out: &mut Vec<CheckFinding>,
 ) {
     if !file.has_hunk_data && !file.is_deleted {
         return;
     }
-    let old_path = Path::new(file.rename_source_path().unwrap_or(&file.path));
-    let old_parsed = old_source.and_then(|src| ParsedSource::parse(old_path, src));
-    let new_parsed = (!file.is_deleted)
-        .then(|| new_source.and_then(|src| ParsedSource::parse(Path::new(&file.path), src)))
-        .flatten();
-
-    let old_items = old_parsed
-        .as_ref()
-        .map(ParsedSource::inline_rust_test_items)
-        .unwrap_or_default();
-    let new_items = new_parsed
-        .as_ref()
-        .map(ParsedSource::inline_rust_test_items)
-        .unwrap_or_default();
-    let old_fns = old_parsed
-        .as_ref()
-        .map(ParsedSource::rust_test_functions)
-        .unwrap_or_default();
-    let new_fns = new_parsed
-        .as_ref()
-        .map(ParsedSource::rust_test_functions)
-        .unwrap_or_default();
-    let old_spans = combined_spans(&old_items, &old_fns);
-    let new_spans = combined_spans(&new_items, &new_fns);
+    let new_parsed = (!file.is_deleted).then_some(new_parsed).flatten();
+    let old_summary = old_parsed.map(ParsedSource::rust_test_summary);
+    let new_summary = new_parsed.map(ParsedSource::rust_test_summary);
+    let old_items = old_summary.map_or(&[][..], |s| s.items.as_slice());
+    let new_items = new_summary.map_or(&[][..], |s| s.items.as_slice());
+    let old_fns = old_summary.map_or(&[][..], |s| s.functions.as_slice());
+    let new_fns = new_summary.map_or(&[][..], |s| s.functions.as_slice());
+    let old_spans = old_summary.map(|s| s.combined_spans()).unwrap_or_default();
+    let new_spans = new_summary.map(|s| s.combined_spans()).unwrap_or_default();
 
     let inline_removed: Vec<RemovedLine> = if old_parsed.is_some() {
         file.removed_lines
             .iter()
-            .filter(|r| in_spans(r.old_line, &old_spans))
+            .filter(|r| line_in_spans(r.old_line, &old_spans))
             .cloned()
             .collect()
     } else {
         Vec::new()
     };
 
-    if file.is_deleted
-        && (old_items
-            .iter()
-            .any(|i| i.kind == RustTestItemKind::TestModule)
-            || !old_fns.is_empty())
-    {
-        let removed_real = collect_removed_assertions(
-            old_parsed.as_ref(),
+    if file.is_deleted && old_summary.is_some_and(has_inline_rust_tests) {
+        let removed_real = count_removed_real_assertions(
+            old_parsed,
             &file.path,
             &inline_removed,
             Some(&old_spans),
-        )
-        .into_iter()
-        .filter(|h| !h.is_vacuous)
-        .count();
+        );
         push_deleted_test_finding(
             &file.path,
             &format!("Rust file {} containing inline tests", file.path),
@@ -332,31 +294,23 @@ fn check_rust_inline_test_weakening(
     let inline_assertion_added: Vec<(usize, String)> = file
         .added_lines
         .iter()
-        .filter(|(l, _)| in_spans(*l, &new_spans))
+        .filter(|(l, _)| line_in_spans(*l, &new_spans))
         .cloned()
         .collect();
     let inline_skip_added: Vec<(usize, String)> = file
         .added_lines
         .iter()
         .filter(|(l, _)| {
-            in_spans(*l, &new_spans)
-                || old_test_hunks.iter().any(|&idx| {
-                    file.ranges
-                        .get(idx)
-                        .is_some_and(|r| *l >= r.start && *l <= r.end)
-                })
+            line_in_spans(*l, &new_spans)
+                || old_test_hunks
+                    .iter()
+                    .any(|&idx| file.ranges.get(idx).is_some_and(|r| r.contains(*l)))
         })
         .cloned()
         .collect();
 
-    let mod_count = |items: &[RustTestSpan]| {
-        items
-            .iter()
-            .filter(|i| i.kind == RustTestItemKind::TestModule)
-            .count()
-    };
-    let active_shrank =
-        new_fns.len() < old_fns.len() || mod_count(&new_items) < mod_count(&old_items);
+    let active_shrank = new_fns.len() < old_fns.len()
+        || test_module_count(new_items) < test_module_count(old_items);
     if inline_skip_added.is_empty()
         && inline_assertion_added.is_empty()
         && inline_removed.is_empty()
@@ -366,299 +320,38 @@ fn check_rust_inline_test_weakening(
         return;
     }
 
-    let findings_before = out.len();
-    let stripped = new_parsed
-        .as_ref()
-        .map(ParsedSource::strip_comments_and_strings);
-    let skip_lines =
-        check_test_skip_directives(stripped.as_deref(), &file.path, &inline_skip_added, out);
-    check_assertions(
-        old_parsed.as_ref(),
-        new_parsed.as_ref(),
+    evaluate_test_hunks(
+        old_parsed,
+        new_parsed,
         file,
-        &inline_assertion_added,
-        &inline_removed,
-        Some((&old_spans, &new_spans)),
+        TestHunkScope::InlineRust {
+            skip_added: &inline_skip_added,
+            assertion_added: &inline_assertion_added,
+            removed: &inline_removed,
+            spans: (&old_spans, &new_spans),
+        },
         out,
     );
-    if !file.is_deleted
-        && let (Some(old_p), Some(new_p)) = (old_parsed.as_ref(), new_parsed.as_ref())
-    {
-        let had_deleted = out[findings_before..]
-            .iter()
-            .any(|f| f.issue_id.contains("assertions_deleted"));
-        check_rust_test_attribute_weakening(
-            file,
-            (old_p, &old_items, &old_fns),
-            (new_p, &new_items, &new_fns),
-            &skip_lines,
-            findings_before,
-            !had_deleted,
-            out,
-        );
-    }
 }
 
-type RustSide<'a> = (&'a ParsedSource, &'a [RustTestSpan], &'a [RustTestSpan]);
-
-fn check_rust_test_attribute_weakening(
-    file: &ChangedFile,
-    old: RustSide<'_>,
-    new: RustSide<'_>,
-    skip_lines: &BTreeSet<usize>,
-    findings_before: usize,
-    flag_outer_deletions: bool,
-    out: &mut Vec<CheckFinding>,
-) {
-    let (old_parsed, old_items, old_fns) = old;
-    let (new_parsed, new_items, new_fns) = new;
-    let old_stripped = old_parsed.strip_comments();
-    let mapper = SurvivingLineMapper::new(&old_stripped, file);
-    let mod_count = |items: &[RustTestSpan]| {
-        items
-            .iter()
-            .filter(|i| i.kind == RustTestItemKind::TestModule)
-            .count()
-    };
-    let old_outer: Vec<RustTestSpan> = old_items
-        .iter()
-        .copied()
-        .filter(|i| i.kind != RustTestItemKind::TestFunction)
-        .collect();
-    let flagged_outer = check_removed_rust_test_attributes(
-        file,
-        (old_parsed, &old_outer, old_fns),
-        (new_parsed, new_items, new_fns),
-        &mapper,
-        (&[], skip_lines),
-        flag_outer_deletions,
-        out,
-    );
-    check_removed_rust_test_attributes(
-        file,
-        (old_parsed, old_fns, old_fns),
-        (new_parsed, new_fns, new_fns),
-        &mapper,
-        (&flagged_outer, skip_lines),
-        out.len() == findings_before && mod_count(new_items) <= mod_count(old_items),
-        out,
-    );
-    if out.len() == findings_before {
-        for &fn_span in old_fns {
-            let surviving = mapper.surviving_lines(fn_span);
-            if !surviving.is_empty() && !surviving.iter().any(|&l| in_test_items(l, new_fns)) {
-                push_attr_removed(&file.path, surviving[0], out);
-                return;
-            }
-        }
-    }
-}
-
-fn check_removed_rust_test_attributes(
-    file: &ChangedFile,
-    old: RustSide<'_>,
-    new: RustSide<'_>,
-    mapper: &SurvivingLineMapper<'_>,
-    skip_ctx: (&[(usize, usize)], &BTreeSet<usize>),
-    flag_complete_deletions: bool,
-    out: &mut Vec<CheckFinding>,
-) -> Vec<(usize, usize)> {
-    let (old_parsed, old_items, old_fns) = old;
-    let (new_parsed, new_items, new_fns) = new;
-    let (skip_outer_spans, skip_lines) = skip_ctx;
-    let mut flagged = Vec::new();
-    if old_items.is_empty() || file.removed_lines.is_empty() {
-        return flagged;
-    }
-    let helper_asserts = |p: &ParsedSource, items: &[RustTestSpan]| {
-        if items
-            .iter()
-            .any(|i| i.kind == RustTestItemKind::CfgTestHelper)
-        {
-            p.collect_assertions()
-        } else {
-            Vec::new()
-        }
-    };
-    let is_genuine = |item: RustTestSpan, asserts: &[AssertionHit]| {
-        item.kind != RustTestItemKind::CfgTestHelper
-            || asserts
-                .iter()
-                .any(|h| h.line >= item.start_line && h.line <= item.end_line)
-    };
-    let (old_asserts, new_asserts) = (
-        helper_asserts(old_parsed, old_items),
-        helper_asserts(new_parsed, new_items),
-    );
-    let old_genuine = old_items
-        .iter()
-        .filter(|&&i| is_genuine(i, &old_asserts))
-        .count();
-    if old_genuine == 0 {
-        return flagged;
-    }
-    let new_genuine = new_items
-        .iter()
-        .filter(|&&i| is_genuine(i, &new_asserts))
-        .count();
-    let old_mods = old_items
-        .iter()
-        .filter(|i| i.kind == RustTestItemKind::TestModule)
-        .count();
-    let new_mods = new_items
-        .iter()
-        .filter(|i| i.kind == RustTestItemKind::TestModule)
-        .count();
-    let mut emitted_all_fns_deleted = false;
-
-    let mut by_hunk: BTreeMap<usize, Vec<&RemovedLine>> = BTreeMap::new();
-    for rem in &file.removed_lines {
-        by_hunk.entry(rem.hunk_index).or_default().push(rem);
+fn extract_sanitized_added_lines(
+    stripped_source: Option<&str>,
+    rel_path: &str,
+    added_lines: &[(usize, String)],
+) -> Vec<(usize, String)> {
+    if let Some(stripped) = stripped_source {
+        return slice_added_lines_from_source(stripped, added_lines);
     }
 
-    for &item in old_items {
-        if !is_genuine(item, &old_asserts)
-            || skip_outer_spans
-                .iter()
-                .any(|&(s, e)| item.start_line >= s && item.end_line <= e)
-        {
-            continue;
-        }
-        let Some(hunk_idx) = find_removed_test_attr_hunk(item.start_line, item.end_line, &by_hunk)
-        else {
-            continue;
-        };
-        if file
-            .ranges
-            .get(hunk_idx)
-            .is_some_and(|r| skip_lines.range(r.start..=r.end).next().is_some())
-        {
-            continue;
-        }
-
-        let surviving = mapper.surviving_lines(item);
-        if !surviving.is_empty() {
-            let still_tested = match item.kind {
-                RustTestItemKind::TestModule => {
-                    surviving.iter().any(|&l| {
-                        new_items.iter().any(|ni| {
-                            ni.kind == RustTestItemKind::TestModule
-                                && l >= ni.start_line
-                                && l <= ni.end_line
-                        })
-                    }) || surviving.iter().all(|&l| in_test_items(l, new_items))
-                }
-                _ => surviving.iter().any(|&l| in_test_items(l, new_items)),
-            };
-            if !still_tested {
-                flagged.push((item.start_line, item.end_line));
-                push_attr_removed(&file.path, surviving[0], out);
-            }
-            continue;
-        }
-
-        let line = file.ranges.get(hunk_idx).map_or(1, |r| r.start).max(1);
-        if new_genuine < old_genuine
-            && let Some(range) = file.ranges.get(hunk_idx)
-        {
-            let hunk_added: Vec<usize> = file
-                .added_lines
-                .iter()
-                .map(|(l, _)| *l)
-                .filter(|&l| l >= range.start && l <= range.end)
-                .collect();
-            if !hunk_added.is_empty()
-                && hunk_added.iter().all(|&l| !in_test_items(l, new_items))
-                && hunk_added
-                    .iter()
-                    .any(|&l| new_parsed.symbol_line_span(l).is_some())
-            {
-                flagged.push((item.start_line, item.end_line));
-                push_attr_removed(&file.path, range.start, out);
-                continue;
-            }
-        }
-        if flag_complete_deletions {
-            let mod_had_fns = item.kind == RustTestItemKind::TestModule
-                && old_fns
-                    .iter()
-                    .any(|f| f.start_line >= item.start_line && f.end_line <= item.end_line);
-            let deleted_mod = item.kind == RustTestItemKind::TestModule
-                && new_mods < old_mods
-                && (!mod_had_fns || new_fns.len() < old_fns.len());
-            let deleted_all_fns = item.kind == RustTestItemKind::TestFunction
-                && new_genuine == 0
-                && !emitted_all_fns_deleted;
-            if deleted_mod || deleted_all_fns {
-                emitted_all_fns_deleted |= deleted_all_fns;
-                flagged.push((item.start_line, item.end_line));
-                out.push(guard_finding(
-                    TEST_WEAKENING_RULE,
-                    "test_module_deleted",
-                    &file.path,
-                    line,
-                    format!("Diff deletes inline Rust tests in {}:{line}", file.path),
-                    "Do not delete inline Rust test modules or remove all inline tests to bypass failing tests; fix the implementation or update assertions honestly.",
-                ));
-            }
+    let path = Path::new(rel_path);
+    let mut out = Vec::with_capacity(added_lines.len());
+    for (start_line, chunk) in group_contiguous_added(added_lines) {
+        let stripped = strip_comments_and_strings_for_path(path, &chunk);
+        for (offset, line) in stripped.split('\n').enumerate() {
+            out.push((start_line + offset, line.to_string()));
         }
     }
-    flagged
-}
-
-fn find_removed_test_attr_hunk(
-    old_start: usize,
-    old_end: usize,
-    by_hunk: &BTreeMap<usize, Vec<&RemovedLine>>,
-) -> Option<usize> {
-    for (&hunk_idx, lines) in by_hunk {
-        let in_span: Vec<&str> = lines
-            .iter()
-            .filter(|r| r.old_line >= old_start && r.old_line <= old_end)
-            .map(|r| r.text.trim())
-            .collect();
-        if in_span.is_empty() {
-            continue;
-        }
-        if in_span.iter().any(|t| is_rust_test_attribute_line(t))
-            || (in_span.len() >= 2 && is_rust_test_attribute_line(&in_span.join(" ")))
-        {
-            return Some(hunk_idx);
-        }
-    }
-    None
-}
-
-fn combined_spans(items: &[RustTestSpan], fns: &[RustTestSpan]) -> Vec<(usize, usize)> {
-    let mut spans: Vec<(usize, usize)> = items
-        .iter()
-        .chain(fns.iter())
-        .map(|s| (s.start_line, s.end_line))
-        .collect();
-    spans.sort_unstable();
-    spans.dedup();
-    spans
-}
-
-fn in_spans(line: usize, spans: &[(usize, usize)]) -> bool {
-    spans.iter().any(|&(s, e)| line >= s && line <= e)
-}
-
-fn in_test_items(line: usize, items: &[RustTestSpan]) -> bool {
-    items
-        .iter()
-        .any(|i| line >= i.start_line && line <= i.end_line)
-}
-
-fn push_attr_removed(path: &str, line: usize, out: &mut Vec<CheckFinding>) {
-    out.push(guard_finding(
-        TEST_WEAKENING_RULE,
-        "test_attribute_removed",
-        path,
-        line,
-        format!("Diff removes test attribute from surviving item in {path}:{line}"),
-        "Keep test attributes on test items or replace them with another valid test attribute instead of disabling tests.",
-    ));
+    out
 }
 
 fn check_test_skip_directives(
@@ -670,15 +363,9 @@ fn check_test_skip_directives(
     if added_lines.is_empty() {
         return BTreeSet::new();
     }
-    let sanitized = extract_sanitized_added_lines(
-        stripped_source,
-        path,
-        added_lines,
-        strip_comments_and_strings_for_path,
-    );
-    let mut reported = BTreeSet::new();
-    let path_ref = Path::new(path);
-    let push_skip = |line_no: usize, out: &mut Vec<CheckFinding>| {
+    let sanitized = extract_sanitized_added_lines(stripped_source, path, added_lines);
+    let reported = find_test_skip_lines_for_path(Path::new(path), &sanitized);
+    for &line_no in &reported {
         out.push(guard_finding(
             TEST_WEAKENING_RULE,
             "test_skip_added",
@@ -687,74 +374,8 @@ fn check_test_skip_directives(
             format!("Diff adds a skipped/ignored test directive in {path}:{line_no}"),
             "Fix the failing behavior or test expectation instead of skipping tests.",
         ));
-    };
-    for (line_no, text) in &sanitized {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() && is_test_skip_directive_for_path(path_ref, trimmed) {
-            reported.insert(*line_no);
-            push_skip(*line_no, out);
-        }
-    }
-
-    let mut run_start = 0;
-    while run_start < sanitized.len() {
-        let mut run_end = run_start + 1;
-        while run_end < sanitized.len() && sanitized[run_end].0 == sanitized[run_end - 1].0 + 1 {
-            run_end += 1;
-        }
-        let lines = &sanitized[run_start..run_end];
-        let mut idx = 0;
-        while idx + 1 < lines.len() {
-            if reported.contains(&lines[idx].0) {
-                idx += 1;
-                continue;
-            }
-            let max_len = MAX_MULTILINE_SKIP_WINDOW.min(lines.len() - idx);
-            let mut matched_end = None;
-            for len in 2..=max_len {
-                let end = idx + len;
-                if reported.contains(&lines[end - 1].0) {
-                    break;
-                }
-                if matches_multiline_skip(path_ref, &lines[idx..end]) {
-                    let mut start = idx;
-                    while start + 1 < end
-                        && matches_multiline_skip(path_ref, &lines[start + 1..end])
-                    {
-                        start += 1;
-                    }
-                    if reported.insert(lines[start].0) {
-                        push_skip(lines[start].0, out);
-                    }
-                    matched_end = Some(end);
-                    break;
-                }
-            }
-            idx = matched_end.unwrap_or(idx + 1);
-        }
-        run_start = run_end;
     }
     reported
-}
-
-fn matches_multiline_skip(path: &Path, slice: &[(usize, String)]) -> bool {
-    let mut joined = String::new();
-    for (_, text) in slice {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !joined.is_empty()
-            && !trimmed.starts_with('.')
-            && !joined.ends_with('.')
-            && !trimmed.starts_with("::")
-            && !joined.ends_with("::")
-        {
-            joined.push(' ');
-        }
-        joined.push_str(trimmed);
-    }
-    !joined.is_empty() && is_test_skip_directive_for_path(path, &joined)
 }
 
 type SpanPair<'a> = (&'a [(usize, usize)], &'a [(usize, usize)]);
@@ -767,7 +388,7 @@ fn check_assertions(
     removed_lines: &[RemovedLine],
     spans: Option<SpanPair<'_>>,
     out: &mut Vec<CheckFinding>,
-) {
+) -> bool {
     let (old_spans, new_spans) = match spans {
         Some((old, new)) => (Some(old), Some(new)),
         None => (None, None),
@@ -792,7 +413,7 @@ fn check_assertions(
         }
     }
     if file.is_new || removed_lines.is_empty() {
-        return;
+        return false;
     }
 
     let removed_real_hits: Vec<AssertionHit> =
@@ -801,10 +422,9 @@ fn check_assertions(
             .filter(|h| !h.is_vacuous)
             .collect();
     let removed_real = removed_real_hits.len();
-    let actual_net_loss = old_parsed.zip(new_parsed).map(|(old, new)| {
-        count_real_assertions_in_spans(old, old_spans)
-            .saturating_sub(count_real_assertions_in_spans(new, new_spans))
-    });
+    let actual_net_loss = count_real_assertions_in_spans(old_parsed, old_spans)
+        .zip(count_real_assertions_in_spans(new_parsed, new_spans))
+        .map(|(old_count, new_count)| old_count.saturating_sub(new_count));
     let anchor_line = removed_real_hits
         .first()
         .map(|hit| {
@@ -835,7 +455,9 @@ fn check_assertions(
             ),
             "Preserve or replace behavioral assertions instead of substituting tautologies.",
         ));
-    } else if effective_loss >= 2 {
+        return true;
+    }
+    if effective_loss >= 2 {
         let message = if added_real == 0 {
             format!(
                 "Diff removes {effective_loss} test assertions in {} without adding replacements",
@@ -855,7 +477,9 @@ fn check_assertions(
             message,
             "Preserve or replace behavioral assertions instead of deleting test checks.",
         ));
+        return true;
     }
+    false
 }
 
 #[cfg(test)]

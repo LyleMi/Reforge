@@ -1,5 +1,4 @@
 use anyhow::{Result, bail};
-use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -14,6 +13,52 @@ impl ArchitectureConfig {
     pub(crate) fn is_empty(&self) -> bool {
         self.layers.is_empty() && self.capabilities.is_empty()
     }
+
+    pub(crate) fn normalized_policy(&self) -> String {
+        let mut normalized = self.clone();
+        normalized.ratchets = Default::default();
+        for layer in &mut normalized.layers {
+            normalize_glob_list(&mut layer.from);
+            sort_and_dedup(&mut layer.forbid_import);
+            sort_and_dedup(&mut layer.forbid_call);
+            normalize_glob_list(&mut layer.exempt);
+        }
+        normalized.layers.sort_by(|a, b| a.name.cmp(&b.name));
+        for cap in &mut normalized.capabilities {
+            normalize_glob_list(&mut cap.owner_paths);
+            normalize_glob_list(&mut cap.scope);
+            normalize_glob_list(&mut cap.exempt);
+            sort_and_dedup(&mut cap.forbid_imports);
+            sort_and_dedup(&mut cap.forbid_calls);
+            for pattern in &mut cap.forbid_ast_patterns {
+                sort_and_dedup(pattern.items_mut());
+            }
+            cap.forbid_ast_patterns
+                .sort_by(|a, b| ast_pattern_sort_key(a).cmp(&ast_pattern_sort_key(b)));
+            cap.forbid_ast_patterns.dedup();
+        }
+        normalized.capabilities.sort_by(|a, b| a.name.cmp(&b.name));
+        serde_json::to_string(&normalized).expect("ArchitectureConfig is JSON-serializable")
+    }
+}
+
+fn sort_and_dedup<T: Ord>(items: &mut Vec<T>) {
+    items.sort();
+    items.dedup();
+}
+
+fn normalize_glob_list(items: &mut Vec<String>) {
+    for item in items.iter_mut() {
+        *item = crate::pathing::normalize_glob_pattern(item);
+    }
+    sort_and_dedup(items);
+}
+
+fn ast_pattern_sort_key(
+    pattern: &CapabilityAstPatternConfig,
+) -> (CapabilityAstPatternKind, usize, &[String]) {
+    let (items, min_required) = pattern.parts();
+    (pattern.kind(), min_required, items)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -72,6 +117,76 @@ pub(crate) enum CapabilityAstPatternConfig {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CapabilityAstPatternKind {
+    DelimiterScannerLoop,
+    LinePrefixParser,
+    UntypedKeyAccess,
+}
+
+impl CapabilityAstPatternKind {
+    pub(crate) const fn meta(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::DelimiterScannerLoop => ("delimiter-scanner-loop", "literals", "min-literals"),
+            Self::LinePrefixParser => ("line-prefix-parser", "prefixes", "min-prefixes"),
+            Self::UntypedKeyAccess => ("untyped-key-access", "keys", "min-keys"),
+        }
+    }
+
+    pub(crate) const fn kind_name(self) -> &'static str {
+        self.meta().0
+    }
+}
+
+impl CapabilityAstPatternConfig {
+    pub(crate) const fn kind(&self) -> CapabilityAstPatternKind {
+        match self {
+            Self::DelimiterScannerLoop { .. } => CapabilityAstPatternKind::DelimiterScannerLoop,
+            Self::LinePrefixParser { .. } => CapabilityAstPatternKind::LinePrefixParser,
+            Self::UntypedKeyAccess { .. } => CapabilityAstPatternKind::UntypedKeyAccess,
+        }
+    }
+
+    pub(crate) fn parts(&self) -> (&[String], usize) {
+        match self {
+            Self::DelimiterScannerLoop {
+                literals,
+                min_literals,
+            } => (literals, *min_literals),
+            Self::LinePrefixParser {
+                prefixes,
+                min_prefixes,
+            } => (prefixes, *min_prefixes),
+            Self::UntypedKeyAccess { keys, min_keys } => (keys, *min_keys),
+        }
+    }
+
+    pub(crate) const fn kind_name(&self) -> &'static str {
+        self.kind().kind_name()
+    }
+
+    pub(crate) fn items(&self) -> &[String] {
+        self.parts().0
+    }
+
+    fn items_mut(&mut self) -> &mut Vec<String> {
+        match self {
+            Self::DelimiterScannerLoop { literals, .. } => literals,
+            Self::LinePrefixParser { prefixes, .. } => prefixes,
+            Self::UntypedKeyAccess { keys, .. } => keys,
+        }
+    }
+
+    pub(crate) fn min_required(&self) -> usize {
+        self.parts().1
+    }
+
+    pub(crate) const fn schema_field_names(&self) -> (&'static str, &'static str) {
+        let (_, items, min_items) = self.kind().meta();
+        (items, min_items)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SurfaceRatchets {
@@ -106,87 +221,104 @@ fn validate_unique_name(names: &mut std::collections::BTreeSet<String>, name: &s
     Ok(())
 }
 
+fn validate_non_empty_entries(
+    section: &str,
+    rule_name: &str,
+    field: &str,
+    entries: &[String],
+) -> Result<()> {
+    if entries.iter().any(|item| item.trim().is_empty()) {
+        bail!("{section} `{rule_name}` must not declare an empty `{field}` entry");
+    }
+    Ok(())
+}
+
+struct ContractValidationSpec<'a> {
+    section: &'static str,
+    name: &'a str,
+    primary_glob_field: &'static str,
+    primary_globs: &'a [String],
+    has_constraints: bool,
+    constraint_hint: &'static str,
+    non_empty_lists: &'a [(&'static str, &'a [String])],
+    glob_lists: &'a [(&'static str, &'a [String])],
+}
+
+impl ContractValidationSpec<'_> {
+    fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            bail!("{} entries must declare a non-empty `name`", self.section);
+        }
+        if self.primary_globs.is_empty() {
+            bail!(
+                "{} `{}` must declare at least one `{}` glob",
+                self.section,
+                self.name,
+                self.primary_glob_field
+            );
+        }
+        if !self.has_constraints {
+            bail!(
+                "{} `{}` must declare {}",
+                self.section,
+                self.name,
+                self.constraint_hint
+            );
+        }
+        for &(field, entries) in self.non_empty_lists {
+            validate_non_empty_entries(self.section, self.name, field, entries)?;
+        }
+        for &(field, patterns) in self.glob_lists {
+            validate_globs(patterns, field)?;
+        }
+        Ok(())
+    }
+}
+
 fn validate_layer_rule(layer: &LayerRuleConfig) -> Result<()> {
-    if layer.name.trim().is_empty() {
-        bail!("architecture.layers entries must declare a non-empty `name`");
+    ContractValidationSpec {
+        section: "architecture.layers",
+        name: &layer.name,
+        primary_glob_field: "from",
+        primary_globs: &layer.from,
+        has_constraints: !layer.forbid_import.is_empty() || !layer.forbid_call.is_empty(),
+        constraint_hint: "`forbid-import` or `forbid-call`",
+        non_empty_lists: &[
+            ("forbid-import", &layer.forbid_import),
+            ("forbid-call", &layer.forbid_call),
+        ],
+        glob_lists: &[
+            ("architecture.layers.from", &layer.from),
+            ("architecture.layers.exempt", &layer.exempt),
+        ],
     }
-    if layer.from.is_empty() {
-        bail!(
-            "architecture.layers `{}` must declare at least one `from` glob",
-            layer.name
-        );
-    }
-    if layer.forbid_import.is_empty() && layer.forbid_call.is_empty() {
-        bail!(
-            "architecture.layers `{}` must declare `forbid-import` or `forbid-call`",
-            layer.name
-        );
-    }
-    if layer
-        .forbid_import
-        .iter()
-        .any(|item| item.trim().is_empty())
-    {
-        bail!(
-            "architecture.layers `{}` must not declare an empty `forbid-import` entry",
-            layer.name
-        );
-    }
-    if layer.forbid_call.iter().any(|item| item.trim().is_empty()) {
-        bail!(
-            "architecture.layers `{}` must not declare an empty `forbid-call` entry",
-            layer.name
-        );
-    }
-    validate_globs(&layer.from, "architecture.layers.from")?;
-    validate_globs(&layer.exempt, "architecture.layers.exempt")
+    .validate()
 }
 
 fn validate_capability_rule(capability: &CapabilityRuleConfig) -> Result<()> {
-    if capability.name.trim().is_empty() {
-        bail!("architecture.capabilities entries must declare a non-empty `name`");
+    ContractValidationSpec {
+        section: "architecture.capabilities",
+        name: &capability.name,
+        primary_glob_field: "owner-paths",
+        primary_globs: &capability.owner_paths,
+        has_constraints: !capability.forbid_imports.is_empty()
+            || !capability.forbid_calls.is_empty()
+            || !capability.forbid_ast_patterns.is_empty(),
+        constraint_hint: "`forbid-imports`, `forbid-calls`, or `forbid-ast-patterns`",
+        non_empty_lists: &[
+            ("forbid-imports", &capability.forbid_imports),
+            ("forbid-calls", &capability.forbid_calls),
+        ],
+        glob_lists: &[
+            (
+                "architecture.capabilities.owner-paths",
+                &capability.owner_paths,
+            ),
+            ("architecture.capabilities.scope", &capability.scope),
+            ("architecture.capabilities.exempt", &capability.exempt),
+        ],
     }
-    if capability.owner_paths.is_empty() {
-        bail!(
-            "architecture.capabilities `{}` must declare at least one `owner-paths` glob",
-            capability.name
-        );
-    }
-    if capability.forbid_imports.is_empty()
-        && capability.forbid_calls.is_empty()
-        && capability.forbid_ast_patterns.is_empty()
-    {
-        bail!(
-            "architecture.capabilities `{}` must declare `forbid-imports`, `forbid-calls`, or `forbid-ast-patterns`",
-            capability.name
-        );
-    }
-    if capability
-        .forbid_imports
-        .iter()
-        .any(|item| item.trim().is_empty())
-    {
-        bail!(
-            "architecture.capabilities `{}` must not declare an empty `forbid-imports` entry",
-            capability.name
-        );
-    }
-    if capability
-        .forbid_calls
-        .iter()
-        .any(|item| item.trim().is_empty())
-    {
-        bail!(
-            "architecture.capabilities `{}` must not declare an empty `forbid-calls` entry",
-            capability.name
-        );
-    }
-    validate_globs(
-        &capability.owner_paths,
-        "architecture.capabilities.owner-paths",
-    )?;
-    validate_globs(&capability.scope, "architecture.capabilities.scope")?;
-    validate_globs(&capability.exempt, "architecture.capabilities.exempt")?;
+    .validate()?;
     for pattern in &capability.forbid_ast_patterns {
         validate_capability_ast_pattern(&capability.name, pattern)?;
     }
@@ -197,35 +329,10 @@ fn validate_capability_ast_pattern(
     rule_name: &str,
     pattern: &CapabilityAstPatternConfig,
 ) -> Result<()> {
-    let (kind, items, field, min_required, min_field) = match pattern {
-        CapabilityAstPatternConfig::DelimiterScannerLoop {
-            literals,
-            min_literals,
-        } => (
-            "delimiter-scanner-loop",
-            literals.as_slice(),
-            "literals",
-            *min_literals,
-            "min-literals",
-        ),
-        CapabilityAstPatternConfig::LinePrefixParser {
-            prefixes,
-            min_prefixes,
-        } => (
-            "line-prefix-parser",
-            prefixes.as_slice(),
-            "prefixes",
-            *min_prefixes,
-            "min-prefixes",
-        ),
-        CapabilityAstPatternConfig::UntypedKeyAccess { keys, min_keys } => (
-            "untyped-key-access",
-            keys.as_slice(),
-            "keys",
-            *min_keys,
-            "min-keys",
-        ),
-    };
+    let kind = pattern.kind_name();
+    let items = pattern.items();
+    let (field, min_field) = pattern.schema_field_names();
+    let min_required = pattern.min_required();
     if items.is_empty() || items.iter().any(String::is_empty) {
         bail!(
             "architecture.capabilities `{rule_name}` pattern `{kind}` must declare non-empty `{field}`"
@@ -242,15 +349,8 @@ fn validate_capability_ast_pattern(
 
 fn validate_globs(patterns: &[String], field: &str) -> Result<()> {
     for pattern in patterns {
-        let normalized = crate::pathing::normalize_glob_pattern(pattern);
-        if normalized.is_empty() {
-            bail!("invalid empty glob `{pattern}` in {field}");
-        }
-        if let Err(error) = GlobBuilder::new(&normalized)
-            .backslash_escape(false)
-            .build()
-        {
-            bail!("invalid glob `{pattern}` in {field}: {error}");
+        if let Err(error) = crate::pathing::compile_architecture_glob(pattern) {
+            bail!("{error} in {field}");
         }
     }
     Ok(())

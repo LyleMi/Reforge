@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::config::{ConfigSuppression, ResolvedConfig};
+use crate::config::Config;
 use crate::index::{ParsedSourceFile, SourceFile};
 use crate::manifest::{analysis_name, rule_registry};
 use crate::model::{
     DependencyGraphSnapshot, DetectedEvidence, ParseFailure, RawMetrics, Rule, RunResult, RunStats,
-    RunSummary, SourceFailure, SuppressionSummary,
+    SourceFailure,
 };
 
 mod anchors;
@@ -19,15 +18,15 @@ mod file_analysis;
 mod ignore_paths;
 mod ignore_policy;
 mod plan;
-mod progress;
 mod signals;
 mod walk;
 
 use coverage::coverage;
 use detection_control::apply_detection_controls;
-pub(crate) use ignore_paths::IgnorePaths;
+pub(crate) use ignore_paths::{
+    IgnorePaths, has_excluded_relative_segment, ignored_relative_paths, is_excluded_path_segment,
+};
 use plan::collect_source_scan_plan;
-pub(crate) use progress::{NoopProgress, ProgressSink};
 use signals::ScanSignalContext;
 pub(crate) use walk::decode_source_bytes;
 use walk::scan_sources;
@@ -56,6 +55,7 @@ struct WorkspaceIndex {
     ignore_policy_digest: String,
     detections: Vec<DetectedEvidence>,
     parsed_sources: Vec<ParsedSourceFile>,
+    partial_parsed_sources: Vec<ParsedSourceFile>,
     codebase_sources: Vec<SourceFile>,
     raw_metrics: RawMetrics,
     dependency_graph: DependencyGraphSnapshot,
@@ -63,7 +63,6 @@ struct WorkspaceIndex {
     parse_failures: Vec<ParseFailure>,
     source_failures: Vec<SourceFailure>,
     unresolved_dependency_edges: usize,
-    unresolved_dependency_edges_by_file: BTreeMap<String, usize>,
 }
 
 #[derive(Debug, Default)]
@@ -99,7 +98,7 @@ impl ExecutionPlan {
     }
 
     pub(super) fn should_parse_path(self, path: &Path) -> bool {
-        file_analysis::is_parseable_source(path) && self.needs_codebase_ast()
+        file_analysis::is_supported_source(path) && self.needs_codebase_ast()
     }
 }
 
@@ -135,8 +134,10 @@ impl SourceOverrides {
         self.entries.is_empty()
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&PathBuf, &Option<Vec<u8>>)> {
-        self.entries.values().map(|(path, content)| (path, content))
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &PathBuf, &Option<Vec<u8>>)> {
+        self.entries
+            .iter()
+            .map(|(key, (path, content))| (key.as_str(), path, content))
     }
 }
 
@@ -179,27 +180,24 @@ fn normalize_override_path(path: &Path, norm_root: &Path, norm_raw_root: Option<
 }
 
 pub(crate) fn run_with_plan_and_overrides(
-    effective: &ResolvedConfig,
-    progress: &mut dyn ProgressSink,
+    root: &Path,
+    config: &Config,
     plan: ExecutionPlan,
     source_overrides: &BTreeMap<PathBuf, Option<Vec<u8>>>,
     raw_root: Option<&Path>,
 ) -> Result<RunResult> {
-    let root = crate::pathing::resolve_scan_root(&effective.args.path)?;
-    let normalized_overrides = SourceOverrides::new(source_overrides, &root, raw_root);
-    run_with_effective(progress, plan, root, effective, &normalized_overrides)
+    let normalized_overrides = SourceOverrides::new(source_overrides, root, raw_root);
+    run_with_effective(plan, root, config, &normalized_overrides)
 }
 
 fn run_with_effective(
-    progress: &mut dyn ProgressSink,
     plan: ExecutionPlan,
-    root: PathBuf,
-    effective: &ResolvedConfig,
+    root: &Path,
+    config: &Config,
     source_overrides: &SourceOverrides,
 ) -> Result<RunResult> {
-    let started_at = Instant::now();
-    let source_revision = crate::pathing::git_revision(&root);
-    let mut scan = collect_scan_observations(&root, effective, plan, progress, source_overrides)?;
+    let source_revision = crate::pathing::git_revision(root);
+    let mut scan = collect_scan_observations(root, config, plan, source_overrides)?;
     scan.detections.retain(|detection| {
         analysis_name(detection.kind) != reforge_schema::ANALYSIS_CODEBASE
             || plan.wants(detection.kind)
@@ -209,38 +207,21 @@ fn run_with_effective(
         &scan.raw_metrics,
         &scan.codebase_sources,
         &scan.parsed_sources,
+        &scan.partial_parsed_sources,
     );
-    let suppression_summary =
-        apply_post_score_detection_controls(&mut scan, &root, &effective.suppressions)?;
-    let manifest = rule_registry();
-    let mut rule_execution = coverage(&scan, manifest, !effective.architecture.is_empty());
-    for spec in manifest
-        .iter()
-        .filter(|spec| spec.analysis == reforge_schema::ANALYSIS_CODEBASE && !plan.wants(spec.kind))
-    {
-        if let Some(receipt) = rule_execution.get_mut(&spec.kind) {
-            receipt.status = reforge_schema::CoverageStatus::NotApplicable;
-            receipt.observations.clear();
-            receipt.limitations.clear();
-        }
-    }
-
-    let summary = RunSummary {
-        scanned_files: scan.stats.source_files_analyzed,
-        detected_evidence_count: scan.detections.len(),
-        duration_ms: if effective.args.reproducible {
-            0
-        } else {
-            started_at.elapsed().as_millis()
-        },
-    };
-
-    finish_progress(progress, &summary);
+    let suppression_summary = apply_detection_controls(
+        &mut scan.detections,
+        &scan.codebase_sources,
+        &scan.parsed_sources,
+        &scan.partial_parsed_sources,
+        root,
+        &config.suppressions,
+    )?;
+    let rule_execution = coverage(&scan, rule_registry(), plan, config);
 
     Ok(RunResult {
-        ignore_policy_digest: scan.ignore_policy_digest.clone(),
+        ignore_policy_digest: scan.ignore_policy_digest,
         source_revision,
-        summary,
         stats: scan.stats,
         raw_metrics: scan.raw_metrics,
         suppression_summary,
@@ -253,59 +234,22 @@ fn run_with_effective(
 
 fn collect_scan_observations(
     root: &Path,
-    effective: &ResolvedConfig,
+    config: &Config,
     plan: ExecutionPlan,
-    progress: &mut dyn ProgressSink,
     source_overrides: &SourceOverrides,
 ) -> Result<WorkspaceIndex> {
-    let args = &effective.args;
-    let architecture = &effective.architecture;
+    let args = config.effective_config();
+    let architecture = &config.architecture;
     let mut scan = WorkspaceIndex::default();
-    let source_plan = collect_source_scan_plan(root, args, source_overrides)?;
-    let total_source_files = progress
-        .wants_detailed_progress()
-        .then_some(source_plan.source_files.len());
-    progress::report_scan_start(progress, root, total_source_files);
-    scan_sources(
-        root,
-        source_plan,
-        plan,
-        total_source_files,
-        progress,
-        source_overrides,
-        &mut scan,
-    )?;
+    let source_plan = collect_source_scan_plan(root, &args, source_overrides)?;
+    scan_sources(root, source_plan, plan, source_overrides, &mut scan)?;
     ScanSignalContext {
         root,
-        args,
+        args: &args,
         architecture,
         plan,
-        progress,
         scan: &mut scan,
     }
-    .run()?;
+    .run();
     Ok(scan)
-}
-
-fn finish_progress(progress: &mut dyn ProgressSink, summary: &RunSummary) {
-    progress.report(&format!(
-        "Finished scan: {} files, {} detections",
-        summary.scanned_files, summary.detected_evidence_count
-    ));
-    progress.finish();
-}
-
-fn apply_post_score_detection_controls(
-    scan: &mut WorkspaceIndex,
-    root: &Path,
-    suppressions: &[ConfigSuppression],
-) -> Result<SuppressionSummary> {
-    let telemetry = apply_detection_controls(
-        &mut scan.detections,
-        &scan.codebase_sources,
-        &scan.parsed_sources,
-        root,
-        suppressions,
-    )?;
-    Ok(telemetry.suppression_summary)
 }

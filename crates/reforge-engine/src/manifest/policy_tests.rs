@@ -4,14 +4,16 @@ use super::*;
 fn registry_covers_every_executable_rule_once() {
     let registry = rule_registry();
     assert_eq!(registry.len(), Rule::ALL.len());
-    let mut kinds = registry.iter().map(|entry| entry.kind).collect::<Vec<_>>();
-    kinds.sort();
-    kinds.dedup();
-    assert_eq!(kinds.as_slice(), Rule::ALL);
+    for (index, &kind) in Rule::ALL.iter().enumerate() {
+        assert_eq!(registry[index].kind, kind);
+        assert_eq!(rule_spec(kind).kind, kind);
+        assert_eq!(rule_spec(kind).rule, kind.rule_id());
+        assert_eq!(Rule::from_rule_id(rule_spec(kind).rule), Some(kind));
+    }
     assert_eq!(
         registry
             .iter()
-            .map(|entry| entry.analysis.as_str())
+            .map(|entry| entry.analysis)
             .collect::<std::collections::BTreeSet<_>>(),
         std::collections::BTreeSet::from([reforge_schema::ANALYSIS_CODEBASE])
     );
@@ -19,7 +21,7 @@ fn registry_covers_every_executable_rule_once() {
         !entry.rule.is_empty()
             && !entry.description.is_empty()
             && !entry.family.guidance().is_empty()
-            && !entry.language_capabilities.is_empty()
+            && !entry.language_capabilities().is_empty()
     }));
 }
 
@@ -28,7 +30,7 @@ fn rules_and_families_are_unique_within_their_contracts() {
     let registry = rule_registry();
     let rules = registry
         .iter()
-        .map(|entry| entry.rule.as_str())
+        .map(|entry| entry.rule)
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(rules.len(), registry.len());
 
@@ -49,7 +51,7 @@ fn readability_rules_share_family_and_subject_kind() {
 #[test]
 fn rule_specs_have_unique_typed_measurements() {
     for entry in rule_registry() {
-        let mut measurements = entry.measurements.clone();
+        let mut measurements = entry.measurements.to_vec();
         measurements.sort_unstable();
         measurements.dedup();
         assert_eq!(
@@ -65,7 +67,7 @@ fn rule_specs_have_unique_typed_measurements() {
 fn detector_language_and_metric_contracts_match_implementations() {
     assert_eq!(
         rule_spec(Rule::AntiGaming)
-            .language_capabilities
+            .language_capabilities()
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>(),
@@ -98,14 +100,12 @@ fn lean_language_capabilities_match_implementations() {
         Rule::ArtificialFragmentation,
     ] {
         assert!(
-            rule_spec(kind).language_capabilities.contains_key("lean"),
+            rule_spec(kind).supports_language("lean"),
             "lean should be enabled for {kind:?}"
         );
     }
     assert!(
-        !rule_spec(Rule::AntiGaming)
-            .language_capabilities
-            .contains_key("lean"),
+        !rule_spec(Rule::AntiGaming).supports_language("lean"),
         "lean should not claim unsupported AntiGaming"
     );
 }
@@ -135,7 +135,7 @@ fn all_core_rules_are_stable() {
             "unexpected maturity for {:?}",
             entry.kind
         );
-        for (lang, cap) in &entry.language_capabilities {
+        for (lang, cap) in &entry.language_capabilities() {
             assert_eq!(
                 cap.maturity,
                 RuleMaturity::Stable,
@@ -186,7 +186,7 @@ fn ast_requirement_is_false_only_for_text_only_file_rules() {
 #[test]
 fn ast_requiring_file_rules_report_syntax_ast_capability_instead_of_file_inventory() {
     for spec in rule_registry() {
-        for (lang, cap) in &spec.language_capabilities {
+        for (lang, cap) in &spec.language_capabilities() {
             if spec.requires_ast {
                 assert!(
                     !cap.capabilities.iter().any(|c| c == "file_inventory"),

@@ -1,3 +1,7 @@
+use std::collections::BTreeMap;
+
+use super::configuration::resolve_analyze_config;
+use super::gate::gate_failures;
 use super::*;
 
 pub(crate) fn test_report(issues: Vec<reforge_schema::Issue>) -> Report {
@@ -279,10 +283,8 @@ fn config_resolution_overrides_presets_and_validation() {
 
     // Starter defaults.
     let defaults = resolve(&[], false).unwrap();
-    assert_eq!(
-        value_at(&defaults.effective_toml, "rules.profile").and_then(toml::Value::as_str),
-        Some("starter")
-    );
+    let default_json = defaults.effective_json().unwrap();
+    assert_eq!(default_json["rules"]["profile"].as_str(), Some("starter"));
     assert_eq!(
         defaults.config.effective_enabled_rules(),
         BTreeSet::from([
@@ -297,9 +299,9 @@ fn config_resolution_overrides_presets_and_validation() {
     let over = resolve(&["codebase.max-file-lines=700"], false).unwrap();
     assert_eq!(over.config.effective_thresholds().max_file_lines, 700);
     let strict = resolve(&["codebase.preset=strict"], true).unwrap();
+    let strict_json = strict.effective_json().unwrap();
     assert_eq!(
-        value_at(&strict.effective_toml, "codebase.max-file-lines")
-            .and_then(toml::Value::as_integer),
+        strict_json["codebase"]["max-file-lines"].as_i64(),
         Some(1_200)
     );
     assert_eq!(
@@ -326,10 +328,10 @@ fn config_resolution_overrides_presets_and_validation() {
     }
 
     // Removed sections and unknown suppression rules are rejected.
-    let lenses: toml::Value =
-        toml::from_str("version = 2\n[analysis]\nlenses = ['codebase']\n").unwrap();
     assert_eq!(
-        validate_config(&lenses).unwrap_err().to_string(),
+        Config::parse_toml("version = 2\n[analysis]\nlenses = ['codebase']\n")
+            .unwrap_err()
+            .to_string(),
         "`analysis.lenses` was removed; use `analysis.enabled`"
     );
     for bad_toml in [
@@ -337,14 +339,11 @@ fn config_resolution_overrides_presets_and_validation() {
         "version = 2\n[packs.unity]\nmode = 'on'\n",
         "version = 2\n[[suppressions]]\nrule = \"reforge.codebase.not_a_rule\"\npath = \"src/**\"\nreason = \"t\"\n",
     ] {
-        assert!(
-            validate_config(&toml::from_str(bad_toml).unwrap()).is_err(),
-            "{bad_toml}"
-        );
+        assert!(Config::parse_toml(bad_toml).is_err(), "{bad_toml}");
     }
 
     // Discovered config overlays built-in defaults & handles profile/disable/enforce merges.
-    let dir = crate::check::TestGitRepo::temp_dir("cfg-merge");
+    let dir = crate::test_support::TestGitRepo::temp_dir("cfg-merge");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     for (toml_text, exp_en, exp_enf) in [
         (
@@ -404,7 +403,7 @@ fn clap_errors_stay_typed_and_analyze_reports_both_gate_failures() {
     });
     assert_eq!(gate_failures(&policy, Some(GateArg::New)).unwrap(), 1);
 
-    let dir = crate::check::TestGitRepo::temp_dir("both-gates");
+    let dir = crate::test_support::TestGitRepo::temp_dir("both-gates");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
     std::fs::write(
         dir.join("reforge.toml"),

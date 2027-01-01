@@ -2,19 +2,36 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
 
+use crate::coverage::ReceiptRef;
+use crate::fingerprint::{EVIDENCE_ID_PREFIX, ISSUE_ID_PREFIX};
+use crate::path::{canonical_path_cow, is_windows_drive_relative};
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CoverageLimitation,
     CoverageStatus, EntityRef, Evidence, IDENTITY_SCHEME, Issue, Location, Measurement, Producer,
-    REPORT_SCHEMA_VERSION, ReportProvenance, RuleActivation, Subject, SuppressionSummary, Target,
-    canonical_path, content_fingerprint, issue_id,
+    REPORT_SCHEMA_VERSION, Report, ReportProvenance, ReportSummary, Subject, SuppressionSummary,
+    Target, check_schema_version, content_fingerprint, issue_id,
 };
 
-mod comparison;
-pub(crate) use comparison::{
-    baseline_comparability_unknowns, comparison_entry, coverage_is_downgraded,
-};
+impl Report {
+    pub fn validate(&self) -> Result<()> {
+        check_schema_version(u64::from(self.schema_version))?;
+        validate_producer_and_target(&self.producer, &self.target)?;
+        validate_provenance(&self.provenance, &self.coverage)?;
+        validate_suppression(&self.suppression)?;
+        if self.coverage.is_empty() {
+            bail!("report coverage must name at least one analysis");
+        }
+        validate_coverage(&self.coverage)?;
+        validate_issues(&self.issues, &self.coverage)?;
+        validate_baseline_comparison(&self.baseline_comparison, &self.issues)?;
+        if self.summary != ReportSummary::from_contents(&self.coverage, &self.issues) {
+            bail!("report summary does not match coverage and issue contents");
+        }
+        Ok(())
+    }
+}
 
-pub(crate) fn validate_producer_and_target(producer: &Producer, target: &Target) -> Result<()> {
+fn validate_producer_and_target(producer: &Producer, target: &Target) -> Result<()> {
     validate_namespace("producer name", &producer.name)?;
     require_non_empty("producer version", &producer.version)?;
     require_optional_non_empty("producer revision", producer.revision.as_deref())?;
@@ -37,18 +54,14 @@ fn require_optional_non_empty(label: &str, value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn reject_observed_limitations(
-    label: &str,
-    status: CoverageStatus,
-    limitations: &[CoverageLimitation],
-) -> Result<()> {
-    if status == CoverageStatus::Observed && !limitations.is_empty() {
+fn validate_receipt(label: &str, receipt: ReceiptRef<'_>) -> Result<()> {
+    if receipt.status == CoverageStatus::Observed && !receipt.limitations.is_empty() {
         bail!("{label} cannot be observed with non-empty limitations");
     }
-    Ok(())
+    validate_limitations(receipt.limitations)
 }
 
-pub(crate) fn validate_provenance(
+fn validate_provenance(
     provenance: &ReportProvenance,
     coverage: &BTreeMap<String, AnalysisCoverage>,
 ) -> Result<()> {
@@ -84,24 +97,20 @@ pub(crate) fn validate_provenance(
     Ok(())
 }
 
-pub(crate) fn validate_coverage(
-    coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>,
-) -> Result<()> {
+fn validate_coverage(coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>) -> Result<()> {
     for (analysis, coverage) in coverage_by_analysis {
         validate_analysis_name("coverage analysis", analysis)?;
-        reject_observed_limitations(
+        validate_receipt(
             &format!("coverage for analysis `{analysis}`"),
-            coverage.status,
-            &coverage.limitations,
+            coverage.as_receipt(),
         )?;
         validate_language_coverage(coverage)?;
         validate_rule_coverage(coverage)?;
-        validate_limitations(&coverage.limitations)?;
     }
     Ok(())
 }
 
-pub(crate) fn validate_suppression(suppression: &SuppressionSummary) -> Result<()> {
+fn validate_suppression(suppression: &SuppressionSummary) -> Result<()> {
     let mut total: usize = 0;
     for (rule, count) in &suppression.by_rule {
         validate_namespace("suppression rule", rule)?;
@@ -125,7 +134,7 @@ pub(crate) fn validate_suppression(suppression: &SuppressionSummary) -> Result<(
     Ok(())
 }
 
-pub(crate) fn validate_baseline_comparison(
+fn validate_baseline_comparison(
     comparison: &Option<BaselineComparison>,
     issues: &[Issue],
 ) -> Result<()> {
@@ -148,7 +157,7 @@ pub(crate) fn validate_baseline_comparison(
 }
 
 fn validate_baseline_entry(id: &str, entry: &BaselineEntry, is_present: bool) -> Result<()> {
-    if !is_valid_prefixed_hex_id(id, "ri7") {
+    if !is_valid_prefixed_hex_id(id, ISSUE_ID_PREFIX) {
         bail!(
             "baseline comparison entry `{id}` is not a valid schema {REPORT_SCHEMA_VERSION} issue ID"
         );
@@ -186,21 +195,17 @@ fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
                 "coverage language name `{language_name}` must not contain control characters or leading/trailing whitespace"
             );
         }
-        reject_observed_limitations(
+        validate_receipt(
             &format!("language coverage for `{language_name}`"),
-            language.status,
-            &language.limitations,
+            language.as_receipt(),
         )?;
         for (capability, receipt) in &language.capabilities {
             validate_code("coverage capability", capability)?;
-            reject_observed_limitations(
+            validate_receipt(
                 &format!("capability coverage for `{language_name}.{capability}`"),
-                receipt.status,
-                &receipt.limitations,
+                receipt.as_receipt(),
             )?;
-            validate_limitations(&receipt.limitations)?;
         }
-        validate_limitations(&language.limitations)?;
     }
     Ok(())
 }
@@ -208,10 +213,9 @@ fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
 fn validate_rule_coverage(coverage: &AnalysisCoverage) -> Result<()> {
     for (rule, execution) in &coverage.rules {
         validate_namespace("coverage rule", rule)?;
-        reject_observed_limitations(
+        validate_receipt(
             &format!("rule coverage for `{rule}`"),
-            execution.status,
-            &execution.limitations,
+            execution.as_receipt(),
         )?;
         for observation in &execution.observations {
             validate_code("coverage observation name", &observation.name)?;
@@ -220,7 +224,6 @@ fn validate_rule_coverage(coverage: &AnalysisCoverage) -> Result<()> {
                 &observation.unit,
             )?;
         }
-        validate_limitations(&execution.limitations)?;
     }
     Ok(())
 }
@@ -245,7 +248,7 @@ fn validate_limitations(limitations: &[CoverageLimitation]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_issues(
+fn validate_issues(
     issues: &[Issue],
     coverage_by_analysis: &BTreeMap<String, AnalysisCoverage>,
 ) -> Result<()> {
@@ -277,7 +280,7 @@ fn validate_issue<'a>(
     validate_subject(&issue.subject)?;
     require_non_empty(&format!("issue {} title", issue.id), &issue.title)?;
     require_non_empty(&format!("issue {} guidance", issue.id), &issue.guidance)?;
-    if !is_valid_prefixed_hex_id(&issue.id, "ri7") {
+    if !is_valid_prefixed_hex_id(&issue.id, ISSUE_ID_PREFIX) {
         bail!(
             "issue `{}` is not a valid schema {REPORT_SCHEMA_VERSION} issue ID",
             issue.id
@@ -336,14 +339,6 @@ fn validate_entity(entity: &EntityRef, symbol_required: bool) -> Result<()> {
     Ok(())
 }
 
-fn is_windows_drive_relative(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes.get(2) != Some(&b'/')
-}
-
 fn validate_path(label: &str, path: &str) -> Result<()> {
     require_non_empty(label, path)?;
     if path.chars().any(char::is_control) {
@@ -352,7 +347,7 @@ fn validate_path(label: &str, path: &str) -> Result<()> {
     if is_windows_drive_relative(path) {
         bail!("{label} must not be a Windows drive-relative path: `{path}`");
     }
-    if canonical_path(path) != path {
+    if canonical_path_cow(path) != path {
         bail!("{label} must be canonical: `{path}`");
     }
     Ok(())
@@ -369,7 +364,7 @@ fn validate_issue_evidence<'a>(
         &format!("evidence {} message", evidence.id),
         &evidence.message,
     )?;
-    if !is_valid_prefixed_hex_id(&evidence.id, "re7") {
+    if !is_valid_prefixed_hex_id(&evidence.id, EVIDENCE_ID_PREFIX) {
         bail!(
             "evidence `{}` is not a valid schema {REPORT_SCHEMA_VERSION} evidence ID",
             evidence.id
@@ -383,7 +378,7 @@ fn validate_issue_evidence<'a>(
             issue.analysis
         );
     };
-    if rule_execution.enabled_source == RuleActivation::Disabled {
+    if !rule_execution.is_active() {
         bail!(
             "evidence {} names rule `{}` which is disabled in coverage for analysis `{}`",
             evidence.id,

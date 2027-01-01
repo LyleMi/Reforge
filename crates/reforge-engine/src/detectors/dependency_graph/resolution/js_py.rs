@@ -1,199 +1,187 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use tree_sitter::{Node, Tree};
-
+use crate::index::ParsedSourceFile;
 use crate::lang::{
-    IDENTIFIER_KIND, decode_ast_string_literal, is_comment_node_kind, push_named_children,
+    DepGraphSpec, PythonImportStatement, javascript_import_specifiers, python_import_statements,
 };
-use crate::pathing::normalize_lookup_path;
+use crate::pathing::{normalize_lookup_path, walk_up_within_root};
 
-pub(super) fn identifier_like(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
+use super::super::DependencyGraph;
+use super::{
+    ResolutionContext, SearchRoots, indexed_path, resolve_directory_index, resolve_file_candidate,
+    resolve_module_path,
+};
 
-pub(super) fn javascript_import_specifiers(tree: &Tree, source: &str) -> Vec<String> {
-    let mut specifiers = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "import_statement" | "export_statement" => {
-                if let Some(src) = node.child_by_field_name("source")
-                    && let Some(spec) = decode_ast_string_literal(src, source)
-                {
-                    specifiers.push(spec);
-                }
-            }
-            "import_require_clause" => {
-                let src = node.child_by_field_name("source").or_else(|| {
-                    let mut cursor = node.walk();
-                    node.named_children(&mut cursor)
-                        .find(|child| child.kind() == "string")
-                });
-                if let Some(src) = src
-                    && let Some(spec) = decode_ast_string_literal(src, source)
-                {
-                    specifiers.push(spec);
-                }
-            }
-            "call_expression" => {
-                if let Some(func) = node.child_by_field_name("function")
-                    && is_js_import_or_require(func, source)
-                    && let Some(args) = node.child_by_field_name("arguments")
-                    && let Some(first_arg) = first_non_comment_named_child(args)
-                    && first_arg.kind() == "string"
-                    && let Some(spec) = decode_ast_string_literal(first_arg, source)
-                {
-                    specifiers.push(spec);
-                }
-            }
-            _ => {}
+const NON_CODE_ASSET_EXTENSIONS: &[&str] = &[
+    "css", "scss", "sass", "less", "styl", "pcss", "svg", "png", "jpg", "jpeg", "gif", "webp",
+    "avif", "ico", "bmp", "tiff", "woff", "woff2", "ttf", "otf", "eot", "json", "jsonc", "json5",
+    "yaml", "yml", "toml", "xml", "csv", "txt", "md", "mdx", "html", "htm", "wasm", "mp3", "mp4",
+    "webm", "ogg", "wav", "pdf", "glsl", "wgsl", "vert", "frag", "graphql", "gql",
+];
+
+pub(super) fn add_javascript_dependencies(
+    ctx: &ResolutionContext<'_>,
+    parsed: &ParsedSourceFile,
+    dep_spec: DepGraphSpec,
+    graph: &mut DependencyGraph,
+) -> usize {
+    let Some(parent) = parsed.file.path.parent() else {
+        return 0;
+    };
+    let mut unresolved = 0;
+    for specifier in javascript_import_specifiers(&parsed.tree, parsed.file.source.as_ref()) {
+        if !specifier.starts_with('.') {
+            continue;
         }
-        push_named_children(node, &mut stack);
+        let clean = specifier
+            .split_once(['?', '#'])
+            .map_or(specifier.as_str(), |(path, _)| path);
+        if clean.is_empty() {
+            continue;
+        }
+        let candidate = normalize_lookup_path(&parent.join(clean));
+        let is_dir_specifier = clean == "."
+            || clean == ".."
+            || clean.ends_with('/')
+            || clean.ends_with("/.")
+            || clean.ends_with("/..");
+        let resolved = if is_dir_specifier {
+            resolve_directory_index(&candidate, dep_spec, ctx.index)
+                .or_else(|| resolve_file_candidate(&candidate, dep_spec, ctx.index))
+        } else {
+            resolve_file_candidate(&candidate, dep_spec, ctx.index)
+        };
+        match resolved {
+            Some(target) => graph.add_edge(parsed.file.display_path.clone(), target),
+            None if is_unresolved_specifier(clean, dep_spec) => unresolved += 1,
+            None => {}
+        }
     }
-    specifiers
+    unresolved
 }
 
-fn first_non_comment_named_child(node: Node<'_>) -> Option<Node<'_>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .find(|child| !is_comment_node_kind(child.kind()))
-}
-
-fn is_js_import_or_require(func: Node<'_>, source: &str) -> bool {
-    func.kind() == "import"
-        || (func.kind() == IDENTIFIER_KIND
-            && func.utf8_text(source.as_bytes()).ok() == Some("require"))
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct PythonImportStatement {
-    pub(super) dots: usize,
-    pub(super) module: Vec<String>,
-    pub(super) names: Vec<String>,
-}
-
-pub(super) fn python_import_statements(tree: &Tree, source: &str) -> Vec<PythonImportStatement> {
-    let mut imports = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
-            "import_statement" => {
-                let mut cursor = node.walk();
-                for child in node.named_children(&mut cursor) {
-                    let target = if child.kind() == "aliased_import" {
-                        child.child_by_field_name("name")
-                    } else {
-                        Some(child)
-                    };
-                    if let Some(name_node) = target
-                        && let Ok(text) = name_node.utf8_text(source.as_bytes())
-                    {
-                        let segments = dotted_segments(text);
-                        if !segments.is_empty() {
-                            imports.push(PythonImportStatement {
-                                dots: 0,
-                                module: segments,
-                                names: Vec::new(),
-                            });
-                        }
-                    }
-                }
-                continue;
+pub(super) fn add_python_dependencies(
+    ctx: &ResolutionContext<'_>,
+    parsed: &ParsedSourceFile,
+    dep_spec: DepGraphSpec,
+    graph: &mut DependencyGraph,
+) -> usize {
+    let Some(base_dir) = parsed.file.path.parent() else {
+        return 0;
+    };
+    let mut unresolved = 0;
+    for import in python_import_statements(&parsed.tree, parsed.file.source.as_ref()) {
+        let targets =
+            resolve_python_import_statement(base_dir, ctx.root, &import, dep_spec, ctx.index);
+        if targets.is_empty() {
+            if import.dots > 0 {
+                unresolved += 1;
             }
-            "import_from_statement" => {
-                if let Some(stmt) = extract_python_from_import(node, source) {
-                    imports.push(stmt);
-                }
-                continue;
+        } else {
+            for target in targets {
+                graph.add_edge(parsed.file.display_path.clone(), target);
             }
-            _ => {}
         }
-        push_named_children(node, &mut stack);
     }
-    imports
+    unresolved
 }
 
-fn extract_python_from_import(node: Node<'_>, source: &str) -> Option<PythonImportStatement> {
-    let module_node = node.child_by_field_name("module_name")?;
-    let (dots, module) = match module_node.kind() {
-        "relative_import" => {
-            let mut dots = 0usize;
-            let mut module = Vec::new();
-            let mut cursor = module_node.walk();
-            for child in module_node.named_children(&mut cursor) {
-                match child.kind() {
-                    "import_prefix" => {
-                        if let Ok(text) = child.utf8_text(source.as_bytes()) {
-                            dots = text.chars().filter(|&ch| ch == '.').count();
-                        }
-                    }
-                    "dotted_name" => {
-                        if let Ok(text) = child.utf8_text(source.as_bytes()) {
-                            module = dotted_segments(text);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (dots, module)
-        }
-        "dotted_name" => {
-            let text = module_node.utf8_text(source.as_bytes()).ok()?;
-            (0, dotted_segments(text))
-        }
-        _ => return None,
+fn is_unresolved_specifier(specifier: &str, dep_spec: DepGraphSpec) -> bool {
+    let Some(ext) = Path::new(specifier)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    else {
+        return true;
+    };
+    if dep_spec.matches_extension(ext) {
+        return true;
+    }
+    !NON_CODE_ASSET_EXTENSIONS
+        .iter()
+        .any(|asset| asset.eq_ignore_ascii_case(ext))
+}
+
+fn resolve_python_import_statement(
+    base_dir: &Path,
+    root: &Path,
+    import: &PythonImportStatement,
+    dep_spec: DepGraphSpec,
+    index: &BTreeMap<PathBuf, String>,
+) -> Vec<String> {
+    let mut resolved = BTreeSet::new();
+    let candidate_roots = if import.dots > 0 {
+        let Some(dir) = walk_up_within_root(base_dir, root, import.dots - 1) else {
+            return Vec::new();
+        };
+        vec![dir]
+    } else {
+        python_local_search_roots(base_dir, root, index)
     };
 
-    let mut names = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children_by_field_name("name", &mut cursor) {
-        let name_node = if child.kind() == "aliased_import" {
-            child.child_by_field_name("name")
-        } else {
-            Some(child)
-        };
-        if let Some(target) = name_node
-            && let Ok(text) = target.utf8_text(source.as_bytes())
-        {
-            let trimmed = text.trim();
-            if identifier_like(trimmed) {
-                names.push(trimmed.to_string());
-            }
+    for search_root in candidate_roots {
+        resolve_python_in_root(&search_root, import, dep_spec, index, &mut resolved);
+        if !resolved.is_empty() {
+            break;
         }
     }
 
-    Some(PythonImportStatement {
-        dots,
-        module,
-        names,
-    })
+    resolved.into_iter().collect()
 }
 
-fn dotted_segments(text: &str) -> Vec<String> {
-    text.split('.')
-        .map(str::trim)
-        .filter(|seg| identifier_like(seg))
-        .map(str::to_string)
-        .collect()
+fn resolve_python_in_root(
+    search_root: &Path,
+    import: &PythonImportStatement,
+    dep_spec: DepGraphSpec,
+    index: &BTreeMap<PathBuf, String>,
+    resolved: &mut BTreeSet<String>,
+) {
+    if import.module.is_empty() {
+        let mut unresolved_named = false;
+        for name in &import.names {
+            if let Some(target) = resolve_file_candidate(&search_root.join(name), dep_spec, index) {
+                resolved.insert(target);
+            } else {
+                unresolved_named = true;
+            }
+        }
+        if (import.names.is_empty() || unresolved_named)
+            && let Some(init) = indexed_path(&search_root.join("__init__.py"), index)
+        {
+            resolved.insert(init);
+        }
+        return;
+    }
+
+    let mut found_any = false;
+    for name in &import.names {
+        let mut combined: Vec<&str> = import.module.iter().map(String::as_str).collect();
+        combined.push(name.as_str());
+        if let Some(target) =
+            resolve_module_path(search_root, combined.into_iter(), dep_spec, index)
+        {
+            resolved.insert(target);
+            found_any = true;
+        }
+    }
+    if !found_any
+        && let Some(target) = resolve_module_path(
+            search_root,
+            import.module.iter().map(String::as_str),
+            dep_spec,
+            index,
+        )
+    {
+        resolved.insert(target);
+    }
 }
 
-pub(super) fn python_local_search_roots(
+fn python_local_search_roots(
     base_dir: &Path,
     root: &Path,
     index: &BTreeMap<PathBuf, String>,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let mut push_unique = |candidate: PathBuf| {
-        let norm = normalize_lookup_path(&candidate);
-        if !roots.contains(&norm) {
-            roots.push(norm);
-        }
-    };
-
+    let mut roots = SearchRoots::default();
     let normalized_base = normalize_lookup_path(base_dir);
     let base_is_package = index.contains_key(&normalized_base.join("__init__.py"));
     let mut dir = normalized_base.clone();
@@ -208,14 +196,13 @@ pub(super) fn python_local_search_roots(
         }
     }
     if let Some(pkg_root) = outermost_pkg_root {
-        push_unique(pkg_root);
+        roots.push(pkg_root);
     }
-    push_unique(root.to_path_buf());
-    push_unique(root.join("src"));
+    roots.push_with_src(root.to_path_buf());
     if !base_is_package {
-        push_unique(normalized_base);
+        roots.push(normalized_base);
     }
-    roots
+    roots.into_vec()
 }
 
 pub(super) fn resolve_ts_nodenext_extension(

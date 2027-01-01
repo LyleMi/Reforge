@@ -1,16 +1,20 @@
 use std::collections::BTreeMap;
 
 use crate::config::{CapabilityAstPatternConfig, CapabilityRuleConfig};
-use crate::facts::{AstLiteralOccurrence, FileCapabilityAst};
-use crate::model::{DetectedEvidence, RelatedLocation};
+use crate::evidence_analysis::{
+    format_ordinal_key, format_ordinal_suffix, next_ordinal, related_location,
+};
+use crate::facts::{AstLiteralOccurrence, FileCapabilityAst, FileLayerFacts};
+use crate::model::DetectedEvidence;
 
 use super::{
-    CompiledScopeGlobs, MatchTarget, compile_globs, compile_scope_globs, contract_detection,
-    format_ordinal_key, next_ordinal,
+    CompiledRuleMatchers, CompiledScopeGlobs, compile_globs, compile_scope_globs,
+    contract_detection,
 };
 
 pub(super) fn evaluate_capability_rule(
     capability_ast: &[FileCapabilityAst],
+    layer_facts: &BTreeMap<String, FileLayerFacts>,
     rule: &CapabilityRuleConfig,
     out: &mut Vec<DetectedEvidence>,
 ) {
@@ -23,6 +27,12 @@ pub(super) fn evaluate_capability_rule(
         CompiledScopeGlobs::Invalid => return,
     };
     let exempt_set = compile_globs(&rule.exempt);
+    let matchers = CompiledRuleMatchers::new(
+        &rule.name,
+        &rule.forbid_imports,
+        &rule.forbid_calls,
+        Some(&rule.owner_paths),
+    );
 
     for file in capability_ast {
         if scope_set
@@ -35,37 +45,10 @@ pub(super) fn evaluate_capability_rule(
         {
             continue;
         }
-        evaluate_file_capability_matches(file, rule, MatchTarget::Import, out);
-        evaluate_file_capability_matches(file, rule, MatchTarget::Call, out);
+        if let Some(file_facts) = layer_facts.get(&file.path) {
+            matchers.emit_file_violations(&file.path, file_facts, true, out);
+        }
         evaluate_file_capability_patterns(file, rule, out);
-    }
-}
-
-fn evaluate_file_capability_matches(
-    file: &FileCapabilityAst,
-    rule: &CapabilityRuleConfig,
-    target: MatchTarget,
-    out: &mut Vec<DetectedEvidence>,
-) {
-    let (items, forbidden_list) = match target {
-        MatchTarget::Import => (&file.imports, &rule.forbid_imports),
-        MatchTarget::Call => (&file.calls, &rule.forbid_calls),
-    };
-    target.emit_violations(
-        &file.path,
-        &rule.name,
-        items.iter().map(|item| (item.line, item.text.as_str())),
-        forbidden_list,
-        Some(&rule.owner_paths),
-        out,
-    );
-}
-
-fn pattern_kind_label(pattern: &CapabilityAstPatternConfig) -> &'static str {
-    match pattern {
-        CapabilityAstPatternConfig::DelimiterScannerLoop { .. } => "delimiter-scanner-loop",
-        CapabilityAstPatternConfig::LinePrefixParser { .. } => "line-prefix-parser",
-        CapabilityAstPatternConfig::UntypedKeyAccess { .. } => "untyped-key-access",
     }
 }
 
@@ -76,45 +59,30 @@ fn evaluate_file_capability_patterns(
 ) {
     let mut kind_totals = BTreeMap::<&str, usize>::new();
     for pattern in &rule.forbid_ast_patterns {
-        *kind_totals.entry(pattern_kind_label(pattern)).or_insert(0) += 1;
+        *kind_totals.entry(pattern.kind_name()).or_insert(0) += 1;
     }
     let mut ordinals = BTreeMap::<String, usize>::new();
     for (pattern_idx, pattern) in rule.forbid_ast_patterns.iter().enumerate() {
-        let kind_label = pattern_kind_label(pattern);
+        let kind_label = pattern.kind_name();
         let pattern_key = if kind_totals.get(kind_label).copied().unwrap_or(0) > 1 {
             format!("{kind_label}:p{}", pattern_idx + 1)
         } else {
             kind_label.to_string()
         };
+        let configured = pattern.items();
+        let min_required = pattern.min_required();
+        let (noun, _) = pattern.schema_field_names();
         for scope in &file.scopes {
-            let (gate_ok, configured, observed, min_required, noun) = match pattern {
-                CapabilityAstPatternConfig::DelimiterScannerLoop {
-                    literals,
-                    min_literals,
-                } => (
-                    scope.has_loop,
-                    literals.as_slice(),
-                    scope.pattern_literals.as_slice(),
-                    *min_literals,
-                    "literals",
-                ),
-                CapabilityAstPatternConfig::LinePrefixParser {
-                    prefixes,
-                    min_prefixes,
-                } => (
-                    scope.has_line_iteration,
-                    prefixes.as_slice(),
-                    scope.prefix_literals.as_slice(),
-                    *min_prefixes,
-                    "prefixes",
-                ),
-                CapabilityAstPatternConfig::UntypedKeyAccess { keys, min_keys } => (
-                    scope.has_untyped_lookup,
-                    keys.as_slice(),
-                    scope.key_literals.as_slice(),
-                    *min_keys,
-                    "keys",
-                ),
+            let (gate_ok, observed) = match pattern {
+                CapabilityAstPatternConfig::DelimiterScannerLoop { .. } => {
+                    (scope.has_loop, scope.pattern_literals.as_slice())
+                }
+                CapabilityAstPatternConfig::LinePrefixParser { .. } => {
+                    (scope.has_line_iteration, scope.prefix_literals.as_slice())
+                }
+                CapabilityAstPatternConfig::UntypedKeyAccess { .. } => {
+                    (scope.has_untyped_lookup, scope.key_literals.as_slice())
+                }
             };
             if !gate_ok || min_required == 0 {
                 continue;
@@ -131,25 +99,23 @@ fn evaluate_file_capability_patterns(
                 .map(|v| format!("{v:?}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let seg = if ord == 1 {
-                pattern_key.clone()
-            } else {
-                format!("{pattern_key}#{ord}")
-            };
+            let seg = format_ordinal_suffix(&pattern_key, ord);
             let related = matched
                 .iter()
                 .take(6)
                 .enumerate()
-                .map(|(i, (lit, line))| RelatedLocation {
-                    path: file.path.clone(),
-                    line: *line,
-                    name: Some(format!("{lit:?}")),
-                    entity_key: Some(format!(
-                        "capability:{}:{seg}:{}:#{}",
-                        rule.name,
-                        file.path,
-                        i + 1
-                    )),
+                .map(|(i, (lit, line))| {
+                    related_location(
+                        &file.path,
+                        *line,
+                        Some(format!("{lit:?}")),
+                        Some(format!(
+                            "capability:{}:{seg}:{}:#{}",
+                            rule.name,
+                            file.path,
+                            i + 1
+                        )),
+                    )
                 })
                 .collect();
             out.push(contract_detection(
@@ -252,6 +218,7 @@ mod tests {
             let facts = extract_workspace_facts(
                 Path::new("."),
                 &parsed,
+                &[],
                 &sources,
                 FactExtractionPlan::all(),
             );

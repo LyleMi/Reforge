@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::manifest::input_metrics;
 use crate::model::{DetectedEvidence, DetectedMeasurement, DetectedSubject, RelatedLocation, Rule};
 
@@ -75,13 +77,7 @@ fn language_for_path(path: &str) -> &'static str {
 
 impl From<DetectedEvidenceInput> for DetectedEvidence {
     fn from(input: DetectedEvidenceInput) -> Self {
-        let subject_kind = match &input.subject {
-            DetectedSubject::Repository => crate::model::SubjectKind::Repository,
-            DetectedSubject::Directory => crate::model::SubjectKind::Directory,
-            DetectedSubject::File => crate::model::SubjectKind::File,
-            DetectedSubject::Symbol { .. } => crate::model::SubjectKind::Symbol,
-            DetectedSubject::Group => crate::model::SubjectKind::Group,
-        };
+        let subject_kind = input.subject.kind();
         let contract = crate::manifest::rule_spec(input.kind);
         assert!(
             contract.allowed_subjects.contains(&subject_kind),
@@ -100,6 +96,60 @@ impl From<DetectedEvidenceInput> for DetectedEvidence {
             related_locations: input.related_locations,
         }
     }
+}
+
+pub(crate) fn sort_detections(detections: &mut [DetectedEvidence]) {
+    detections.sort_by(|left, right| {
+        left.kind
+            .cmp(&right.kind)
+            .then(left.path.cmp(&right.path))
+            .then(left.line.cmp(&right.line))
+            .then(left.message.cmp(&right.message))
+    });
+}
+
+pub(crate) fn related_location(
+    path: &str,
+    line: usize,
+    name: Option<String>,
+    entity_key: Option<String>,
+) -> RelatedLocation {
+    RelatedLocation {
+        path: path.to_string(),
+        line,
+        name,
+        entity_key,
+    }
+}
+
+pub(crate) fn file_related_location(path: &str, name: Option<&str>) -> RelatedLocation {
+    related_location(
+        path,
+        1,
+        name.map(str::to_string),
+        Some(format!(
+            "file:{}",
+            crate::pathing::normalize_control_path(path)
+        )),
+    )
+}
+
+pub(crate) fn next_ordinal<K: Ord>(ordinals: &mut BTreeMap<K, usize>, key: K) -> usize {
+    let ord = ordinals.entry(key).or_insert(0);
+    *ord += 1;
+    *ord
+}
+
+pub(crate) fn format_ordinal_suffix(base: &str, ordinal: usize) -> String {
+    if ordinal == 1 {
+        base.to_string()
+    } else {
+        format!("{base}#{ordinal}")
+    }
+}
+
+pub(crate) fn format_ordinal_key(prefix: &str, item: &str, ordinal: usize) -> String {
+    format_ordinal_suffix(&format!("{prefix}:{item}"), ordinal)
 }
 
 #[cfg(test)]

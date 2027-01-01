@@ -2,7 +2,7 @@ use std::path::Path;
 
 use reforge_schema::{Producer, Report, Target};
 
-use crate::api::config::Config;
+use crate::config::Config;
 use crate::model::RunResult;
 
 mod conversion;
@@ -50,7 +50,7 @@ mod tests {
     use crate::evidence_analysis::DetectedEvidenceInput;
     use crate::model::{DetectedEvidence, DetectedMeasurement, IssueFamily, MetricId, Rule};
     use reforge_schema::{
-        ANALYSIS_CODEBASE, AnalysisCoverage, AnalysisProvenance, CoverageStatus, Issue,
+        ANALYSIS_CODEBASE, AnalysisCoverage, AnalysisProvenance, CoverageStatus, EntityRef, Issue,
         ReportInput, ReportProvenance, RuleActivation, RuleExecution, RuleProvenance, Subject,
         SuppressionSummary, issue_id,
     };
@@ -163,12 +163,8 @@ mod tests {
         );
 
         let mut cfg = Config::defaults();
-        cfg.rules
-            .enforced
-            .insert("reforge.codebase.long_function".into());
-        cfg.rules
-            .enabled
-            .insert("reforge.codebase.complex_function".into());
+        cfg.rules.insert_enforced(Rule::LongFunction);
+        cfg.rules.insert_enabled(Rule::ComplexFunction);
         let policy = aggregate_issues(&[&complex, &long], &cfg);
         assert_eq!(
             (policy.len(), policy[0].kind, policy[0].evidence.len()),
@@ -189,12 +185,12 @@ mod tests {
             2
         );
 
-        let root_det = DetectedEvidence {
-            semantic_anchor: "directory:.".into(),
+        let file_det = DetectedEvidence {
+            semantic_anchor: "file:src/big.rs".into(),
             kind: Rule::LargeFile,
-            subject: crate::model::DetectedSubject::Directory,
-            language: "language_neutral_paths".into(),
-            path: ".".into(),
+            subject: crate::model::DetectedSubject::File,
+            language: "rust".into(),
+            path: "src/big.rs".into(),
             line: None,
             metrics: vec![DetectedMeasurement::threshold(
                 MetricId::FileLoc,
@@ -202,16 +198,19 @@ mod tests {
                 1200,
                 "lines",
             )],
-            message: "root".into(),
+            message: "large file".into(),
             related_locations: Vec::new(),
         };
-        let root_issues = aggregate_issues(&[&root_det], &Config::defaults());
-        assert_eq!(root_issues[0].subject, Subject::Repository);
+        let file_issues = aggregate_issues(&[&file_det], &Config::defaults());
+        let expected_subject = Subject::File {
+            entity: EntityRef::new("file:src/big.rs", "src/big.rs", None),
+        };
+        assert_eq!(file_issues[0].subject, expected_subject);
         assert_eq!(
-            root_issues[0].id,
-            issue_id(&root_issues[0].family, &Subject::Repository)
+            file_issues[0].id,
+            issue_id(&file_issues[0].family, &expected_subject)
         );
-        let report = test_report("rw5-root-subject", root_issues);
+        let report = test_report("rw5-file-subject", file_issues);
         report.validate().unwrap();
         let round_trip: Report =
             serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();

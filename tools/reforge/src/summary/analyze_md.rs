@@ -6,8 +6,9 @@ use reforge_schema::{
 };
 
 use super::{
-    MAX_TABLE_ITEMS, SummaryCommand, append_stale_suppressions_section, append_suppression_bullets,
-    format_limitation_map, md_cell, md_code_cell, merge_limitation_counts, status_label,
+    SummaryCommand, append_coverage_table, append_findings_table,
+    append_stale_suppressions_section, append_suppression_bullets, format_coverage_row,
+    format_language_list, md_cell, md_code_cell, status_label,
 };
 
 pub(super) fn render_analyze_summary(
@@ -27,12 +28,11 @@ pub(super) fn render_analyze_summary(
         .iter()
         .filter(|i| i.kind == IssueKind::Policy)
         .count();
-    let active_policy_failures = report
-        .baseline_comparison
-        .as_ref()
-        .map_or(policy_cnt, |cmp| {
-            crate::baseline_policy_failure_count(&report, cmp)
-        });
+    let active_policy_failures = if report.baseline_comparison.is_some() {
+        crate::gate::baseline_policy_failure_count(&report)
+    } else {
+        policy_cnt
+    };
     let exit_code = cmd
         .exit_code
         .unwrap_or(i32::from(active_policy_failures > 0));
@@ -114,95 +114,64 @@ fn append_analyze_coverage_table(
     lines: &mut Vec<String>,
     coverage: &BTreeMap<String, AnalysisCoverage>,
 ) {
-    if coverage.is_empty() {
-        return;
-    }
-    lines.extend([
-        "### Coverage receipts".into(),
-        String::new(),
-        "| Analysis | Status | Scanned files | Languages | Limitations |".into(),
-        "| --- | --- | --- | --- | --- |".into(),
-    ]);
-    for (name, cov) in coverage {
-        let mut lims = BTreeMap::new();
-        merge_limitation_counts(&mut lims, &cov.aggregate_limitations());
-        let langs = if cov.languages.is_empty() {
-            "none".into()
-        } else {
-            cov.languages
-                .iter()
-                .map(|(l, lc)| {
-                    format!(
-                        "`{}` ({}, {})",
-                        md_code_cell(l),
-                        md_cell(lc.status.as_str()),
-                        lc.files
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        lines.push(format!(
-            "| `{}` | `{}` | {} | {} | {} |",
-            md_code_cell(name),
-            md_code_cell(cov.status.as_str()),
+    let rows = coverage.iter().map(|(name, cov)| {
+        let languages = format_language_list(&cov.languages, |l, lc| {
+            format!(
+                "`{}` ({}, {})",
+                md_code_cell(l),
+                md_cell(lc.status.as_str()),
+                lc.files
+            )
+        });
+        let limitations = cov.aggregate_limitations();
+        format_coverage_row(
+            name,
+            cov.status.as_str(),
             cov.scanned_files,
-            langs,
-            format_limitation_map(&lims)
-        ));
-    }
-    lines.push(String::new());
+            &languages,
+            &limitations,
+        )
+    });
+    append_coverage_table(lines, rows, None);
 }
 
 fn append_analyze_findings_table(lines: &mut Vec<String>, issues: &[Issue]) {
-    if issues.is_empty() {
-        return;
-    }
-    lines.extend([
-        "### Top findings".into(),
-        String::new(),
-        "| Rule | Kind | Location | Message |".into(),
-        "| --- | --- | --- | --- |".into(),
-    ]);
-    for issue in issues.iter().take(MAX_TABLE_ITEMS) {
-        let mut seen = BTreeSet::new();
-        let rules: Vec<&str> = issue
-            .evidence
-            .iter()
-            .filter(|ev| !ev.rule.is_empty() && seen.insert(ev.rule.as_str()))
-            .map(|ev| ev.rule.as_str())
-            .collect();
-        let rule_str = if rules.is_empty() {
-            if issue.family.is_empty() {
-                "-"
+    append_findings_table(
+        lines,
+        issues,
+        "| Rule | Kind | Location | Message |",
+        "| --- | --- | --- | --- |",
+        |issue| {
+            let rules: BTreeSet<&str> = issue
+                .evidence
+                .iter()
+                .filter(|ev| !ev.rule.is_empty())
+                .map(|ev| ev.rule.as_str())
+                .collect();
+            let rule_str = if rules.is_empty() {
+                if issue.family.is_empty() {
+                    "-"
+                } else {
+                    &issue.family
+                }
+                .to_string()
             } else {
-                &issue.family
-            }
-            .to_string()
-        } else {
-            rules.join(", ")
-        };
-        let msg = if !issue.title.is_empty() {
-            issue.title.as_str()
-        } else {
-            issue.evidence.first().map_or("", |ev| ev.message.as_str())
-        };
-        lines.push(format!(
-            "| `{}` | `{}` | `{}` | {} |",
-            md_code_cell(&rule_str),
-            md_code_cell(issue.kind.as_str()),
-            md_code_cell(&issue_location(issue)),
-            md_cell(msg)
-        ));
-    }
-    if issues.len() > MAX_TABLE_ITEMS {
-        lines.push(String::new());
-        lines.push(format!(
-            "_Showing top {MAX_TABLE_ITEMS} of {} findings._",
-            issues.len()
-        ));
-    }
-    lines.push(String::new());
+                rules.into_iter().collect::<Vec<_>>().join(", ")
+            };
+            let msg = if !issue.title.is_empty() {
+                issue.title.as_str()
+            } else {
+                issue.evidence.first().map_or("", |ev| ev.message.as_str())
+            };
+            format!(
+                "| `{}` | `{}` | `{}` | {} |",
+                md_code_cell(&rule_str),
+                md_code_cell(issue.kind.as_str()),
+                md_code_cell(&issue_location(issue)),
+                md_cell(msg)
+            )
+        },
+    );
 }
 
 fn issue_location(issue: &Issue) -> String {
@@ -224,28 +193,16 @@ fn issue_location(issue: &Issue) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use reforge_schema::{
         BaselineEntry, BaselineState, EntityRef, Evidence, IssueInput, RuleActivation,
     };
 
     use super::*;
-    use crate::summary::SummaryMode;
+    use crate::summary::{SummaryMode, test_summary_cmd};
     use crate::tests::{test_report, test_report_with_activation};
 
     fn test_cmd(exit_code: Option<i32>, advisory: bool) -> SummaryCommand {
-        SummaryCommand {
-            input: PathBuf::from("analyze.json"),
-            mode: SummaryMode::Analyze,
-            output_file: None,
-            append: false,
-            findings_count_file: None,
-            exit_code,
-            advisory,
-            analysis: None,
-            sarif_file: None,
-        }
+        test_summary_cmd(SummaryMode::Analyze, exit_code, advisory)
     }
 
     #[test]
@@ -273,12 +230,7 @@ mod tests {
         .unwrap();
         assert_eq!(count, 1);
         assert!(md.contains("- **Status:** `FAIL`") && md.contains("- **Exit code:** `1`"));
-        assert!(
-            md.contains("`reforge.codebase.long_function, reforge.codebase.complex_function`")
-                || md.contains(
-                    "`reforge.codebase.complex_function, reforge.codebase.long_function`"
-                )
-        );
+        assert!(md.contains("`reforge.codebase.complex_function, reforge.codebase.long_function`"));
 
         let mut unchanged = report.clone();
         unchanged.baseline_comparison = Some(unchanged.compare_to(&report).unwrap());

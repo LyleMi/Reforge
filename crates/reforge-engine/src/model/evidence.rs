@@ -1,13 +1,10 @@
-use serde::{Deserialize, Serialize};
-
-use super::{DetectedMeasurement, RelatedLocation, Rule};
+use super::{DetectedMeasurement, RelatedLocation, Rule, SubjectKind};
 
 /// Detector output before it is projected into the public report schema.
 ///
 /// Identity belongs to the schema projection. Internally we retain only the
 /// semantic anchor needed to derive that identity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DetectedEvidence {
     pub semantic_anchor: String,
     pub kind: Rule,
@@ -20,16 +17,12 @@ pub struct DetectedEvidence {
     pub related_locations: Vec<RelatedLocation>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectedSubject {
-    Repository,
-    Directory,
     File,
     Symbol {
         declaration_kind: String,
         name: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
     Group,
@@ -45,6 +38,14 @@ impl DetectedSubject {
             declaration_kind: declaration_kind.into(),
             name: name.into(),
             signature,
+        }
+    }
+
+    pub const fn kind(&self) -> SubjectKind {
+        match self {
+            Self::File => SubjectKind::File,
+            Self::Symbol { .. } => SubjectKind::Symbol,
+            Self::Group => SubjectKind::Group,
         }
     }
 }

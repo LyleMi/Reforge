@@ -1,30 +1,24 @@
 use tree_sitter::Node;
 
-use crate::index::ParsedSourceFile;
 use crate::lang::{
-    LanguageFamily, child_by_kind, comment_body, is_comment_node_kind, unwrap_argument_wrapper,
+    LanguageFamily, child_by_kind, first_non_comment_named_child, is_comment_node_kind,
+    node_trimmed_text, unary_op_and_operand, unwrap_argument_wrapper,
 };
 
 use super::{
-    GamingFinding, GamingKind, is_substantive_comment, push_gaming, subtree_has_substantive_comment,
+    GamingFinding, GamingKind, is_substantive_comment_node, push_gaming,
+    subtree_has_substantive_comment,
 };
 
-pub(super) fn extract_js_silent_swallows(
+pub(super) fn visit_catch_node(
+    node: Node<'_>,
+    source: &str,
     path: &str,
-    parsed: &ParsedSourceFile,
+    family: LanguageFamily,
     out: &mut Vec<GamingFinding>,
 ) {
-    walk_js_catches(
-        parsed.tree.root_node(),
-        parsed.file.source.as_ref(),
-        path,
-        out,
-    );
-}
-
-fn walk_js_catches(node: Node<'_>, source: &str, path: &str, out: &mut Vec<GamingFinding>) {
     if node.kind() == "catch_clause"
-        && let Some(msg) = classify_catch(node, source)
+        && let Some(msg) = classify_catch(node, source, family)
     {
         push_gaming(
             out,
@@ -34,13 +28,9 @@ fn walk_js_catches(node: Node<'_>, source: &str, path: &str, out: &mut Vec<Gamin
             msg,
         );
     }
-    let mut c = node.walk();
-    for ch in node.named_children(&mut c) {
-        walk_js_catches(ch, source, path, out);
-    }
 }
 
-fn classify_catch(catch_node: Node<'_>, source: &str) -> Option<String> {
+fn classify_catch(catch_node: Node<'_>, source: &str, family: LanguageFamily) -> Option<String> {
     let body = catch_node
         .child_by_field_name("body")
         .or_else(|| child_by_kind(catch_node, "block"))?;
@@ -56,7 +46,7 @@ fn classify_catch(catch_node: Node<'_>, source: &str) -> Option<String> {
             "empty catch block silently swallows errors without handling or substantive comment"
                 .into(),
         )
-    } else if stmts.len() == 1 {
+    } else if stmts.len() == 1 && family == LanguageFamily::JavaScriptTypeScript {
         check_noop_catch_stmt(stmts[0], source)
     } else {
         None
@@ -77,12 +67,7 @@ fn has_trailing_comment(catch_node: Node<'_>, source: &str) -> bool {
             if sib.start_position().row != row {
                 break;
             }
-            if is_comment_node_kind(sib.kind())
-                && sib
-                    .utf8_text(source.as_bytes())
-                    .ok()
-                    .is_some_and(|raw| is_substantive_comment(&comment_body(raw)))
-            {
+            if is_substantive_comment_node(sib, source) {
                 return true;
             }
             next = sib.next_sibling();
@@ -101,55 +86,33 @@ fn check_noop_catch_stmt(stmt: Node<'_>, source: &str) -> Option<String> {
     if stmt.kind() != "expression_statement" {
         return None;
     }
-    let mut c = stmt.walk();
-    let expr = unwrap_argument_wrapper(
-        stmt.named_children(&mut c)
-            .find(|ch| !is_comment_node_kind(ch.kind()))?,
-    );
-    let norm = stmt
-        .utf8_text(source.as_bytes())
-        .ok()?
-        .trim()
+    let expr = unwrap_argument_wrapper(first_non_comment_named_child(stmt)?);
+    let norm = node_trimmed_text(stmt, source)?
         .trim_end_matches(';')
         .trim();
     let is_undef = expr.kind() == "undefined"
-        || (expr.kind() == "identifier"
-            && expr.utf8_text(source.as_bytes()).ok().map(str::trim) == Some("undefined"));
-    let is_void_noop = expr.kind() == "unary_expression" && {
-        let is_void = expr
-            .child_by_field_name("operator")
-            .and_then(|o| o.utf8_text(source.as_bytes()).ok())
-            .map(str::trim)
-            == Some("void")
-            || {
-                let mut uc = expr.walk();
-                expr.children(&mut uc).any(|ch| {
-                    !ch.is_named()
-                        && ch.utf8_text(source.as_bytes()).ok().map(str::trim) == Some("void")
-                })
-            };
-        is_void
-            && expr
-                .child_by_field_name("argument")
-                .or_else(|| expr.named_child(0))
-                .is_some_and(|arg| {
-                    let inner = unwrap_argument_wrapper(arg);
-                    matches!(
-                        inner.kind(),
-                        "identifier"
-                            | "undefined"
-                            | "null"
-                            | "true"
-                            | "false"
-                            | "number"
-                            | "string"
-                            | "this"
-                    ) || (inner.kind() == "template_string"
-                        && !LanguageFamily::JavaScriptTypeScript
-                            .spec()
-                            .has_interpolation_child(inner))
-                })
-    };
+        || (expr.kind() == "identifier" && node_trimmed_text(expr, source) == Some("undefined"));
+    let is_void_noop = expr.kind() == "unary_expression"
+        && unary_op_and_operand(expr, source).is_some_and(|(op, arg)| {
+            if op.trim() != "void" {
+                return false;
+            }
+            let inner = unwrap_argument_wrapper(arg);
+            matches!(
+                inner.kind(),
+                "identifier"
+                    | "undefined"
+                    | "null"
+                    | "true"
+                    | "false"
+                    | "number"
+                    | "string"
+                    | "this"
+            ) || (inner.kind() == "template_string"
+                && !LanguageFamily::JavaScriptTypeScript
+                    .spec()
+                    .has_interpolation_child(inner))
+        });
     (is_undef || is_void_noop)
         .then(|| format!("catch block silently discards error with no-op `{norm}`"))
 }

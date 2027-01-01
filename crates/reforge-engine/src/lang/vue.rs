@@ -17,6 +17,12 @@ pub(crate) fn vue_script_source(path: &Path, source: &str) -> Option<String> {
     is_vue_path(path).then(|| extract_vue_scripts(source))
 }
 
+fn matches_sfc_open_tag(bytes: &[u8], pos: usize) -> bool {
+    matches_tag_at(bytes, pos, b"<script")
+        || matches_tag_at(bytes, pos, b"<template")
+        || matches_tag_at(bytes, pos, b"<style")
+}
+
 /// Returns `true` when `source` contains a Vue SFC block tag (`<script`, `</script`,
 /// `<template`, or `<style`) outside HTML comments.
 pub(crate) fn has_vue_sfc_tag(source: &str) -> bool {
@@ -27,11 +33,7 @@ pub(crate) fn has_vue_sfc_tag(source: &str) -> bool {
             i = skip_html_comment(bytes, i);
             continue;
         }
-        if matches_tag_at(bytes, i, b"<script")
-            || matches_tag_at(bytes, i, b"</script")
-            || matches_tag_at(bytes, i, b"<template")
-            || matches_tag_at(bytes, i, b"<style")
-        {
+        if matches_sfc_open_tag(bytes, i) || matches_tag_at(bytes, i, b"</script") {
             return true;
         }
         i += 1;
@@ -113,10 +115,7 @@ fn leading_unmatched_script_close(bytes: &[u8]) -> Option<usize> {
             break;
         }
     }
-    if matches_tag_at(bytes, lead, b"<script")
-        || matches_tag_at(bytes, lead, b"<template")
-        || matches_tag_at(bytes, lead, b"<style")
-    {
+    if matches_sfc_open_tag(bytes, lead) {
         return None;
     }
     let close_start = find_script_close(bytes, lead)?;
@@ -126,11 +125,19 @@ fn leading_unmatched_script_close(bytes: &[u8]) -> Option<usize> {
     Some(close_start)
 }
 
+fn try_skip_html_comment_or_opening_tag(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes[i..].starts_with(b"<!--") {
+        return Some(skip_html_comment(bytes, i));
+    }
+    if bytes[i] == b'<' && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+        return find_html_opening_tag_end(bytes, i + 1);
+    }
+    None
+}
+
 fn find_script_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"<!--") {
-            i = skip_html_comment(bytes, i);
-        } else if matches_tag_at(bytes, i, b"<template") {
+        if matches_tag_at(bytes, i, b"<template") {
             i = skip_template_block(bytes, i);
         } else if matches_tag_at(bytes, i, b"<style") {
             i = skip_style_block(bytes, i);
@@ -140,11 +147,8 @@ fn find_script_open_tag(bytes: &[u8], mut i: usize) -> Option<(usize, usize)> {
                 return Some((i, end));
             }
             i = end;
-        } else if bytes[i] == b'<'
-            && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
-            && let Some(end) = find_html_opening_tag_end(bytes, i + 1)
-        {
-            i = end;
+        } else if let Some(next) = try_skip_html_comment_or_opening_tag(bytes, i) {
+            i = next;
         } else {
             i += 1;
         }
@@ -165,9 +169,7 @@ fn skip_template_block(bytes: &[u8], start: usize) -> usize {
     }
     let mut depth = 1usize;
     while i < bytes.len() && depth > 0 {
-        if bytes[i..].starts_with(b"<!--") {
-            i = skip_html_comment(bytes, i);
-        } else if matches_tag_at(bytes, i, b"<template") {
+        if matches_tag_at(bytes, i, b"<template") {
             let Some(end) = find_tag_end(bytes, i + b"<template".len()) else {
                 return bytes.len();
             };
@@ -178,11 +180,8 @@ fn skip_template_block(bytes: &[u8], start: usize) -> usize {
         } else if matches_tag_at(bytes, i, b"</template") {
             i = find_tag_end(bytes, i + b"</template".len()).unwrap_or(bytes.len());
             depth -= 1;
-        } else if bytes[i] == b'<'
-            && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
-            && let Some(end) = find_html_opening_tag_end(bytes, i + 1)
-        {
-            i = end;
+        } else if let Some(next) = try_skip_html_comment_or_opening_tag(bytes, i) {
+            i = next;
         } else {
             i += 1;
         }

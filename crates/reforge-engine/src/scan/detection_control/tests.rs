@@ -34,11 +34,12 @@ fn run_controls(
     sources: &[(&str, &str)],
     root: &str,
     config_suppressions: &[ConfigSuppression],
-) -> Result<DetectionControlTelemetry> {
+) -> Result<SuppressionSummary> {
     let files: Vec<SourceFile> = sources.iter().map(|(p, s)| SourceFile::new(p, s)).collect();
     apply_detection_controls(
         detections,
         &files,
+        &[],
         &[],
         Path::new(root),
         config_suppressions,
@@ -89,7 +90,7 @@ fn matches_inline_comments_config_suppressions_and_rejects_malformed_directives(
         detection(Rule::LargeFile, "src/prose.rs", 1),
     ];
     let t = run_controls(&mut dets, &sources, "/nonexistent", &[]).unwrap();
-    assert_eq!(t.suppression_summary.suppressed_count, 7);
+    assert_eq!(t.suppressed_count, 7);
     let remaining: Vec<&str> = dets.iter().map(|d| d.path.as_str()).collect();
     assert_eq!(remaining, vec!["src/str.rs", "src/prose.rs"]);
 
@@ -106,10 +107,10 @@ fn matches_inline_comments_config_suppressions_and_rejects_malformed_directives(
         &supps,
     )
     .unwrap();
-    assert!(cfg_dets.is_empty() && ct.suppression_summary.suppressed_count == 1);
-    assert_eq!(ct.suppression_summary.unused_config_suppressions.len(), 1);
+    assert!(cfg_dets.is_empty() && ct.suppressed_count == 1);
+    assert_eq!(ct.unused_config_suppressions.len(), 1);
     assert_eq!(
-        ct.suppression_summary.unused_config_suppressions[0].label,
+        ct.unused_config_suppressions[0].label,
         "reforge.codebase.large_file @ src/deleted.rs:12"
     );
 

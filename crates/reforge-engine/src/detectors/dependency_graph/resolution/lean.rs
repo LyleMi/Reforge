@@ -1,18 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::index::ParsedSourceFile;
-use crate::lang::{is_comment_node_kind, push_named_children};
+use crate::lang::{DepGraphSpec, lean_import_modules};
 use crate::pathing::normalize_lookup_path;
 
-pub(super) fn resolve_lean_dependencies(
+use super::super::DependencyGraph;
+use super::{ResolutionContext, SearchRoots, resolve_file_candidate};
+
+pub(super) fn add_lean_dependencies(
+    ctx: &ResolutionContext<'_>,
     parsed: &ParsedSourceFile,
-    root: &Path,
-    index: &BTreeMap<PathBuf, String>,
-) -> Vec<String> {
+    dep_spec: DepGraphSpec,
+    graph: &mut DependencyGraph,
+) -> usize {
     let source = &parsed.file;
-    let search_roots = lean_search_roots(&source.path, root, index);
-    let mut resolved = BTreeSet::new();
+    let search_roots = lean_search_roots(&source.path, ctx.root, ctx.index);
 
     for segments in lean_import_modules(&parsed.tree, source.source.as_ref()) {
         for base in &search_roots {
@@ -20,96 +23,13 @@ pub(super) fn resolve_lean_dependencies(
             for segment in &segments {
                 candidate.push(segment);
             }
-            candidate.set_extension("lean");
-            if let Some(target) = index.get(&normalize_lookup_path(&candidate))
-                && target != &source.display_path
-            {
-                resolved.insert(target.clone());
+            if let Some(target) = resolve_file_candidate(&candidate, dep_spec, ctx.index) {
+                graph.add_edge(source.display_path.clone(), target);
                 break;
             }
         }
     }
-
-    resolved.into_iter().collect()
-}
-
-fn lean_import_modules(tree: &tree_sitter::Tree, source: &str) -> Vec<Vec<String>> {
-    let mut imports = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if matches!(node.kind(), "import" | "import_cmd") {
-            imports.extend(extract_lean_import_segments(node, source));
-            collect_same_line_lean_import_continuations(node, source, &mut imports);
-            continue;
-        }
-        push_named_children(node, &mut stack);
-    }
-    imports
-}
-
-fn extract_lean_import_segments(node: tree_sitter::Node<'_>, source: &str) -> Vec<Vec<String>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| !is_comment_node_kind(child.kind()))
-        .filter_map(|child| child.utf8_text(source.as_bytes()).ok())
-        .map(str::trim)
-        .filter(|token| !token.is_empty() && !matches!(*token, "public" | "meta" | "all"))
-        .filter_map(split_lean_module_token)
-        .collect()
-}
-
-/// `sloplint-grammar-lean` parses a single module per `import` node, so additional
-/// modules on the same line (`import A B C`) appear as trailing same-line siblings
-/// (`custom_command`, `ERROR`, or `identifier`).
-fn collect_same_line_lean_import_continuations(
-    import_node: tree_sitter::Node<'_>,
-    source: &str,
-    out: &mut Vec<Vec<String>>,
-) {
-    let mut push_node = |node: tree_sitter::Node<'_>| {
-        if let Ok(text) = node.utf8_text(source.as_bytes())
-            && let Some(segments) = split_lean_module_token(text.trim())
-        {
-            out.push(segments);
-        }
-    };
-    let import_row = import_node.end_position().row;
-    let mut next = import_node.next_named_sibling();
-    while let Some(sibling) = next {
-        if sibling.start_position().row != import_row {
-            break;
-        }
-        if is_comment_node_kind(sibling.kind()) {
-            next = sibling.next_named_sibling();
-            continue;
-        }
-        match sibling.kind() {
-            "custom_command" | "ERROR" => {
-                let mut cursor = sibling.walk();
-                for child in sibling.named_children(&mut cursor) {
-                    if child.start_position().row != import_row {
-                        break;
-                    }
-                    if matches!(child.kind(), "custom_command_head" | "identifier") {
-                        push_node(child);
-                    }
-                }
-            }
-            "identifier" => push_node(sibling),
-            _ => break,
-        }
-        next = sibling.next_named_sibling();
-    }
-}
-
-fn split_lean_module_token(module_token: &str) -> Option<Vec<String>> {
-    let segments = module_token
-        .trim_start_matches('.')
-        .split('.')
-        .filter(|segment| !segment.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    (!segments.is_empty()).then_some(segments)
+    0
 }
 
 fn has_lake_manifest(dir: &Path, index: &BTreeMap<PathBuf, String>) -> bool {
@@ -125,29 +45,20 @@ fn lean_search_roots(
     index: &BTreeMap<PathBuf, String>,
 ) -> Vec<PathBuf> {
     let normalized_root = normalize_lookup_path(root);
-    let mut roots = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut push_package_root = |path: PathBuf| {
-        for candidate in [path.clone(), path.join("src")] {
-            let norm = normalize_lookup_path(&candidate);
-            if seen.insert(norm.clone()) {
-                roots.push(norm);
-            }
-        }
-    };
+    let mut roots = SearchRoots::default();
 
     if let Some(mut dir) = source_path.parent().map(normalize_lookup_path) {
         while dir.starts_with(&normalized_root) {
             if has_lake_manifest(&dir, index) {
-                push_package_root(dir.clone());
+                roots.push_with_src(dir.clone());
             }
             if dir == normalized_root || !dir.pop() {
                 break;
             }
         }
     }
-    push_package_root(normalized_root);
-    roots
+    roots.push_with_src(normalized_root);
+    roots.into_vec()
 }
 
 #[cfg(test)]

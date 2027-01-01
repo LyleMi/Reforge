@@ -20,13 +20,7 @@ pub(crate) fn scan_agent_signals(
         detections.extend(contracts::detect(facts, architecture));
     }
 
-    detections.sort_by(|left, right| {
-        left.kind
-            .cmp(&right.kind)
-            .then(left.path.cmp(&right.path))
-            .then(left.line.cmp(&right.line))
-            .then(left.message.cmp(&right.message))
-    });
+    crate::evidence_analysis::sort_detections(&mut detections);
     detections
 }
 
@@ -93,7 +87,8 @@ mod tests {
                 ),
             )];
             let parsed = parse_source_files(&sources).unwrap();
-            let facts = extract_workspace_facts(root, &parsed, &sources, FactExtractionPlan::all());
+            let facts =
+                extract_workspace_facts(root, &parsed, &[], &sources, FactExtractionPlan::all());
             scan_agent_signals(&facts, &arch, |_| true)
                 .iter()
                 .map(anchor_key)
@@ -141,6 +136,7 @@ mod tests {
         let facts = extract_workspace_facts(
             root,
             &parsed,
+            &[],
             &sources,
             FactExtractionPlan {
                 architecture: true,

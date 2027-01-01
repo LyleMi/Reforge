@@ -31,6 +31,13 @@ macro_rules! define_rules {
                     _ => None,
                 }
             }
+
+            pub fn from_rule_id(id: &str) -> Option<Self> {
+                match id {
+                    $($full => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
         }
     };
 }
@@ -49,11 +56,8 @@ define_rules!(
     ArtificialFragmentation => ("artificial_fragmentation", "reforge.codebase.artificial_fragmentation"),
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SubjectKind {
-    Repository,
-    Directory,
     File,
     Symbol,
     Group,
@@ -62,8 +66,6 @@ pub enum SubjectKind {
 impl SubjectKind {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
-            Self::Repository => "repository",
-            Self::Directory => "directory",
             Self::File => "file",
             Self::Symbol => "symbol",
             Self::Group => "group",
@@ -71,11 +73,8 @@ impl SubjectKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObservationSource {
-    Repositories,
-    Directories,
     Files,
     Functions,
     Types,
@@ -85,8 +84,6 @@ pub enum ObservationSource {
 impl ObservationSource {
     pub(crate) const fn source_name(self) -> &'static str {
         match self {
-            Self::Repositories => "repositories",
-            Self::Directories => "directories",
             Self::Files => "files",
             Self::Functions => "functions",
             Self::Types => "types",
@@ -96,8 +93,6 @@ impl ObservationSource {
 
     pub(crate) const fn metric_name(self) -> &'static str {
         match self {
-            Self::Repositories => "repositories_scanned",
-            Self::Directories => "directories_scanned",
             Self::Files => "files_scanned",
             Self::Functions => "functions_analyzed",
             Self::Types => "types_analyzed",
@@ -107,8 +102,6 @@ impl ObservationSource {
 
     pub(crate) const fn unit(self) -> &'static str {
         match self {
-            Self::Repositories => "repository",
-            Self::Directories => "directory",
             Self::Files => "file",
             Self::Functions => "function",
             Self::Types => "type",
@@ -117,19 +110,18 @@ impl ObservationSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelatedLocation {
     pub path: String,
     pub line: usize,
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_key: Option<String>,
 }
 
 pub const UNIT_FILES: &str = "files";
 pub(crate) const PERCENT_SCALE: usize = 100;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DetectedMeasurement {
     pub name: MetricId,
     pub value: usize,
@@ -167,17 +159,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rule_const_names_and_ids_match_serde_and_manifest() {
+    fn rule_const_names_and_ids_round_trip_with_serde() {
         for &kind in Rule::ALL {
             let serde_name = serde_json::to_value(kind).unwrap();
             assert_eq!(serde_name.as_str(), Some(kind.as_str()), "{kind:?}");
             assert_eq!(Rule::from_name(kind.as_str()), Some(kind), "{kind:?}");
-            let spec = crate::manifest::rule_registry()
-                .iter()
-                .find(|entry| entry.kind == kind)
-                .unwrap();
-            assert_eq!(kind.rule_id(), spec.rule, "{kind:?}");
+            assert_eq!(Rule::from_rule_id(kind.rule_id()), Some(kind), "{kind:?}");
         }
         assert_eq!(Rule::from_name("not_a_real_rule"), None);
+        assert_eq!(Rule::from_rule_id("reforge.codebase.not_a_real_rule"), None);
     }
 }

@@ -4,40 +4,63 @@
 use tree_sitter::Node;
 
 use super::ast::{
-    self, ARROW_FUNCTION, CallableNode, DepGraphSpec, FUNCTION_DECLARATION, FUNCTION_DEFINITION,
-    FUNCTION_ITEM, GENERATOR_FUNCTION_DECLARATION, METHOD_DECLARATION, METHOD_DEFINITION,
-    NAME_FIELD, child_by_kind, has_modifier_token, is_comment_node_kind,
+    self, CallableNode, FUNCTION_DECLARATION, FUNCTION_DEFINITION, FUNCTION_ITEM, IDENTIFIER_KIND,
+    METHOD_DECLARATION, METHOD_DEFINITION, NAME_FIELD, any_named_descendant, child_by_kind,
+    has_modifier_token, node_text,
 };
+use super::node_kinds::{CSHARP_NAMESPACE_KINDS, CSHARP_SCOPE_KINDS, JS_TS_CALLABLE_KINDS};
 use super::public_items;
-use super::rust_attrs::has_rust_inline_test_attribute;
+use super::rust_attrs::is_rust_inline_test_item;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectoryIndexPolicy {
+    None,
+    Named(&'static str),
+    IndexWithExtensions,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DepGraphSpec {
+    pub(crate) extensions: &'static [&'static str],
+    pub(crate) directory_index: DirectoryIndexPolicy,
+    pub(crate) supports_ts_nodenext: bool,
+}
+
+impl DepGraphSpec {
+    pub(crate) fn matches_extension(self, ext: &str) -> bool {
+        self.extensions
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(ext))
+    }
+}
 
 const RUST_DEP_GRAPH: DepGraphSpec = DepGraphSpec {
     extensions: &["rs"],
-    directory_index_file: Some("mod.rs"),
+    directory_index: DirectoryIndexPolicy::Named("mod.rs"),
     supports_ts_nodenext: false,
 };
 
 const JS_TS_DEP_GRAPH: DepGraphSpec = DepGraphSpec {
     extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue"],
-    directory_index_file: None,
+    directory_index: DirectoryIndexPolicy::IndexWithExtensions,
     supports_ts_nodenext: true,
 };
 
 const PYTHON_DEP_GRAPH: DepGraphSpec = DepGraphSpec {
     extensions: &["py"],
-    directory_index_file: Some("__init__.py"),
+    directory_index: DirectoryIndexPolicy::Named("__init__.py"),
     supports_ts_nodenext: false,
 };
 
 const CSHARP_DEP_GRAPH: DepGraphSpec = DepGraphSpec {
     extensions: &["cs", "csx"],
-    directory_index_file: None,
+    directory_index: DirectoryIndexPolicy::None,
     supports_ts_nodenext: false,
 };
 
 const LEAN_DEP_GRAPH: DepGraphSpec = DepGraphSpec {
     extensions: &["lean"],
-    directory_index_file: None,
+    directory_index: DirectoryIndexPolicy::None,
     supports_ts_nodenext: false,
 };
 
@@ -202,24 +225,6 @@ pub(super) const CAP_LEAN: LanguageCapabilities = CAP_TYPED.with(LanguageCapabil
 // Per-Family LanguageSpec
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(crate) enum ParameterExtractor {
-    FieldNamed(&'static [&'static str]),
-    Rust,
-    JsTs(&'static [&'static str]),
-    Python(&'static [&'static str]),
-    Go,
-    Lean,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum PublicItemStrategy {
-    Rust,
-    Java,
-    Lean,
-    Custom(fn(Node<'_>, &str) -> usize),
-}
-
 pub(crate) struct LanguageSpec {
     pub(crate) family: LanguageFamily,
     pub(crate) capabilities: LanguageCapabilities,
@@ -238,9 +243,8 @@ pub(crate) struct LanguageSpec {
         &'src str,
         &'static [&'static str],
     ) -> Option<CallableNode<'tree>>,
-    parameter_extractor: ParameterExtractor,
+    extract_parameters_fn: fn(Node<'_>, &str) -> Vec<String>,
     custom_import_counter: Option<fn(Node<'_>, &str) -> usize>,
-    public_item_strategy: PublicItemStrategy,
 }
 
 impl LanguageSpec {
@@ -299,20 +303,7 @@ impl LanguageSpec {
     }
 
     pub(crate) fn extract_parameters(&self, parameters: Node<'_>, source: &str) -> Vec<String> {
-        match self.parameter_extractor {
-            ParameterExtractor::FieldNamed(kinds) => {
-                ast::field_named_parameter_names(parameters, source, kinds)
-            }
-            ParameterExtractor::Rust => ast::rust_parameter_names(parameters, source),
-            ParameterExtractor::JsTs(kinds) => {
-                ast::js_ts_parameter_names(parameters, source, kinds)
-            }
-            ParameterExtractor::Python(kinds) => {
-                ast::python_parameter_names(parameters, source, kinds)
-            }
-            ParameterExtractor::Go => ast::go_parameter_names(parameters, source),
-            ParameterExtractor::Lean => ast::lean_parameter_names(parameters, source),
-        }
+        (self.extract_parameters_fn)(parameters, source)
     }
 
     pub(crate) fn count_top_level_imports(&self, root: Node<'_>, source: &str) -> usize {
@@ -334,39 +325,36 @@ impl LanguageSpec {
         source: &str,
         include_tests: bool,
     ) -> usize {
-        match self.public_item_strategy {
-            PublicItemStrategy::Rust => {
-                const RUST_PUBLIC_EXTRA_KINDS: &[&str] =
-                    &["type_item", "const_item", "static_item", "mod_item"];
-                let mut cursor = root.walk();
-                root.named_children(&mut cursor)
-                    .filter(|child| {
-                        if !include_tests && self.is_inline_test_item(*child, source) {
-                            return false;
-                        }
-                        let kind = child.kind();
-                        let is_item = self.callable_kinds.contains(&kind)
-                            || (self.type_kinds.contains(&kind) && kind != "impl_item")
-                            || self.import_kinds.contains(&kind)
-                            || RUST_PUBLIC_EXTRA_KINDS.contains(&kind);
-                        is_item
-                            && public_items::has_unrestricted_rust_pub_visibility(*child, source)
-                    })
-                    .count()
+        match self.family {
+            LanguageFamily::Rust => public_items::count_rust_public_items(
+                root,
+                source,
+                self.callable_kinds,
+                self.type_kinds,
+                self.import_kinds,
+                include_tests,
+                |child| self.is_inline_test_item(child, source),
+            ),
+            LanguageFamily::JavaScriptTypeScript => {
+                public_items::count_js_ts_public_items(root, source)
             }
-            PublicItemStrategy::Java => public_items::count_java_public_items(
+            LanguageFamily::Python => public_items::count_python_public_items(root, source),
+            LanguageFamily::Go => public_items::count_go_public_items(root, source),
+            LanguageFamily::Java => public_items::count_java_public_items(
                 root,
                 source,
                 self.type_kinds,
                 self.type_member_kinds,
             ),
-            PublicItemStrategy::Lean => public_items::count_lean_public_items(
+            LanguageFamily::CSharp => {
+                public_items::count_csharp_public_items(root, source, self.type_kinds)
+            }
+            LanguageFamily::Lean => public_items::count_lean_public_items(
                 root,
                 source,
                 self.callable_kinds,
                 self.type_kinds,
             ),
-            PublicItemStrategy::Custom(counter) => counter(root, source),
         }
     }
 
@@ -403,53 +391,78 @@ impl LanguageSpec {
     /// Returns `true` when `node` is an interpolated string literal containing
     /// at least one interpolation child for this language family.
     pub(crate) fn has_interpolation_child(&self, node: Node<'_>) -> bool {
-        self.can_contain_interpolation(node.kind()) && self.subtree_has_interpolation_child(node)
-    }
-
-    fn subtree_has_interpolation_child(&self, node: Node<'_>) -> bool {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            if self.is_interpolation_node_kind(child.kind())
-                || self.subtree_has_interpolation_child(child)
-            {
-                return true;
-            }
-        }
-        false
+        self.can_contain_interpolation(node.kind())
+            && any_named_descendant(node, |child| {
+                child.id() != node.id() && self.is_interpolation_node_kind(child.kind())
+            })
     }
 
     pub(crate) fn is_inline_test_item(&self, node: Node<'_>, source: &str) -> bool {
-        self.family == LanguageFamily::Rust
-            && node.is_named()
-            && !matches!(node.kind(), "attribute_item" | "inner_attribute_item")
-            && !is_comment_node_kind(node.kind())
-            && has_rust_inline_test_attribute(node, source)
+        self.family == LanguageFamily::Rust && is_rust_inline_test_item(node, source)
     }
-
-    pub(crate) fn is_inside_inline_test_item(&self, node: Node<'_>, source: &str) -> bool {
-        if self.family != LanguageFamily::Rust {
-            return false;
-        }
-        let mut current = Some(node);
-        while let Some(candidate) = current {
-            if self.is_inline_test_item(candidate, source) {
-                return true;
-            }
-            current = candidate.parent();
-        }
-        false
-    }
-}
-
-pub(crate) fn is_any_interpolation_node_kind(kind: &str) -> bool {
-    all_specs()
-        .iter()
-        .any(|spec| spec.is_interpolation_node_kind(kind))
 }
 
 const STANDARD_LOGICAL_OPS: &[&str] = &["&&", "||"];
 const WORD_LOGICAL_OPS: &[&str] = &["&&", "||", "and", "or"];
 const LEAN_LOGICAL_OPS: &[&str] = &["&&", "||", "∧", "∨", "/\\", "\\/"];
+
+fn count_js_ts_imports(root: Node<'_>, source: &str) -> usize {
+    let mut count = 0;
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() == "import_statement" {
+            count += 1;
+        } else {
+            count += count_commonjs_requires(child, source);
+        }
+    }
+    count
+}
+
+fn count_commonjs_requires(node: Node<'_>, source: &str) -> usize {
+    let kind = node.kind();
+    if JS_TS_CALLABLE_KINDS.contains(&kind) || kind == "class_declaration" {
+        return 0;
+    }
+    let mut count = 0;
+    if kind == "call_expression"
+        && let Some(callee) = node.child_by_field_name("function")
+        && callee.kind() == IDENTIFIER_KIND
+        && node_text(callee, source) == Some("require")
+    {
+        count += 1;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        count += count_commonjs_requires(child, source);
+    }
+    count
+}
+
+fn count_go_imports(root: Node<'_>, _source: &str) -> usize {
+    let mut count = 0;
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() == "import_declaration" {
+            count += ast::count_named_descendants(child, "import_spec").max(1);
+        }
+    }
+    count
+}
+
+fn count_csharp_imports(scope: Node<'_>, _source: &str) -> usize {
+    let mut count = 0;
+    let mut cursor = scope.walk();
+    for child in scope.named_children(&mut cursor) {
+        let kind = child.kind();
+        if kind == "using_directive" {
+            count += 1;
+        } else if CSHARP_SCOPE_KINDS.contains(&kind) {
+            count += count_csharp_imports(child, _source);
+        }
+    }
+    count
+}
 
 /// Indexed directly by `LanguageFamily as usize`.
 pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
@@ -476,23 +489,15 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: None,
         interpolation_child_kinds: &[],
         extract_callable_fn: ast::extract_declared_callable,
-        parameter_extractor: ParameterExtractor::Rust,
+        extract_parameters_fn: ast::rust_parameter_names,
         custom_import_counter: None,
-        public_item_strategy: PublicItemStrategy::Rust,
     },
     // 1: JavaScriptTypeScript
     LanguageSpec {
         family: LanguageFamily::JavaScriptTypeScript,
         capabilities: CAP_JS_TS,
         dep_graph: Some(JS_TS_DEP_GRAPH),
-        callable_kinds: &[
-            FUNCTION_DECLARATION,
-            GENERATOR_FUNCTION_DECLARATION,
-            METHOD_DEFINITION,
-            ARROW_FUNCTION,
-            "function_expression",
-            "generator_function",
-        ],
+        callable_kinds: JS_TS_CALLABLE_KINDS,
         type_kinds: &[
             "class_declaration",
             "abstract_class_declaration",
@@ -513,16 +518,8 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: Some("template_string"),
         interpolation_child_kinds: &["template_substitution"],
         extract_callable_fn: ast::extract_js_ts_callable,
-        parameter_extractor: ParameterExtractor::JsTs(&[
-            "required_parameter",
-            "optional_parameter",
-            "assignment_pattern",
-            "rest_pattern",
-            "object_pattern",
-            "array_pattern",
-        ]),
-        custom_import_counter: Some(ast::count_js_ts_imports),
-        public_item_strategy: PublicItemStrategy::Custom(public_items::count_js_ts_public_items),
+        extract_parameters_fn: ast::js_ts_parameter_names,
+        custom_import_counter: Some(count_js_ts_imports),
     },
     // 2: Python
     LanguageSpec {
@@ -539,17 +536,8 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: None,
         interpolation_child_kinds: &["interpolation"],
         extract_callable_fn: ast::extract_declared_callable,
-        parameter_extractor: ParameterExtractor::Python(&[
-            "default_parameter",
-            "typed_parameter",
-            "typed_default_parameter",
-            "list_splat",
-            "list_splat_pattern",
-            "dictionary_splat",
-            "dictionary_splat_pattern",
-        ]),
+        extract_parameters_fn: ast::python_parameter_names,
         custom_import_counter: None,
-        public_item_strategy: PublicItemStrategy::Custom(public_items::count_python_public_items),
     },
     // 3: Go
     LanguageSpec {
@@ -566,9 +554,8 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: None,
         interpolation_child_kinds: &[],
         extract_callable_fn: ast::extract_declared_callable,
-        parameter_extractor: ParameterExtractor::Go,
-        custom_import_counter: Some(ast::count_go_imports),
-        public_item_strategy: PublicItemStrategy::Custom(public_items::count_go_public_items),
+        extract_parameters_fn: ast::go_parameter_names,
+        custom_import_counter: Some(count_go_imports),
     },
     // 4: Java
     LanguageSpec {
@@ -601,12 +588,8 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: None,
         interpolation_child_kinds: &[],
         extract_callable_fn: ast::extract_declared_callable,
-        parameter_extractor: ParameterExtractor::FieldNamed(&[
-            "formal_parameter",
-            "spread_parameter",
-        ]),
+        extract_parameters_fn: ast::java_parameter_names,
         custom_import_counter: None,
-        public_item_strategy: PublicItemStrategy::Java,
     },
     // 5: CSharp
     LanguageSpec {
@@ -626,7 +609,7 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
             "enum_declaration",
         ],
         type_alt_name_field: None,
-        symbol_container_kinds: &["namespace_declaration", "file_scoped_namespace_declaration"],
+        symbol_container_kinds: CSHARP_NAMESPACE_KINDS,
         type_member_kinds: &[
             METHOD_DECLARATION,
             "constructor_declaration",
@@ -645,9 +628,8 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: None,
         interpolation_child_kinds: &["interpolation"],
         extract_callable_fn: ast::extract_declared_callable,
-        parameter_extractor: ParameterExtractor::FieldNamed(&["parameter"]),
-        custom_import_counter: Some(ast::count_csharp_imports),
-        public_item_strategy: PublicItemStrategy::Custom(public_items::count_csharp_public_items),
+        extract_parameters_fn: ast::csharp_parameter_names,
+        custom_import_counter: Some(count_csharp_imports),
     },
     // 6: Lean
     LanguageSpec {
@@ -671,9 +653,8 @@ pub(crate) const FAMILY_SPECS: [LanguageSpec; 7] = [
         interpolated_string_kind: Some("interpolated_str"),
         interpolation_child_kinds: &["interpolation"],
         extract_callable_fn: ast::extract_lean_callable,
-        parameter_extractor: ParameterExtractor::Lean,
+        extract_parameters_fn: ast::lean_parameter_names,
         custom_import_counter: None,
-        public_item_strategy: PublicItemStrategy::Lean,
     },
 ];
 

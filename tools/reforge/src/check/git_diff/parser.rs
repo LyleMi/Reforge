@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::paths::{normalize_rel_path, strip_scan_prefix, unquote_git_path};
+use super::paths::{normalize_rel_path, strip_scan_prefix};
 use super::{ChangedFile, LineRange, RemovedLine};
 
 pub(super) struct ParsedUnifiedDiff {
@@ -299,6 +299,62 @@ impl DiffParseState {
     }
 }
 
+fn unquote_git_path(raw: &str) -> String {
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .map(str::as_bytes)
+    else {
+        return raw.to_string();
+    };
+    let (mut out, mut idx) = (Vec::with_capacity(inner.len()), 0);
+    while idx < inner.len() {
+        if inner[idx] != b'\\' {
+            out.push(inner[idx]);
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if idx >= inner.len() {
+            out.push(b'\\');
+            break;
+        }
+        if idx + 2 < inner.len()
+            && inner[idx..idx + 3]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            out.push(
+                ((inner[idx] - b'0') << 6)
+                    | ((inner[idx + 1] - b'0') << 3)
+                    | (inner[idx + 2] - b'0'),
+            );
+            idx += 3;
+            continue;
+        }
+        let escaped = match inner[idx] {
+            b'a' => Some(0x07),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0C),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            b'v' => Some(0x0B),
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            _ => None,
+        };
+        if let Some(byte) = escaped {
+            out.push(byte);
+        } else {
+            out.extend_from_slice(&[b'\\', inner[idx]]);
+        }
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn find_closing_quote(bytes: &[u8]) -> Option<usize> {
     let mut idx = 1;
     while idx < bytes.len() {
@@ -583,5 +639,11 @@ index 1111111..2222222 160000
             !parsed.files.contains_key("src/pure_link.rs")
                 && !parsed.files.contains_key("vendor/sub")
         );
+        assert_eq!(unquote_git_path(r#""caf\303\251.py""#), "café.py");
+        assert_eq!(
+            unquote_git_path(r#""b/dir\tname/\"quoted\"\\file.rs""#),
+            "b/dir\tname/\"quoted\"\\file.rs"
+        );
+        assert_eq!(unquote_git_path("src/trail .py\r"), "src/trail .py");
     }
 }

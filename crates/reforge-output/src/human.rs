@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
 use std::io::Write;
 
 use anyhow::Result;
-use reforge_schema::{BaselineEntry, BaselineState, Measurement, Report, ThresholdComparison};
+use reforge_schema::{
+    BaselineEntry, BaselineState, Measurement, Report, ThresholdComparison, normalize_zero,
+};
 
 use crate::sorted_evidence;
 
@@ -26,11 +27,7 @@ pub(super) fn write_human(mut writer: impl Write, report: &Report) -> Result<()>
     let mut issues = report.issues.iter().collect::<Vec<_>>();
     issues.sort_by_cached_key(|issue| issue_sort_key(report, issue));
     for issue in issues {
-        let baseline = report
-            .baseline_comparison
-            .as_ref()
-            .and_then(|comparison| comparison.issues.get(&issue.id));
-        write_human_issue(&mut writer, issue, baseline)?;
+        write_human_issue(&mut writer, issue, report.baseline_entry(&issue.id))?;
     }
     write_human_baseline_summary(&mut writer, report)?;
     write_human_suppressions(&mut writer, report)?;
@@ -50,9 +47,7 @@ fn issue_sort_key<'a>(
         reforge_schema::IssueKind::Advisory => 1,
     };
     let baseline = report
-        .baseline_comparison
-        .as_ref()
-        .and_then(|comparison| comparison.issues.get(&issue.id))
+        .baseline_entry(&issue.id)
         .map(|entry| match entry.state {
             BaselineState::New => 0,
             BaselineState::Updated => 1,
@@ -119,21 +114,7 @@ fn format_baseline_entry(entry: &BaselineEntry) -> String {
 }
 
 fn write_human_baseline_summary(writer: &mut impl Write, report: &Report) -> Result<()> {
-    let Some(comparison) = &report.baseline_comparison else {
-        return Ok(());
-    };
-    let present: BTreeSet<&str> = report.issues.iter().map(|i| i.id.as_str()).collect();
-    let (mut absent, mut missing_unknown) = (Vec::new(), Vec::new());
-    for (id, entry) in &comparison.issues {
-        if present.contains(id.as_str()) {
-            continue;
-        }
-        match entry.state {
-            BaselineState::Absent => absent.push(id.as_str()),
-            BaselineState::Unknown => missing_unknown.push((id.as_str(), entry)),
-            _ => {}
-        }
-    }
+    let (absent, missing_unknown) = report.non_present_baseline_entries();
     if absent.is_empty() && missing_unknown.is_empty() {
         return Ok(());
     }
@@ -155,27 +136,16 @@ fn write_human_baseline_summary(writer: &mut impl Write, report: &Report) -> Res
 }
 
 fn write_human_suppressions(writer: &mut impl Write, report: &Report) -> Result<()> {
-    if report.suppression.by_rule.is_empty()
-        && report.suppression.unused_config_suppressions.is_empty()
-    {
+    if report.suppression.is_empty() {
         return Ok(());
     }
     writeln!(writer, "\nSuppressions:")?;
     for (rule, count) in &report.suppression.by_rule {
         writeln!(writer, "  {rule}: {count}")?;
     }
-    if !report.suppression.unused_config_suppressions.is_empty() {
-        writeln!(
-            writer,
-            "  unused config suppressions ({}):",
-            report.suppression.unused_config_suppressions.len()
-        )?;
-        let mut unused = report
-            .suppression
-            .unused_config_suppressions
-            .iter()
-            .collect::<Vec<_>>();
-        unused.sort();
+    let unused = report.suppression.sorted_unused_config_suppressions();
+    if !unused.is_empty() {
+        writeln!(writer, "  unused config suppressions ({}):", unused.len())?;
         for entry in unused {
             writeln!(writer, "    - {entry}")?;
         }
@@ -204,7 +174,7 @@ fn format_measurement(measurement: &Measurement) -> String {
 }
 
 fn format_number(value: f64) -> String {
-    let normalized = if value == 0.0 { 0.0 } else { value };
+    let normalized = normalize_zero(value);
     if normalized.fract() == 0.0 && normalized.abs() < 1e15 {
         format!("{normalized:.0}")
     } else {
@@ -248,7 +218,7 @@ fn write_human_rules(
 ) -> Result<()> {
     let mut disabled = 0;
     for (rule, execution) in &coverage.rules {
-        if execution.enabled_source == reforge_schema::RuleActivation::Disabled {
+        if !execution.is_active() {
             disabled += 1;
         } else {
             write_human_rule(writer, rule, execution)?;
@@ -274,7 +244,7 @@ fn write_human_rule(
         execution.maturity, execution.enabled_source, execution.status
     )?;
     let mut observations = execution.observations.iter().collect::<Vec<_>>();
-    observations.sort_by_key(|obs| (obs.name.as_str(), obs.count, obs.unit.as_str()));
+    observations.sort();
     for observation in observations {
         writeln!(
             writer,
@@ -291,7 +261,7 @@ fn write_human_limitations(
     limitations: &[reforge_schema::CoverageLimitation],
 ) -> Result<()> {
     let mut ordered = limitations.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|lim| (lim.code.as_str(), lim.count, lim.message.as_str()));
+    ordered.sort();
     for limitation in ordered {
         writeln!(
             writer,

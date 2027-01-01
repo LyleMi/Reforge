@@ -1,8 +1,55 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use anyhow::Result;
+use globset::GlobSet;
+
+use crate::execution::ScopeConfig;
+
+use super::DEFAULT_EXCLUDED_DIRS;
+
+pub(crate) fn is_excluded_path_segment(name: &str, is_dir: bool, filters: &ScopeConfig) -> bool {
+    (!filters.include_hidden && name.starts_with('.') && name != "." && name != "..")
+        || (!filters.include_generated && is_dir && DEFAULT_EXCLUDED_DIRS.contains(&name))
+}
+
+pub(crate) fn has_excluded_relative_segment(rel: &str, filters: &ScopeConfig) -> bool {
+    if filters.include_hidden && filters.include_generated {
+        return false;
+    }
+    let normalized = reforge_schema::normalize_slashes(rel);
+    let mut segments = normalized
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .peekable();
+    while let Some(seg) = segments.next() {
+        let is_dir_segment = segments.peek().is_some();
+        if is_excluded_path_segment(seg, is_dir_segment, filters) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn ignored_relative_paths(
+    patterns: &[String],
+    paths: &[String],
+) -> Result<BTreeSet<String>> {
+    if patterns.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ignores = IgnorePaths::new(patterns)?;
+    let root = Path::new("");
+    Ok(paths
+        .iter()
+        .filter(|path| {
+            let normalized = crate::pathing::normalize_control_path(path);
+            ignores.matches(Path::new(&normalized), root)
+        })
+        .cloned()
+        .collect())
+}
 
 /// Compiled once per traversal and cheaply cloneable via `Arc`.
 /// Matching a directory prunes its entire subtree.
@@ -11,38 +58,16 @@ pub(crate) struct IgnorePaths(Arc<GlobSet>);
 
 impl IgnorePaths {
     pub(crate) fn new(patterns: &[String]) -> Result<Self> {
-        let mut builder = GlobSetBuilder::new();
-        for (index, original) in patterns.iter().enumerate() {
-            let normalized = crate::pathing::normalize_glob_pattern(original);
-            let pattern = normalized.as_str();
-            // Preserve the previous behavior for empty exclusions.
-            if pattern.is_empty() {
-                continue;
-            }
-            // `cases/**` also matches `cases` so the walker need not enumerate
-            // a potentially huge directory just to reject all of its children.
-            for candidate in std::iter::once(pattern).chain(pattern.strip_suffix("/**")) {
-                let glob = GlobBuilder::new(candidate)
-                    .literal_separator(true)
-                    .backslash_escape(false)
-                    .build()
-                    .with_context(|| {
-                        format!("scope.ignore-paths[{index}] contains invalid glob {original:?}")
-                    })?;
-                builder.add(glob);
-            }
-        }
-        Ok(Self(Arc::new(
-            builder.build().context("failed to compile ignore paths")?,
-        )))
+        Ok(Self(Arc::new(crate::pathing::compile_ignore_glob_set(
+            patterns,
+        )?)))
     }
 
     pub(crate) fn matches(&self, path: &Path, root: &Path) -> bool {
         if self.0.is_empty() {
             return false;
         }
-        let stripped = crate::pathing::strip_root_prefix(path, root);
-        let relative = stripped.as_deref().unwrap_or(path);
+        let relative = crate::pathing::relative_or_original(path, root);
         // Checking ancestors preserves literal directory-prefix exclusions and
         // makes direct file scans obey the same semantics as directory traversal.
         relative
@@ -119,7 +144,7 @@ mod tests {
         std::fs::create_dir_all(root.join("cases/deep")).unwrap();
         std::fs::write(root.join("cases/deep/broken.py"), [0xff]).unwrap();
         std::fs::write(root.join("main.py"), "pass\n").unwrap();
-        let mut args = crate::execution::EffectiveConfig::defaults_for_path(root.clone());
+        let mut args = crate::execution::EffectiveConfig::default();
         args.filters.ignore_paths = vec!["cases/**".into()];
         let empty_overrides = super::super::SourceOverrides::default();
         let plan = super::super::collect_source_scan_plan(&root, &args, &empty_overrides).unwrap();

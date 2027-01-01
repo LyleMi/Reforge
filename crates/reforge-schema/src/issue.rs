@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fingerprint::normalize_zero;
+use crate::path::canonical_path_cow;
 use crate::{canonical_path, content_fingerprint, evidence_id, issue_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -31,7 +33,7 @@ impl EntityRef {
     pub(crate) fn identity(&self) -> String {
         let mut out = String::new();
         encode_identity_part(&mut out, &self.key);
-        encode_identity_part(&mut out, &canonical_path(&self.path));
+        encode_identity_part(&mut out, &canonical_path_cow(&self.path));
         encode_identity_part(
             &mut out,
             self.symbol
@@ -51,10 +53,6 @@ fn canonicalize_path_and_symbol(path: &mut String, symbol: &mut Option<String>) 
     {
         *symbol = None;
     }
-}
-
-pub(crate) fn normalize_zero(value: f64) -> f64 {
-    if value == 0.0 { 0.0 } else { value }
 }
 
 fn encode_identity_part(out: &mut String, part: &str) {
@@ -111,14 +109,26 @@ impl Subject {
         }
     }
 
+    pub fn entities(&self) -> &[EntityRef] {
+        match self {
+            Self::Repository => &[],
+            Self::Directory { entity } | Self::File { entity } | Self::Symbol { entity } => {
+                std::slice::from_ref(entity)
+            }
+            Self::Group { members } => members,
+        }
+    }
+
     pub fn display_name(&self) -> String {
         match self {
             Self::Repository => "repository".into(),
-            Self::Directory { entity } | Self::File { entity } => canonical_path(&entity.path),
+            Self::Directory { entity } | Self::File { entity } => {
+                canonical_path_cow(&entity.path).into_owned()
+            }
             Self::Symbol { entity } => format!(
                 "{} in {}",
                 entity.symbol.as_deref().unwrap_or(&entity.key),
-                canonical_path(&entity.path)
+                canonical_path_cow(&entity.path)
             ),
             Self::Group { members } => {
                 let count = members.len();

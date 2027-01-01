@@ -30,12 +30,31 @@ impl std::fmt::Display for BaselineState {
     }
 }
 
+pub(crate) const POLICY_ISSUE_REASON_PREFIX: &str = "policy_issue:";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaselineEntry {
     pub state: BaselineState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl BaselineEntry {
+    pub fn unknown_reason(&self) -> &str {
+        self.reason
+            .as_deref()
+            .filter(|reason| !reason.trim().is_empty())
+            .unwrap_or("baseline_state_unknown")
+    }
+
+    pub fn is_policy_unknown(&self) -> bool {
+        self.state == BaselineState::Unknown
+            && self
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(POLICY_ISSUE_REASON_PREFIX))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -5,17 +5,12 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::Value;
 
-use super::{check, validate_discovered_config, write_stdout_bytes};
+use super::check;
+use crate::configuration::validate_discovered_config;
+use crate::fs_util::{resolve_best_effort, strip_utf8_bom, write_stdout_bytes};
 
 const SKIP_ENV_VAR: &str = "REFORGE_STOP_HOOK_SKIP";
 const MAX_REASON_LINES: usize = 25;
-const TRUNCATION_NOTICE: &str = "... (truncated; run `reforge check` for full output)";
-const FOOTER_NOTICE_PREFIXES: &[&str] = &[
-    "Notice: ",
-    "Coverage notice:",
-    "Suppressions active:",
-    "Stale suppressions (",
-];
 
 #[derive(Debug, Args)]
 pub(super) struct HookCommand {
@@ -99,14 +94,18 @@ fn check_stop_target(target: &Path) -> Option<String> {
     }
     match check::run_for_hook(target) {
         Ok(output) if output.is_clean() => None,
-        Ok(output) => Some(format!(
-            "Reforge diff check failed. Address the structural or anti-gaming findings below before finishing (do not add bare waivers, weaken reforge.toml, or weaken tests):\n{}",
-            truncate_lines(&check::render_human(&output), MAX_REASON_LINES)
-        )),
+        Ok(output) => Some(format_check_block_reason(&output)),
         Err(err) => Some(format!(
             "Reforge diff check failed to run (fail-closed). Fix the configuration or repository error below before finishing:\n{err:#}"
         )),
     }
+}
+
+fn format_check_block_reason(output: &check::CheckOutput) -> String {
+    format!(
+        "Reforge diff check failed. Address the structural or anti-gaming findings below before finishing (do not add bare waivers, weaken reforge.toml, or weaken tests):\n{}",
+        check::render_human_bounded(output, MAX_REASON_LINES)
+    )
 }
 
 enum HookDecision {
@@ -120,10 +119,7 @@ fn resolve_hook_target(
     explicit_path: Option<&Path>,
     raw_stdin: &str,
 ) -> HookDecision {
-    let trimmed = raw_stdin
-        .strip_prefix('\u{feff}')
-        .unwrap_or(raw_stdin)
-        .trim();
+    let trimmed = strip_utf8_bom(raw_stdin).trim();
     let parsed = if trimmed.is_empty() {
         None
     } else if let Some(obj) = serde_json::from_str::<Value>(trimmed)
@@ -202,9 +198,7 @@ fn resolve_agy_target(parsed: Option<&serde_json::Map<String, Value>>) -> HookDe
     let mut seen = std::collections::BTreeSet::new();
     for dir in &existing_dirs {
         match check::try_resolve_git_root(dir) {
-            Ok(Some(_)) if seen.insert(check::resolve_best_effort(dir)) => {
-                git_dirs.push(dir.clone())
-            }
+            Ok(Some(_)) if seen.insert(resolve_best_effort(dir)) => git_dirs.push(dir.clone()),
             Ok(_) => {}
             Err(err) => {
                 return HookDecision::FailClosed(format!(
@@ -261,46 +255,6 @@ fn emit_block(agent: HookAgent, reason: &str) -> Result<()> {
     write_stdout_bytes(line.as_bytes())
 }
 
-fn truncate_lines(text: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max_lines {
-        return text.to_string();
-    }
-    if max_lines == 0 {
-        return String::new();
-    }
-    let mut out = Vec::with_capacity(max_lines);
-    let footer_idx = lines
-        .iter()
-        .position(|line| FOOTER_NOTICE_PREFIXES.iter().any(|p| line.starts_with(p)))
-        .filter(|&idx| idx > 0 && max_lines >= 4);
-    if let Some(idx) = footer_idx {
-        let footer = &lines[idx..];
-        let head = max_lines
-            .saturating_sub(footer.len() + 2)
-            .max(5.min(idx).min(max_lines / 2).max(1))
-            .min(idx);
-        out.extend_from_slice(&lines[..head]);
-        out.push(TRUNCATION_NOTICE);
-        if head + 2 + footer.len() <= max_lines {
-            out.push("");
-            out.extend_from_slice(footer);
-        } else {
-            let rem = max_lines - out.len();
-            if footer.len() <= rem {
-                out.extend_from_slice(footer);
-            } else {
-                out.extend_from_slice(&footer[..rem.saturating_sub(1)]);
-                out.push(TRUNCATION_NOTICE);
-            }
-        }
-    } else {
-        out.extend_from_slice(&lines[..max_lines - 1]);
-        out.push(TRUNCATION_NOTICE);
-    }
-    out.join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,34 +308,8 @@ mod tests {
     }
 
     #[test]
-    fn truncate_lines_preserves_footer_and_respects_bounds() {
-        let mut lines: Vec<String> = (1..=30)
-            .map(|i| format!("{i}. [rule] finding {i}"))
-            .collect();
-        lines.extend([
-            "Coverage notice:".into(),
-            "  - codebase: partial".into(),
-            "Stale suppressions (1 unused):".into(),
-            "  - src/old.rs".into(),
-        ]);
-        let truncated = truncate_lines(&lines.join("\n"), 15);
-        assert!(truncated.lines().count() <= 15);
-        assert!(
-            truncated.contains(TRUNCATION_NOTICE)
-                && truncated.contains("Coverage notice:")
-                && truncated.contains("src/old.rs")
-        );
-
-        lines.extend((1..=25).map(|i| format!("  - stale_{i}.rs")));
-        let long = lines.join("\n");
-        for limit in [0, 1, 3, 4, 12, 25] {
-            assert!(truncate_lines(&long, limit).lines().count() <= limit);
-        }
-    }
-
-    #[test]
     fn resolve_agy_target_checks_all_git_repos_and_fails_closed_on_errors() {
-        let base = crate::check::TestGitRepo::temp_dir("hook-agy");
+        let base = crate::test_support::TestGitRepo::temp_dir("hook-agy");
         let (plain, r1, r2, broken) = (
             base.join("plain"),
             base.join("r1"),
@@ -389,8 +317,8 @@ mod tests {
             base.join("bad"),
         );
         std::fs::create_dir_all(&plain).unwrap();
-        crate::check::TestGitRepo::init_at(&r1);
-        crate::check::TestGitRepo::init_at(&r2);
+        crate::test_support::TestGitRepo::init_at(&r1);
+        crate::test_support::TestGitRepo::init_at(&r2);
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join(".git"), "invalid\n").unwrap();
 
@@ -424,5 +352,41 @@ mod tests {
             HookDecision::FailClosed(_)
         ));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn format_check_block_reason_bounds_lines_and_preserves_footer_notices() {
+        let findings: Vec<check::CheckFinding> = (1..=12)
+            .map(|idx| check::CheckFinding {
+                issue_id: format!("guard:test:{idx}"),
+                evidence_id: None,
+                rule: "reforge.codebase.large_file".into(),
+                family: "reforge.codebase.responsibility_decomposition".into(),
+                title: format!("Finding {idx}"),
+                message: format!("Detail message {idx}"),
+                changed_locations: Vec::new(),
+                reuse_candidates: Vec::new(),
+                action_hint: "Fix it.".into(),
+                guidance: "Fix it.".into(),
+                measurements: Vec::new(),
+            })
+            .collect();
+        let output = check::CheckOutput {
+            status: check::CheckStatus::Fail,
+            scope: "working-tree".into(),
+            changed_files: vec!["src/app.rs".into()],
+            finding_count: findings.len(),
+            skipped_preexisting: 0,
+            config_changes_allowed: true,
+            unknown_baseline: Vec::new(),
+            coverage: std::collections::BTreeMap::new(),
+            provenance: None,
+            suppression: None,
+            findings,
+        };
+        let reason = format_check_block_reason(&output);
+        assert!(reason.contains("... (truncated; run `reforge check` for full output)"));
+        assert!(reason.contains("Notice: --allow-config-changes is active"));
+        assert!(reason.lines().count() <= MAX_REASON_LINES + 1);
     }
 }

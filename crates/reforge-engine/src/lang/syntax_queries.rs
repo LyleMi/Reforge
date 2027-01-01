@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use tree_sitter::{Node, Tree};
 
-use super::ast::is_comment_node_kind;
+use super::ast::{collect_comment_nodes_in, is_comment_node_kind};
 use super::literals::blank_byte_ranges;
 use super::node_kinds::{ATTRIBUTE_ANNOTATION_KINDS, is_char_literal_kind, is_string_literal_kind};
 use super::specs::LanguageSpec;
@@ -89,19 +89,13 @@ fn update_max(slot: &mut Option<usize>, candidate: usize) {
 
 /// Collect all Tree-sitter comment nodes in source order.
 pub(crate) fn collect_comment_nodes(tree: &Tree) -> Vec<Node<'_>> {
-    let mut nodes = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if is_comment_node_kind(node.kind()) {
-            nodes.push(node);
-            continue;
-        }
-        let start = stack.len();
-        let mut cursor = node.walk();
-        stack.extend(node.children(&mut cursor));
-        stack[start..].reverse();
-    }
-    nodes
+    collect_comment_nodes_in(tree.root_node())
+}
+
+fn strip_lean_block_open(text: &str) -> Option<&str> {
+    text.strip_prefix("/--")
+        .or_else(|| text.strip_prefix("/-!"))
+        .or_else(|| text.strip_prefix("/-"))
 }
 
 /// Strip leading/trailing comment delimiters from a raw Tree-sitter comment node text.
@@ -118,12 +112,7 @@ pub(crate) fn comment_body(raw: &str) -> String {
             .collect::<Vec<_>>()
             .join(" ");
     }
-    if let Some(inner) = trimmed
-        .strip_prefix("/--")
-        .or_else(|| trimmed.strip_prefix("/-!"))
-        .or_else(|| trimmed.strip_prefix("/-"))
-        .and_then(|rest| rest.strip_suffix("-/"))
-    {
+    if let Some(inner) = strip_lean_block_open(trimmed).and_then(|rest| rest.strip_suffix("-/")) {
         return inner.trim().to_string();
     }
     for prefix in ["///", "//!", "//", "--", "#"] {
@@ -144,10 +133,7 @@ pub(crate) fn clean_block_comment_line(line: &str, is_c_block: bool) -> String {
             .trim_end();
         without_close.trim_start_matches('*').trim()
     } else {
-        let without_open = trimmed
-            .strip_prefix("/--")
-            .or_else(|| trimmed.strip_prefix("/-!"))
-            .or_else(|| trimmed.strip_prefix("/-"))
+        let without_open = strip_lean_block_open(trimmed)
             .unwrap_or(trimmed)
             .trim_start();
         without_open
@@ -194,40 +180,56 @@ pub(crate) fn strip_comments_in_tree(tree: &Tree, source: &str) -> String {
 
 /// Replace all Tree-sitter comment and string-literal nodes with spaces while
 /// preserving line endings.
-pub(crate) fn strip_comments_and_strings_in_tree(tree: &Tree, source: &str) -> String {
+pub(crate) fn strip_comments_and_strings_in_tree(
+    tree: &Tree,
+    spec: &LanguageSpec,
+    source: &str,
+) -> String {
     let mut ranges = Vec::new();
-    collect_comment_and_string_ranges(tree.root_node(), &mut ranges);
+    collect_comment_and_string_ranges(tree.root_node(), spec, &mut ranges);
     blank_byte_ranges(source, &ranges)
 }
 
-fn collect_comment_and_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>>) {
+fn collect_comment_and_string_ranges(
+    node: Node<'_>,
+    spec: &LanguageSpec,
+    out: &mut Vec<Range<usize>>,
+) {
     let kind = node.kind();
     if is_comment_node_kind(kind) || (node.is_named() && is_char_literal_kind(kind)) {
         out.push(node.byte_range());
         return;
     }
     if node.is_named() && is_string_literal_kind(kind) {
-        collect_interpolated_string_ranges(node, out);
+        if spec.can_contain_interpolation(kind) {
+            collect_interpolated_string_ranges(node, spec, out);
+        } else {
+            out.push(node.byte_range());
+        }
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_comment_and_string_ranges(child, out);
+        collect_comment_and_string_ranges(child, spec, out);
     }
 }
 
 /// Collect blankable ranges inside a string literal in a single post-order pass.
 /// Returns `true` when the subtree contained at least one interpolation node.
-fn collect_interpolated_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>>) -> bool {
+fn collect_interpolated_string_ranges(
+    node: Node<'_>,
+    spec: &LanguageSpec,
+    out: &mut Vec<Range<usize>>,
+) -> bool {
     let saved_len = out.len();
     let mut has_interpolation = false;
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        if super::specs::is_any_interpolation_node_kind(child.kind()) {
+        if spec.is_interpolation_node_kind(child.kind()) {
             has_interpolation = true;
-            collect_comment_and_string_ranges(child, out);
+            collect_comment_and_string_ranges(child, spec, out);
         } else if child.named_child_count() > 0 {
-            has_interpolation |= collect_interpolated_string_ranges(child, out);
+            has_interpolation |= collect_interpolated_string_ranges(child, spec, out);
         } else {
             out.push(child.byte_range());
         }
@@ -242,18 +244,27 @@ fn collect_interpolated_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::LanguageFamily;
 
-    fn parse_and_strip(language: tree_sitter::Language, source: &str) -> String {
+    fn parse_and_strip(
+        language: tree_sitter::Language,
+        family: LanguageFamily,
+        source: &str,
+    ) -> String {
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&language).unwrap();
         let tree = parser.parse(source, None).unwrap();
-        strip_comments_and_strings_in_tree(&tree, source)
+        strip_comments_and_strings_in_tree(&tree, family.spec(), source)
     }
 
     #[test]
     fn preserves_executable_code_inside_interpolated_strings_while_blanking_literal_text() {
         let ts = "const s = `prefix ${test.skip(\"a\", () => {})} suffix`;\nconst plain = `test.skip(\"b\")`;\n";
-        let ts_stripped = parse_and_strip(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts);
+        let ts_stripped = parse_and_strip(
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            LanguageFamily::JavaScriptTypeScript,
+            ts,
+        );
         assert_eq!(ts_stripped.len(), ts.len());
         assert!(ts_stripped.contains("test.skip("), "{ts_stripped}");
         assert!(!ts_stripped.contains("prefix"), "{ts_stripped}");
@@ -267,7 +278,11 @@ mod tests {
         );
 
         let py = "x = f\"prefix {pytest.skip('reason')} suffix\"\ny = f\"pytest.skip('plain')\"\n";
-        let py_stripped = parse_and_strip(tree_sitter_python::LANGUAGE.into(), py);
+        let py_stripped = parse_and_strip(
+            tree_sitter_python::LANGUAGE.into(),
+            LanguageFamily::Python,
+            py,
+        );
         assert_eq!(py_stripped.len(), py.len());
         assert!(py_stripped.contains("pytest.skip("), "{py_stripped}");
         assert!(!py_stripped.contains("prefix"), "{py_stripped}");
@@ -279,7 +294,11 @@ mod tests {
         );
 
         let cs = "class T { string S() => $\"prefix {Run(\"inner\")} suffix\"; }\n";
-        let cs_stripped = parse_and_strip(tree_sitter_c_sharp::LANGUAGE.into(), cs);
+        let cs_stripped = parse_and_strip(
+            tree_sitter_c_sharp::LANGUAGE.into(),
+            LanguageFamily::CSharp,
+            cs,
+        );
         assert_eq!(cs_stripped.len(), cs.len());
         assert!(cs_stripped.contains("Run("), "{cs_stripped}");
         assert!(!cs_stripped.contains("prefix"), "{cs_stripped}");
@@ -288,6 +307,7 @@ mod tests {
         let nested_ts = "const s = `outer ${`inner ${call(\"secret\")}`}`;\n";
         let nested_stripped = parse_and_strip(
             tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            LanguageFamily::JavaScriptTypeScript,
             nested_ts,
         );
         assert_eq!(nested_stripped.len(), nested_ts.len());

@@ -1,34 +1,37 @@
-use std::sync::LazyLock;
+use std::collections::BTreeMap;
 
-use crate::lang::{LanguageCapability, language_names_with};
+use crate::lang::{LanguageCapability, language_has_capability, language_names_with};
 use crate::model::{
-    CoveragePolicyRequirement, IssueFamily, MetricId, ObservationSource, Rule, RuleConfigBinding,
-    RuleLanguageCapability, RuleMaturity, RuleSpec, SubjectKind, ValidationBasis,
+    IssueFamily, MetricId, ObservationSource, Rule, RuleConfigBinding, RuleLanguageCapability,
+    RuleMaturity, SubjectKind,
 };
 
-#[derive(Clone, Copy)]
-pub(super) enum RuleLanguageScope {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleLanguageScope {
     Capability(LanguageCapability),
     LanguageNeutralPaths,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct RuleSpecSeed {
-    pub(super) kind: Rule,
-    pub(super) analysis: &'static str,
-    pub(super) family: IssueFamily,
-    pub(super) subject: SubjectKind,
-    pub(super) observation_source: ObservationSource,
-    pub(super) language_scope: RuleLanguageScope,
-    pub(super) measurements: &'static [MetricId],
-    pub(super) maturity: RuleMaturity,
-    pub(super) description: &'static str,
-    pub(super) coverage_policy: CoveragePolicyRequirement,
-    pub(super) requires_ast: bool,
-    pub(super) config_binding: RuleConfigBinding,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuleSpec {
+    pub(crate) kind: Rule,
+    pub(crate) rule: &'static str,
+    pub(crate) analysis: &'static str,
+    pub(crate) family: IssueFamily,
+    pub(crate) allowed_subjects: &'static [SubjectKind],
+    pub(crate) observation_source: ObservationSource,
+    pub(crate) language_scope: RuleLanguageScope,
+    pub(crate) measurements: &'static [MetricId],
+    pub(crate) description: &'static str,
+    pub(crate) maturity: RuleMaturity,
+    pub(crate) default_enabled: bool,
+    pub(crate) semantic_version: &'static str,
+    pub(crate) validation_basis: &'static str,
+    pub(crate) requires_ast: bool,
+    pub(crate) config_binding: RuleConfigBinding,
 }
 
-impl RuleSpecSeed {
+impl RuleSpec {
     pub(super) const fn with_config(mut self, binding: RuleConfigBinding) -> Self {
         self.config_binding = binding;
         self
@@ -39,99 +42,68 @@ impl RuleSpecSeed {
         self
     }
 
-    pub(super) const fn with_coverage_policy(mut self, policy: CoveragePolicyRequirement) -> Self {
-        self.coverage_policy = policy;
-        self
+    pub(crate) const fn is_language_neutral(&self) -> bool {
+        matches!(self.language_scope, RuleLanguageScope::LanguageNeutralPaths)
+    }
+
+    pub(crate) fn supports_language(&self, language: &str) -> bool {
+        match self.language_scope {
+            RuleLanguageScope::LanguageNeutralPaths => true,
+            RuleLanguageScope::Capability(cap) => language_has_capability(language, cap),
+        }
+    }
+
+    pub(crate) fn language_capabilities(&self) -> BTreeMap<String, RuleLanguageCapability> {
+        let capability = observation_capability(self.observation_source, self.requires_ast);
+        let languages: Vec<&'static str> = match self.language_scope {
+            RuleLanguageScope::Capability(cap) => language_names_with(cap),
+            RuleLanguageScope::LanguageNeutralPaths => vec!["language_neutral_paths"],
+        };
+        languages
+            .into_iter()
+            .map(|value| {
+                (
+                    value.into(),
+                    RuleLanguageCapability {
+                        maturity: self.maturity,
+                        capabilities: vec![capability.into()],
+                    },
+                )
+            })
+            .collect()
     }
 }
 
 mod specs;
-use specs::RULE_SPEC_SEEDS;
+use specs::RULE_SPECS;
 
-static RULE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(|| {
-    assert_eq!(
-        RULE_SPEC_SEEDS.len(),
-        Rule::ALL.len(),
-        "every executable rule must have one RuleSpec"
-    );
-    RULE_SPEC_SEEDS
-        .iter()
-        .copied()
-        .map(|seed| RuleSpec {
-            kind: seed.kind,
-            rule: format!("reforge.{}.{}", seed.analysis, seed.kind.as_str()),
-            analysis: seed.analysis.into(),
-            family: seed.family,
-            allowed_subjects: allowed_subjects(seed),
-            observation_source: seed.observation_source,
-            language_capabilities: seed_languages(seed.language_scope)
-                .into_iter()
-                .map(|value| {
-                    (
-                        value.into(),
-                        RuleLanguageCapability {
-                            maturity: seed.maturity,
-                            capabilities: vec![
-                                observation_capability(seed.observation_source, seed.requires_ast)
-                                    .into(),
-                            ],
-                        },
-                    )
-                })
-                .collect(),
-            measurements: seed.measurements.to_vec(),
-            description: seed.description.into(),
-            maturity: seed.maturity,
-            default_enabled: false,
-            semantic_version: "1.0.0".into(),
-            validation_basis: ValidationBasis::Fixture,
-            coverage_policy: seed.coverage_policy,
-            requires_ast: seed.requires_ast,
-            config_binding: seed.config_binding,
-        })
-        .collect()
-});
-
-fn seed_languages(scope: RuleLanguageScope) -> Vec<&'static str> {
-    match scope {
-        RuleLanguageScope::Capability(cap) => language_names_with(cap),
-        RuleLanguageScope::LanguageNeutralPaths => vec!["language_neutral_paths"],
+const _: () = {
+    assert!(RULE_SPECS.len() == Rule::ALL.len());
+    let mut i = 0;
+    while i < RULE_SPECS.len() {
+        assert!(RULE_SPECS[i].kind as usize == i);
+        i += 1;
     }
-}
-
-fn allowed_subjects(seed: RuleSpecSeed) -> Vec<SubjectKind> {
-    if seed.kind == Rule::ArtificialFragmentation {
-        return vec![SubjectKind::Symbol, SubjectKind::Group];
-    }
-    match seed.subject {
-        SubjectKind::Directory => vec![SubjectKind::Repository, SubjectKind::Directory],
-        _ => vec![seed.subject],
-    }
-}
+};
 
 pub(crate) fn rule_registry() -> &'static [RuleSpec] {
-    &RULE_SPECS
+    RULE_SPECS
 }
 
 pub(crate) fn rule_spec(rule: Rule) -> &'static RuleSpec {
-    rule_registry()
-        .iter()
-        .find(|entry| entry.kind == rule)
-        .expect("every executable rule must have one RuleSpec")
+    &RULE_SPECS[rule as usize]
 }
 
 pub(crate) fn analysis_name(rule: Rule) -> &'static str {
-    rule_spec(rule).analysis.as_str()
+    rule_spec(rule).analysis
 }
 
 pub(crate) fn input_metrics(rule: Rule) -> &'static [MetricId] {
-    &rule_spec(rule).measurements
+    rule_spec(rule).measurements
 }
 
 fn observation_capability(source: ObservationSource, requires_ast: bool) -> &'static str {
     match source {
-        ObservationSource::Repositories => "repository_inventory",
-        ObservationSource::Directories => "directory_inventory",
         ObservationSource::Files if requires_ast => "syntax_ast",
         ObservationSource::Files => "file_inventory",
         ObservationSource::Functions => "syntax_symbols",
@@ -141,7 +113,6 @@ fn observation_capability(source: ObservationSource, requires_ast: bool) -> &'st
 }
 
 struct IssueFamilyMeta {
-    family: IssueFamily,
     id: &'static str,
     title: &'static str,
     guidance: &'static str,
@@ -149,31 +120,26 @@ struct IssueFamilyMeta {
 
 const ISSUE_FAMILY_SPECS: &[IssueFamilyMeta] = &[
     IssueFamilyMeta {
-        family: IssueFamily::FunctionReadability,
         id: "function_readability",
         title: "Function readability",
         guidance: "Reduce the function to a clear sequence of named responsibilities.",
     },
     IssueFamilyMeta {
-        family: IssueFamily::ImplementationDuplication,
         id: "implementation_duplication",
         title: "Implementation duplication",
         guidance: "Consolidate shared behavior or make intentionally separate variants explicit.",
     },
     IssueFamilyMeta {
-        family: IssueFamily::DependencyTopology,
         id: "dependency_topology",
         title: "Dependency topology",
         guidance: "Reshape dependencies around stable, acyclic ownership boundaries.",
     },
     IssueFamilyMeta {
-        family: IssueFamily::BoundaryIntegrity,
         id: "boundary_integrity",
         title: "Boundary integrity",
         guidance: "Route access and value flow through the declared boundary.",
     },
     IssueFamilyMeta {
-        family: IssueFamily::ResponsibilityDecomposition,
         id: "responsibility_decomposition",
         title: "Responsibility decomposition",
         guidance: "Split the subject around cohesive responsibilities.",
@@ -182,10 +148,7 @@ const ISSUE_FAMILY_SPECS: &[IssueFamilyMeta] = &[
 
 impl IssueFamily {
     fn metadata(self) -> &'static IssueFamilyMeta {
-        ISSUE_FAMILY_SPECS
-            .iter()
-            .find(|meta| meta.family == self)
-            .expect("every IssueFamily must have a metadata entry")
+        &ISSUE_FAMILY_SPECS[self as usize]
     }
 
     pub(crate) fn id(self) -> &'static str {

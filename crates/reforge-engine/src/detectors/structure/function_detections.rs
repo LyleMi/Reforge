@@ -1,13 +1,15 @@
 use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::execution::ThresholdSettings;
 use crate::index::SourceFile;
-use crate::model::{DetectedEvidence, DetectedMeasurement, DetectedSubject, MetricId, Rule};
-
-use super::{FunctionMetric, StructureOptions, TypeMetric};
+use crate::model::{
+    DetectedEvidence, DetectedMeasurement, DetectedSubject, FunctionRawMetric, MetricId, Rule,
+    TypeRawMetric,
+};
 
 pub(super) fn scan_function_metrics<'a>(
     file: &SourceFile,
-    functions: impl Iterator<Item = &'a FunctionMetric>,
-    options: &StructureOptions,
+    functions: impl Iterator<Item = &'a FunctionRawMetric>,
+    thresholds: &ThresholdSettings,
     wanted: &impl Fn(Rule) -> bool,
     detections: &mut Vec<DetectedEvidence>,
 ) {
@@ -18,7 +20,7 @@ pub(super) fn scan_function_metrics<'a>(
         return;
     }
 
-    let mut emit = |function: &FunctionMetric,
+    let mut emit = |function: &FunctionRawMetric,
                     rule: Rule,
                     message: String,
                     measurement: DetectedMeasurement| {
@@ -37,23 +39,23 @@ pub(super) fn scan_function_metrics<'a>(
     };
 
     for function in functions {
-        if want_long && function.lines > options.max_function_lines {
+        if want_long && function.loc > thresholds.max_function_lines {
             emit(
                 function,
                 Rule::LongFunction,
                 format!(
                     "function `{}` spans {} lines; consider extracting smaller steps",
-                    function.name, function.lines
+                    function.name, function.loc
                 ),
                 DetectedMeasurement::threshold(
                     MetricId::FunctionLoc,
-                    function.lines,
-                    options.max_function_lines,
+                    function.loc,
+                    thresholds.max_function_lines,
                     "lines",
                 ),
             );
         }
-        if want_complex && function.complexity > options.max_function_complexity {
+        if want_complex && function.complexity > thresholds.max_function_complexity {
             emit(
                 function,
                 Rule::ComplexFunction,
@@ -64,12 +66,12 @@ pub(super) fn scan_function_metrics<'a>(
                 DetectedMeasurement::threshold(
                     MetricId::FunctionComplexity,
                     function.complexity,
-                    options.max_function_complexity,
+                    thresholds.max_function_complexity,
                     "complexity",
                 ),
             );
         }
-        if want_nesting && function.nesting_depth > options.max_nesting_depth {
+        if want_nesting && function.nesting_depth > thresholds.max_nesting_depth {
             emit(
                 function,
                 Rule::DeepNesting,
@@ -80,7 +82,7 @@ pub(super) fn scan_function_metrics<'a>(
                 DetectedMeasurement::threshold(
                     MetricId::FunctionNestingDepth,
                     function.nesting_depth,
-                    options.max_nesting_depth,
+                    thresholds.max_nesting_depth,
                     "levels",
                 ),
             );
@@ -90,13 +92,13 @@ pub(super) fn scan_function_metrics<'a>(
 
 pub(super) fn scan_type_metrics<'a>(
     file: &SourceFile,
-    types: impl Iterator<Item = &'a TypeMetric>,
-    options: &StructureOptions,
+    types: impl Iterator<Item = &'a TypeRawMetric>,
+    thresholds: &ThresholdSettings,
     detections: &mut Vec<DetectedEvidence>,
 ) {
     for type_metric in types {
-        if type_metric.lines > options.max_type_lines
-            || type_metric.members > options.max_type_members
+        if type_metric.loc > thresholds.max_type_lines
+            || type_metric.member_count > thresholds.max_type_members
         {
             detections.push(DetectedEvidence::from(DetectedEvidenceInput::with_subject(
                 Rule::LargeType,
@@ -105,19 +107,19 @@ pub(super) fn scan_type_metrics<'a>(
                 Some(type_metric.line),
                 format!(
                     "type `{}` spans {} lines and has {} members; consider splitting responsibilities",
-                    type_metric.name, type_metric.lines, type_metric.members
+                    type_metric.name, type_metric.loc, type_metric.member_count
                 ),
                 vec![
                     DetectedMeasurement::threshold(
                         MetricId::TypeLoc,
-                        type_metric.lines,
-                        options.max_type_lines,
+                        type_metric.loc,
+                        thresholds.max_type_lines,
                         "lines",
                     ),
                     DetectedMeasurement::threshold(
                         MetricId::TypeMemberCount,
-                        type_metric.members,
-                        options.max_type_members,
+                        type_metric.member_count,
+                        thresholds.max_type_members,
                         "members",
                     ),
                 ],

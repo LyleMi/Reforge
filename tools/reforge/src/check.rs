@@ -1,38 +1,32 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
-use clap::{Args, ValueEnum};
+use clap::Args;
 use reforge_engine::api::{self, AnalyzeOptions, Config};
 use reforge_schema::Report;
 
-use super::{
-    AnalysisArg, CliError, ScopeArgs, attach_loaded_baseline, dir_of_path, load_config_text,
-    resolve_check_config, write_text_output,
-};
+use crate::configuration::{load_config_text, resolve_check_config};
+use crate::fs_util::{ancestor_config_candidates, write_text_output};
 
-mod diff_lines;
+use super::{AnalysisArg, CliError, ScopeArgs, TextFormatArg, attach_loaded_baseline};
+
+mod context;
 mod filter;
 mod git_diff;
 mod guards;
 mod hints;
+mod output;
 mod ratchets;
+mod render;
 mod rules;
 
-#[cfg(test)]
-pub(crate) use git_diff::TestGitRepo;
-pub(crate) use git_diff::{git_status_porcelain, resolve_best_effort, try_resolve_git_root};
-pub(crate) use hints::{
+use context::{CheckEvalContext, ParsedSourceCache};
+pub(crate) use git_diff::{git_status_porcelain, try_resolve_git_root};
+pub(crate) use output::{
     CheckCoverageSummary, CheckFinding, CheckOutput, CheckStatus, UnknownBaselineEntry,
-    render_human,
 };
+pub(crate) use render::render_human_bounded;
 pub(crate) use rules::check_local_rule_entries;
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CheckFormat {
-    Human,
-    Json,
-}
 
 #[derive(Debug, Args)]
 pub(super) struct CheckCommand {
@@ -65,12 +59,40 @@ pub(super) struct CheckCommand {
     /// Allow weakening edits to reforge.toml (suppressions, ignore-paths, thresholds, or rules).
     #[arg(long)]
     allow_config_changes: bool,
-    #[arg(long, value_enum, default_value_t = CheckFormat::Human)]
-    output: CheckFormat,
+    #[arg(long, value_enum, default_value_t = TextFormatArg::Human)]
+    output: TextFormatArg,
     #[arg(long)]
     output_file: Option<PathBuf>,
     #[arg(long)]
     reproducible: bool,
+}
+
+impl CheckCommand {
+    fn for_root(path: PathBuf) -> Self {
+        Self {
+            scope: ScopeArgs {
+                path,
+                config: None,
+                include_hidden: false,
+                include_generated: false,
+                no_gitignore: false,
+                exclude_tests: false,
+                ignore_paths: Vec::new(),
+            },
+            diff: None,
+            staged: false,
+            files: Vec::new(),
+            analysis: Vec::new(),
+            overrides: Vec::new(),
+            rules: Vec::new(),
+            baseline: None,
+            advisory: false,
+            allow_config_changes: false,
+            output: TextFormatArg::Human,
+            output_file: None,
+            reproducible: false,
+        }
+    }
 }
 
 pub(super) fn run(command: CheckCommand) -> std::result::Result<(), CliError> {
@@ -80,30 +102,7 @@ pub(super) fn run(command: CheckCommand) -> std::result::Result<(), CliError> {
 
 /// Runs `reforge check` internally for `reforge hook stop` without spawning a subprocess.
 pub(crate) fn run_for_hook(root: &Path) -> Result<CheckOutput> {
-    let command = CheckCommand {
-        scope: ScopeArgs {
-            path: root.to_path_buf(),
-            config: None,
-            include_hidden: false,
-            include_generated: false,
-            no_gitignore: false,
-            exclude_tests: false,
-            ignore_paths: Vec::new(),
-        },
-        diff: None,
-        staged: false,
-        files: Vec::new(),
-        analysis: Vec::new(),
-        overrides: Vec::new(),
-        rules: Vec::new(),
-        baseline: None,
-        advisory: false,
-        allow_config_changes: false,
-        output: CheckFormat::Human,
-        output_file: None,
-        reproducible: false,
-    };
-    execute_check(&command)
+    execute_check(&CheckCommand::for_root(root.to_path_buf()))
 }
 
 fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
@@ -117,7 +116,7 @@ fn execute_check(command: &CheckCommand) -> Result<CheckOutput> {
     let loaded_baseline = command
         .baseline
         .as_deref()
-        .map(reforge_output::load_report)
+        .map(reforge_schema::load_report)
         .transpose()?;
 
     if scope.is_empty() && loaded_baseline.is_none() {
@@ -139,31 +138,22 @@ fn run_empty_scope_check(
     config: &Config,
     scope: git_diff::DiffScope,
 ) -> Result<CheckOutput> {
-    let config_findings = guards::evaluate_config_guard_only(&guards::GuardContext {
-        root: &command.scope.path,
+    let ctx = CheckEvalContext::new(
+        &command.scope.path,
         config_path,
         config,
-        scope: &scope,
-        selected_rules: &command.rules,
-        allow_config_changes: command.allow_config_changes,
-    })?;
-    Ok(CheckOutput {
-        status: if config_findings.is_empty() {
-            CheckStatus::Pass
-        } else {
-            CheckStatus::Fail
-        },
-        scope: scope.source_label,
-        changed_files: Vec::new(),
-        finding_count: config_findings.len(),
-        skipped_preexisting: 0,
-        config_changes_allowed: command.allow_config_changes,
-        unknown_baseline: Vec::new(),
-        coverage: BTreeMap::new(),
-        provenance: None,
-        suppression: None,
-        findings: config_findings,
-    })
+        &scope,
+        &command.rules,
+        command.allow_config_changes,
+    )?;
+    let config_findings = guards::evaluate_config_guard_only(&ctx)?;
+    Ok(CheckOutput::new(
+        scope.source_label,
+        Vec::new(),
+        config_findings,
+        Vec::new(),
+        command.allow_config_changes,
+    ))
 }
 
 fn run_analyzed_check(
@@ -173,44 +163,39 @@ fn run_analyzed_check(
     scope: git_diff::DiffScope,
     loaded_baseline: Option<Report>,
 ) -> Result<CheckOutput> {
+    let ctx = CheckEvalContext::new(
+        &command.scope.path,
+        config_path,
+        &config,
+        &scope,
+        &command.rules,
+        command.allow_config_changes,
+    )?;
     let mut findings = Vec::new();
     let mut skipped_preexisting = 0;
     let mut unknown_baseline = Vec::new();
-    let mut coverage = BTreeMap::new();
-    let mut provenance = None;
-    let mut suppression = None;
 
     let run_engine = !config.effective_enabled_rules().is_empty() || loaded_baseline.is_some();
     let report_and_baseline = if run_engine {
         let mut report = execute_check_analysis(command, config.clone(), &scope)?;
         let baseline = attach_loaded_baseline(&mut report, loaded_baseline)?;
-        let filtered =
-            filter::filter_report(&report, &scope, baseline.as_ref(), &command.scope.path)?;
+        let filtered = filter::filter_report(
+            &report,
+            &scope,
+            baseline.as_ref(),
+            &command.scope.path,
+            ctx.parsed(),
+        )?;
         findings.extend(hints::build_findings(&filtered.matched, &scope));
         skipped_preexisting = filtered.skipped_preexisting;
         unknown_baseline = filtered.unknown_baseline;
-        let (cov, prov, supp) = hints::summarize_report_metadata(&report);
-        coverage = cov;
-        provenance = Some(prov);
-        suppression = Some(supp);
         Some((report, baseline))
     } else {
         None
     };
 
-    findings.extend(ratchets::evaluate_surface_ratchets(
-        &config,
-        &scope,
-        &command.rules,
-    )?);
-    findings.extend(guards::evaluate_diff_guards(&guards::GuardContext {
-        root: &command.scope.path,
-        config_path,
-        config: &config,
-        scope: &scope,
-        selected_rules: &command.rules,
-        allow_config_changes: command.allow_config_changes,
-    })?);
+    findings.extend(ratchets::evaluate_surface_ratchets(&ctx)?);
+    findings.extend(guards::evaluate_diff_guards(&ctx)?);
     if let Some((report, Some(base))) = report_and_baseline.as_ref() {
         findings.extend(guards::evaluate_baseline_guards(
             report,
@@ -219,26 +204,19 @@ fn run_analyzed_check(
         ));
     }
 
-    let finding_count = findings.len();
-    let failed = finding_count > 0 || !unknown_baseline.is_empty();
     let changed_files = scope.changed_paths();
-    Ok(CheckOutput {
-        status: if failed {
-            CheckStatus::Fail
-        } else {
-            CheckStatus::Pass
-        },
-        scope: scope.source_label,
+    let mut output = CheckOutput::new(
+        scope.source_label,
         changed_files,
-        finding_count,
-        skipped_preexisting,
-        config_changes_allowed: command.allow_config_changes,
-        unknown_baseline,
-        coverage,
-        provenance,
-        suppression,
         findings,
-    })
+        unknown_baseline,
+        command.allow_config_changes,
+    );
+    output.skipped_preexisting = skipped_preexisting;
+    if let Some((report, _)) = report_and_baseline.as_ref() {
+        output.attach_report_metadata(report);
+    }
+    Ok(output)
 }
 
 fn finalize_check_output(
@@ -246,10 +224,9 @@ fn finalize_check_output(
     output: &CheckOutput,
 ) -> std::result::Result<(), CliError> {
     emit_output(command, output).map_err(CliError::Runtime)?;
-    let finding_count = output.finding_count;
-    let unknown_count = output.unknown_baseline.len();
-    let failed = finding_count > 0 || unknown_count > 0;
-    if failed && !command.advisory {
+    if !output.is_clean() && !command.advisory {
+        let finding_count = output.finding_count;
+        let unknown_count = output.unknown_baseline.len();
         if unknown_count > 0 {
             return Err(CliError::GateFailure(anyhow!(
                 "check failed with {finding_count} finding(s) and {unknown_count} unknown baseline state(s)"
@@ -281,11 +258,8 @@ fn load_check_config_source(
             return load_config_text(Some(explicit_path), &command.scope.path);
         }
         if let Some(git_root) = scope.diff_source.git_root() {
-            let start_dir = scope.scan_root.clone().unwrap_or_else(|| {
-                let resolved = git_diff::resolve_best_effort(&command.scope.path);
-                dir_of_path(&resolved).to_path_buf()
-            });
-            for candidate in git_diff::ancestor_config_paths(&start_dir, git_root) {
+            let start_dir = scope.effective_root(&command.scope.path);
+            for candidate in ancestor_config_candidates(&start_dir, Some(git_root)) {
                 if let Some(Some(text)) = scope.read_target_config_text(&candidate)? {
                     return Ok((Some(candidate), Some(text)));
                 }
@@ -313,19 +287,20 @@ fn prepare_check_config(
         .apply_to(&mut layered.config, &command.analysis)?;
     let mut config = layered.config;
 
-    if !command.rules.is_empty() {
-        let engine_rules: Vec<String> = command
+    let explicit_engine_rules = (!command.rules.is_empty()).then(|| {
+        command
             .rules
             .iter()
             .filter(|rule| !rules::is_check_local_only_selector(rule))
             .cloned()
-            .collect();
-        config.select_explicit_rules(&engine_rules)?;
-    } else if config_path.is_none() && !layered.rules_overridden {
-        config.enable_default_check_rules();
-    } else if config_path.is_some() && command.baseline.is_none() && !layered.rules_overridden {
-        config.enable_architecture_contract_if_declared();
-    }
+            .collect::<Vec<_>>()
+    });
+    config.apply_check_rule_selection(
+        explicit_engine_rules.as_deref(),
+        config_path.is_some(),
+        command.baseline.is_some(),
+        layered.rules_overridden,
+    )?;
 
     Ok((config_path, config))
 }
@@ -350,202 +325,11 @@ fn execute_check_analysis(
 
 fn emit_output(command: &CheckCommand, output: &CheckOutput) -> Result<()> {
     let rendered = match command.output {
-        CheckFormat::Human => format!("{}\n", hints::render_human(output)),
-        CheckFormat::Json => format!("{}\n", serde_json::to_string_pretty(output)?),
+        TextFormatArg::Human => format!("{}\n", render::render_human(output)),
+        TextFormatArg::Json => format!("{}\n", serde_json::to_string_pretty(output)?),
     };
     write_text_output(command.output_file.as_deref(), &rendered)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-
-    fn base_command(path: PathBuf) -> CheckCommand {
-        CheckCommand {
-            scope: ScopeArgs {
-                path,
-                config: None,
-                include_hidden: false,
-                include_generated: false,
-                no_gitignore: false,
-                exclude_tests: false,
-                ignore_paths: Vec::new(),
-            },
-            diff: None,
-            staged: false,
-            files: Vec::new(),
-            analysis: Vec::new(),
-            overrides: Vec::new(),
-            rules: Vec::new(),
-            baseline: None,
-            advisory: false,
-            allow_config_changes: false,
-            output: CheckFormat::Human,
-            output_file: None,
-            reproducible: false,
-        }
-    }
-
-    #[test]
-    fn prepare_check_config_defaults_overrides_rules_wildcards_and_ignore_paths() {
-        let dir = git_diff::TestGitRepo::temp_dir("check-cfg");
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-
-        // No reforge.toml -> 10 stable default check rules, no profile.
-        let (path, cfg) =
-            prepare_check_config(&base_command(dir.clone()), &git_diff::DiffScope::default())
-                .unwrap();
-        assert!(path.is_none() && cfg.rule_profile().is_none());
-        let enabled = cfg.effective_enabled_rules();
-        assert_eq!(enabled.len(), 10);
-        assert!(
-            enabled.contains(api::ANTI_GAMING_RULE)
-                && !enabled.contains(api::ARCHITECTURE_CONTRACT_RULE)
-        );
-
-        // --set rules.enable with spaces without reforge.toml.
-        let mut cmd = base_command(dir.clone());
-        cmd.overrides
-            .push("rules.enable = [\"reforge.codebase.large_file\"]".into());
-        assert_eq!(
-            prepare_check_config(&cmd, &git_diff::DiffScope::default())
-                .unwrap()
-                .1
-                .effective_enabled_rules(),
-            BTreeSet::from(["reforge.codebase.large_file".to_owned()])
-        );
-
-        // --rule + --set rules.disable + wildcards + check-local rules non-enforceable.
-        let mut cmd = base_command(dir.clone());
-        cmd.rules.push("reforge.codebase.complex_function".into());
-        cmd.overrides
-            .push("rules.disable=[\"reforge.codebase.large_file\"]".into());
-        let (_, cfg) = prepare_check_config(&cmd, &git_diff::DiffScope::default()).unwrap();
-        assert_eq!(
-            cfg.effective_enabled_rules(),
-            BTreeSet::from(["reforge.codebase.complex_function".to_owned()])
-        );
-        assert!(cfg.disabled_rules().contains("reforge.codebase.large_file"));
-
-        let mut all_cmd = base_command(dir.clone());
-        all_cmd.rules.push("reforge.*".into());
-        assert!(
-            !prepare_check_config(&all_cmd, &git_diff::DiffScope::default())
-                .unwrap()
-                .1
-                .effective_enabled_rules()
-                .is_empty()
-        );
-
-        let mut local_cmd = base_command(dir.clone());
-        local_cmd.rules.push("reforge.check.*".into());
-        assert!(
-            prepare_check_config(&local_cmd, &git_diff::DiffScope::default())
-                .unwrap()
-                .1
-                .effective_enabled_rules()
-                .is_empty()
-        );
-        assert!(check_local_rule_entries().iter().all(|e| !e.enforceable));
-
-        // With reforge.toml: auto-enables architecture_contract unless overridden, clears profile/enforce on --rule, appends --ignore-path.
-        std::fs::write(
-            dir.join("reforge.toml"),
-            "version = 2\n[scope]\nignore-paths = [\"vendor/**\"]\n[rules]\nprofile = \"full\"\nenforce = [\"reforge.codebase.large_file\"]\n[[architecture.layers]]\nname = \"core\"\nfrom = [\"src/core/**\"]\nforbid-import = [\"src/cli\"]\n",
-        ).unwrap();
-        let mut with_cfg = base_command(dir.clone());
-        with_cfg.scope.ignore_paths.push("generated/**".into());
-        let (_, cfg) = prepare_check_config(&with_cfg, &git_diff::DiffScope::default()).unwrap();
-        assert!(
-            cfg.effective_enabled_rules()
-                .contains(api::ARCHITECTURE_CONTRACT_RULE)
-        );
-        assert_eq!(cfg.scope_ignore_paths(), &["vendor/**", "generated/**"]);
-
-        let mut exp_rule = base_command(dir.clone());
-        exp_rule
-            .rules
-            .push("reforge.codebase.complex_function".into());
-        let (_, exp_cfg) =
-            prepare_check_config(&exp_rule, &git_diff::DiffScope::default()).unwrap();
-        assert!(exp_cfg.rule_profile().is_none() && exp_cfg.enforced_rules().is_empty());
-
-        std::fs::write(
-            dir.join("reforge.toml"),
-            "version = 2\n[codebase]\npreset = \"balanced\"\n[[architecture.layers]]\nname = \"core\"\nfrom = [\"src/core/**\"]\nforbid-import = [\"src/cli\"]\n",
-        ).unwrap();
-        let mut over = base_command(dir.clone());
-        over.overrides
-            .push("rules.enable=[\"reforge.codebase.redefined_name\"]".into());
-        let (_, over_cfg) = prepare_check_config(&over, &git_diff::DiffScope::default()).unwrap();
-        assert_eq!(over_cfg.rule_profile(), None);
-        assert_eq!(
-            over_cfg.effective_enabled_rules(),
-            BTreeSet::from(["reforge.codebase.redefined_name".to_owned()])
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn staged_explicit_config_isolation_and_local_only_skips_engine_scan() {
-        let repo = git_diff::TestGitRepo::new("explicit-cfg-staged");
-        let outside_dir = git_diff::TestGitRepo::temp_dir("explicit-cfg-outside");
-        let outside = outside_dir.join("outside.toml");
-        repo.write(
-            "custom.toml",
-            "version = 2\n[codebase]\nmax-file-lines = 250\n",
-        );
-        repo.commit_all("init");
-        repo.write(
-            "custom.toml",
-            "version = 2\n[codebase]\nmax-file-lines = 300\n",
-        );
-        repo.git(&["add", "custom.toml"]);
-        repo.write(
-            "custom.toml",
-            "version = 2\n[codebase]\nmax-file-lines = 999\n",
-        );
-
-        let scope = git_diff::collect_diff_scope(&repo.dir, None, true, &[]).unwrap();
-        let mut cmd = base_command(repo.dir.clone());
-        cmd.staged = true;
-        cmd.scope.config = Some(repo.dir.join("custom.toml"));
-        assert!(
-            load_check_config_source(&cmd, &scope)
-                .unwrap()
-                .1
-                .unwrap()
-                .contains("max-file-lines = 300")
-        );
-
-        std::fs::write(&outside, "version = 2\n[codebase]\nmax-file-lines = 123\n").unwrap();
-        cmd.scope.config = Some(outside);
-        assert!(
-            load_check_config_source(&cmd, &scope)
-                .unwrap()
-                .1
-                .unwrap()
-                .contains("max-file-lines = 123")
-        );
-
-        // Local-only --rule without baseline skips full engine scan.
-        std::fs::create_dir_all(outside_dir.join("tests")).unwrap();
-        std::fs::write(
-            outside_dir.join("tests/test_s.py"),
-            "def test_ok():\n    assert True\n",
-        )
-        .unwrap();
-        let mut local_cmd = base_command(outside_dir.clone());
-        local_cmd.files.push(outside_dir.join("tests/test_s.py"));
-        local_cmd
-            .rules
-            .push("reforge.anti_gaming.test_weakening".into());
-        let output = execute_check(&local_cmd).unwrap();
-        assert!(output.coverage.is_empty() && output.provenance.is_none());
-
-        let _ = std::fs::remove_dir_all(&outside_dir);
-    }
-}
+mod tests;

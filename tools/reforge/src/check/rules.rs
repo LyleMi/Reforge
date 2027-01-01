@@ -60,7 +60,7 @@ const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
     },
 ];
 
-pub(super) fn is_check_local_rule(rule: &str) -> bool {
+fn is_check_local_rule(rule: &str) -> bool {
     LOCAL_RULE_SPECS.iter().any(|spec| spec.rule == rule)
 }
 

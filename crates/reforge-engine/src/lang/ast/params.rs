@@ -8,6 +8,34 @@ use super::{
     is_binding_identifier_kind, normalize_identifier,
 };
 
+fn normalized_ident_text(node: Node<'_>, source: &str) -> Option<String> {
+    node.utf8_text(source.as_bytes())
+        .ok()
+        .map(normalize_identifier)
+        .filter(|name| !name.is_empty())
+}
+
+fn first_js_ts_binding_name(node: Node<'_>, source: &str) -> Option<String> {
+    let kind = node.kind();
+    if matches!(kind, "type_annotation" | "return_type") {
+        return None;
+    }
+    if is_binding_identifier_kind(kind) {
+        return normalized_ident_text(node, source);
+    }
+    if let Some(binding_child) = node
+        .child_by_field_name("pattern")
+        .or_else(|| node.child_by_field_name("left"))
+        .or_else(|| node.child_by_field_name("argument"))
+        .or_else(|| node.child_by_field_name(NAME_FIELD))
+    {
+        return first_js_ts_binding_name(binding_child, source);
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find_map(|child| first_js_ts_binding_name(child, source))
+}
+
 struct ParamCollector<'a> {
     source: &'a str,
     names: Vec<String>,
@@ -27,11 +55,10 @@ impl<'a> ParamCollector<'a> {
             | FIELD_IDENTIFIER_KIND
             | SHORTHAND_PROPERTY_IDENTIFIER_KIND
             | "shorthand_field_identifier" => {
-                if let Ok(text) = node.utf8_text(self.source.as_bytes()) {
-                    let name = normalize_identifier(text);
-                    if !name.is_empty() && name != "self" {
-                        self.names.push(name);
-                    }
+                if let Some(name) = normalized_ident_text(node, self.source)
+                    && name != "self"
+                {
+                    self.names.push(name);
                 }
             }
             "type_identifier" | "primitive_type" | "attribute_item" => {}
@@ -43,42 +70,28 @@ impl<'a> ParamCollector<'a> {
             }
         }
     }
-
-    fn collect_js_ts_binding(&mut self, node: Node<'_>) {
-        let kind = node.kind();
-        if matches!(kind, "type_annotation" | "return_type") {
-            return;
-        }
-        if is_binding_identifier_kind(kind) {
-            if let Ok(text) = node.utf8_text(self.source.as_bytes()) {
-                let name = normalize_identifier(text);
-                if !name.is_empty() {
-                    self.names.push(name);
-                }
-            }
-            return;
-        }
-        if let Some(binding_child) = node
-            .child_by_field_name("pattern")
-            .or_else(|| node.child_by_field_name("left"))
-            .or_else(|| node.child_by_field_name("argument"))
-            .or_else(|| node.child_by_field_name(NAME_FIELD))
-        {
-            self.collect_js_ts_binding(binding_child);
-            return;
-        }
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.collect_js_ts_binding(child);
-        }
-    }
 }
 
-pub(crate) fn field_named_parameter_names(
-    parameters: Node<'_>,
-    source: &str,
-    kinds: &[&str],
-) -> Vec<String> {
+const JS_TS_PARAM_FALLBACK_KINDS: &[&str] = &[
+    "required_parameter",
+    "optional_parameter",
+    "assignment_pattern",
+    "rest_pattern",
+    "object_pattern",
+    "array_pattern",
+];
+
+const PYTHON_PARAM_FALLBACK_KINDS: &[&str] = &[
+    "default_parameter",
+    "typed_parameter",
+    "typed_default_parameter",
+    "list_splat",
+    "list_splat_pattern",
+    "dictionary_splat",
+    "dictionary_splat_pattern",
+];
+
+fn field_named_parameter_names(parameters: Node<'_>, source: &str, kinds: &[&str]) -> Vec<String> {
     let mut names = Vec::new();
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
@@ -89,17 +102,25 @@ pub(crate) fn field_named_parameter_names(
             super::child_by_kind(child, "variable_declarator")
                 .and_then(|decl| decl.child_by_field_name(NAME_FIELD))
         });
-        if let Some(name) = name_node
-            .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-            .map(normalize_identifier)
-            .filter(|name| !name.is_empty())
-        {
+        if let Some(name) = name_node.and_then(|name| normalized_ident_text(name, source)) {
             names.push(name);
         } else {
             names.push("value".to_string());
         }
     }
     names
+}
+
+pub(crate) fn java_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {
+    field_named_parameter_names(
+        parameters,
+        source,
+        &["formal_parameter", "spread_parameter"],
+    )
+}
+
+pub(crate) fn csharp_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {
+    field_named_parameter_names(parameters, source, &["parameter"])
 }
 
 pub(crate) fn rust_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {
@@ -124,11 +145,7 @@ pub(crate) fn rust_parameter_names(parameters: Node<'_>, source: &str) -> Vec<St
 
 fn simple_rust_pattern_name(pattern: Node<'_>, source: &str) -> Option<String> {
     match pattern.kind() {
-        IDENTIFIER_KIND => pattern
-            .utf8_text(source.as_bytes())
-            .ok()
-            .map(normalize_identifier)
-            .filter(|name| !name.is_empty()),
+        IDENTIFIER_KIND => normalized_ident_text(pattern, source),
         "mut_pattern" | "ref_pattern" => {
             let mut cursor = pattern.walk();
             pattern
@@ -139,25 +156,19 @@ fn simple_rust_pattern_name(pattern: Node<'_>, source: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn js_ts_parameter_names(
-    parameters: Node<'_>,
-    source: &str,
-    fallback_kinds: &[&str],
-) -> Vec<String> {
+pub(crate) fn js_ts_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {
     if is_binding_identifier_kind(parameters.kind()) {
-        let mut collector = ParamCollector::new(source);
-        collector.collect_js_ts_binding(parameters);
-        collector.names.retain(|name| name != "this");
-        return collector.names;
+        return first_js_ts_binding_name(parameters, source)
+            .filter(|name| name != "this")
+            .into_iter()
+            .collect();
     }
     let mut names = Vec::new();
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
-        let mut collector = ParamCollector::new(source);
-        collector.collect_js_ts_binding(child);
-        let name = collector.names.into_iter().next().or_else(|| {
+        let name = first_js_ts_binding_name(child, source).or_else(|| {
             let kind = child.kind();
-            (is_binding_identifier_kind(kind) || fallback_kinds.contains(&kind))
+            (is_binding_identifier_kind(kind) || JS_TS_PARAM_FALLBACK_KINDS.contains(&kind))
                 .then(|| "value".to_string())
         });
         if let Some(name) = name
@@ -169,11 +180,7 @@ pub(crate) fn js_ts_parameter_names(
     names
 }
 
-pub(crate) fn python_parameter_names(
-    params: Node<'_>,
-    source: &str,
-    fallback_kinds: &[&str],
-) -> Vec<String> {
+pub(crate) fn python_parameter_names(params: Node<'_>, source: &str) -> Vec<String> {
     let mut collector = ParamCollector::new(source);
     let mut cursor = params.walk();
     for parameter in params.named_children(&mut cursor) {
@@ -208,7 +215,9 @@ pub(crate) fn python_parameter_names(
                 }
             }
         }
-        if collector.names.len() == before && fallback_kinds.contains(&parameter.kind()) {
+        if collector.names.len() == before
+            && PYTHON_PARAM_FALLBACK_KINDS.contains(&parameter.kind())
+        {
             collector.names.push("value".to_string());
         }
     }
@@ -230,9 +239,7 @@ pub(crate) fn go_parameter_names(parameters: Node<'_>, source: &str) -> Vec<Stri
         }
         let before_type = child
             .children_by_field_name(NAME_FIELD, &mut child.walk())
-            .filter_map(|name| name.utf8_text(source.as_bytes()).ok())
-            .map(normalize_identifier)
-            .filter(|name| !name.is_empty())
+            .filter_map(|name| normalized_ident_text(name, source))
             .collect::<Vec<_>>();
         if before_type.is_empty() {
             names.push("value".to_string());

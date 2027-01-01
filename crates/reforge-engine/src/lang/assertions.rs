@@ -2,7 +2,10 @@
 
 use tree_sitter::{Node, Tree};
 
-use super::ast::{IDENTIFIER_KIND, child_by_kind, is_comment_node_kind};
+use super::ast::{
+    IDENTIFIER_KIND, child_by_kind, direct_binary_operator, is_comment_node_kind, node_text,
+    non_comment_named_children, unary_op_and_operand,
+};
 use super::calls::{
     call_argument_nodes, extract_callee_text, is_call_node_kind, strip_generic_args,
     unwrap_argument_wrapper,
@@ -89,35 +92,6 @@ pub(crate) fn collect_assertions_in_tree(
     hits
 }
 
-/// Remove common leading indentation from a diff hunk snippet (used for Python).
-pub(crate) fn dedent_snippet(snippet: &str) -> String {
-    let min_indent = snippet
-        .split('\n')
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            line.bytes()
-                .take_while(|b| matches!(b, b' ' | b'\t'))
-                .count()
-        })
-        .min()
-        .unwrap_or(0);
-    if min_indent == 0 {
-        return snippet.to_string();
-    }
-    snippet
-        .split('\n')
-        .map(|line| {
-            let trim = line
-                .bytes()
-                .take(min_indent)
-                .take_while(|b| matches!(b, b' ' | b'\t'))
-                .count();
-            &line[trim..]
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 struct AssertionWalker<'a> {
     source: &'a str,
     spec: &'static LanguageSpec,
@@ -152,17 +126,11 @@ impl AssertionWalker<'_> {
     }
 
     fn walk_closures_in_expr(&self, node: Node<'_>, out: &mut Vec<AssertionHit>) {
-        let is_closure = matches!(
-            node.kind(),
-            "arrow_function"
-                | "function_expression"
-                | "function"
-                | "lambda"
-                | "lambda_expression"
-                | "anonymous_method_expression"
-                | "closure_expression"
-                | "func_literal"
-        );
+        let is_closure = super::node_kinds::ANONYMOUS_CALLABLE_KINDS.contains(&node.kind())
+            || matches!(
+                node.kind(),
+                "arrow_function" | "function_expression" | "function"
+            );
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
             if is_closure {
@@ -272,7 +240,7 @@ fn classify_rust_macro_assertion(
     let Some(tree) = child_by_kind(node, "token_tree") else {
         return Some(false);
     };
-    let args = split_rust_token_tree_args(tree);
+    let args = super::rust_attrs::split_token_tree_args(tree);
     let vacuous = match base {
         "assert" => args
             .first()
@@ -292,42 +260,12 @@ fn classify_rust_macro_assertion(
     Some(vacuous)
 }
 
-fn split_rust_token_tree_args<'tree>(tree: Node<'tree>) -> Vec<Vec<Node<'tree>>> {
-    let mut args = Vec::new();
-    let mut cur = Vec::new();
-    for idx in 1..tree.child_count().saturating_sub(1) {
-        let Some(child) = tree.child(idx) else {
-            continue;
-        };
-        if is_comment_node_kind(child.kind()) {
-            continue;
-        }
-        if child.kind() == "," {
-            args.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(child);
-        }
-    }
-    if !cur.is_empty() {
-        args.push(cur);
-    }
-    args
-}
-
 fn unwrap_rust_paren_tokens<'tree>(mut tokens: Vec<Node<'tree>>) -> Vec<Node<'tree>> {
-    while tokens.len() == 1 && tokens[0].kind() == "token_tree" {
-        let tree = tokens[0];
-        let n = tree.child_count();
-        if n < 2
-            || tree.child(0).is_none_or(|c| c.kind() != "(")
-            || tree.child(n - 1).is_none_or(|c| c.kind() != ")")
-        {
+    while let [single] = tokens.as_slice() {
+        let Some(inner) = super::rust_attrs::paren_token_tree_inner(*single) else {
             break;
-        }
-        tokens = (1..n - 1)
-            .filter_map(|i| tree.child(i))
-            .filter(|c| !is_comment_node_kind(c.kind()))
-            .collect();
+        };
+        tokens = inner;
     }
     tokens
 }
@@ -512,33 +450,6 @@ fn has_leading_context_arg(
     }
 }
 
-fn unary_op_and_operand<'tree, 'src>(
-    expr: Node<'tree>,
-    source: &'src str,
-) -> Option<(&'src str, Node<'tree>)> {
-    if !matches!(
-        expr.kind(),
-        "not_operator" | "unary_expression" | "unary_operator" | "prefix_unary_expression"
-    ) {
-        return None;
-    }
-    let op = if expr.kind() == "not_operator" {
-        "!"
-    } else {
-        node_text(
-            expr.child_by_field_name("operator")
-                .or_else(|| expr.child(0))?,
-            source,
-        )?
-    };
-    let mut cursor = expr.walk();
-    let operand = expr
-        .child_by_field_name("argument")
-        .or_else(|| expr.child_by_field_name("operand"))
-        .or_else(|| expr.named_children(&mut cursor).next())?;
-    Some((op, operand))
-}
-
 fn is_vacuous_bool_expr(node: Node<'_>, spec: &LanguageSpec, source: &str) -> bool {
     let expr = unwrap_argument_wrapper(node);
     if is_bool_literal(expr, spec.family, source, true) {
@@ -552,33 +463,23 @@ fn is_vacuous_bool_expr(node: Node<'_>, spec: &LanguageSpec, source: &str) -> bo
 }
 
 fn is_constant_equality_expr(expr: Node<'_>, spec: &LanguageSpec, source: &str) -> bool {
-    let (left, right, op) = if expr.kind() == "comparison_operator" {
-        let mut cursor = expr.walk();
-        let named: Vec<Node<'_>> = expr
-            .named_children(&mut cursor)
-            .filter(|c| !is_comment_node_kind(c.kind()))
-            .collect();
-        if named.len() != 2 {
-            return false;
-        }
-        let Some(op) = (0..expr.child_count())
-            .filter_map(|i| expr.child(i))
-            .filter(|c| !c.is_named())
-            .find_map(|c| node_text(c, source).filter(|&t| matches!(t, "==" | "!=")))
-        else {
+    let Some(op) = direct_binary_operator(expr, source) else {
+        return false;
+    };
+    let (left, right) = if expr.kind() == "comparison_operator" {
+        let named = non_comment_named_children(expr);
+        let [left, right] = named.as_slice() else {
             return false;
         };
-        (named[0], named[1], op)
+        (*left, *right)
     } else {
-        let (Some(left), Some(right), Some(op)) = (
+        let (Some(left), Some(right)) = (
             expr.child_by_field_name("left"),
             expr.child_by_field_name("right"),
-            expr.child_by_field_name("operator")
-                .and_then(|o| node_text(o, source)),
         ) else {
             return false;
         };
-        (left, right, op)
+        (left, right)
     };
     let (expect_eq, strict) = match op {
         "==" => (true, spec.family != LanguageFamily::JavaScriptTypeScript),
@@ -716,10 +617,6 @@ fn expr_const(node: Node<'_>, spec: &LanguageSpec, source: &str) -> Option<Const
         return decode_ast_string_literal(expr, source).map(ConstVal::Str);
     }
     None
-}
-
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    node.utf8_text(source.as_bytes()).ok()
 }
 
 #[cfg(test)]

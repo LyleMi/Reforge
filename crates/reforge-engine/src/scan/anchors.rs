@@ -3,12 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::index::{ParsedSourceFile, SourceFile};
 use crate::lang::LanguageSpec;
 use crate::model::{DetectedEvidence, DetectedSubject, RawMetrics};
+use crate::pathing::normalize_control_path;
 
 pub(super) fn assign_stable_anchors(
     detections: &mut [DetectedEvidence],
     raw_metrics: &RawMetrics,
     sources: &[SourceFile],
     parsed_sources: &[ParsedSourceFile],
+    partial_parsed_sources: &[ParsedSourceFile],
 ) {
     if detections.is_empty() {
         return;
@@ -17,11 +19,11 @@ pub(super) fn assign_stable_anchors(
     let relevant_paths = detections
         .iter()
         .flat_map(|detection| {
-            std::iter::once(normalize_anchor_path(&detection.path)).chain(
+            std::iter::once(normalize_control_path(&detection.path)).chain(
                 detection
                     .related_locations
                     .iter()
-                    .map(|loc| normalize_anchor_path(&loc.path)),
+                    .map(|loc| normalize_control_path(&loc.path)),
             )
         })
         .collect::<BTreeSet<_>>();
@@ -30,33 +32,30 @@ pub(super) fn assign_stable_anchors(
         .iter()
         .map(|source| {
             (
-                normalize_anchor_path(&source.display_path),
+                normalize_control_path(&source.display_path),
                 source.source.as_ref(),
             )
         })
         .filter(|(path, _)| relevant_paths.contains(path))
         .collect::<BTreeMap<_, _>>();
-    let qualified_symbols = qualified_symbol_index(parsed_sources, &relevant_paths);
-    let functions = index_symbols(raw_metrics.functions.iter().map(|metric| {
-        (
-            normalize_anchor_path(&metric.path),
-            SymbolMetric {
-                name: &metric.name,
-                line: metric.line,
-                loc: metric.loc,
-            },
-        )
-    }));
-    let types = index_symbols(raw_metrics.types.iter().map(|metric| {
-        (
-            normalize_anchor_path(&metric.path),
-            SymbolMetric {
-                name: &metric.name,
-                line: metric.line,
-                loc: metric.loc,
-            },
-        )
-    }));
+    let qualified_symbols =
+        qualified_symbol_index(parsed_sources, partial_parsed_sources, &relevant_paths);
+    let functions = index_symbols(
+        "function",
+        raw_metrics
+            .functions
+            .iter()
+            .map(|m| (m.path.as_str(), m.name.as_str(), m.line, m.loc)),
+        &qualified_symbols,
+    );
+    let types = index_symbols(
+        "type",
+        raw_metrics
+            .types
+            .iter()
+            .map(|m| (m.path.as_str(), m.name.as_str(), m.line, m.loc)),
+        &qualified_symbols,
+    );
     let mut lookups = AnchorLookups {
         functions: &functions,
         types: &types,
@@ -67,242 +66,205 @@ pub(super) fn assign_stable_anchors(
     for detection in detections {
         for location in &mut detection.related_locations {
             if location.entity_key.is_none() {
-                location.entity_key = Some(location_anchor(
-                    &location.path,
-                    Some(location.line),
-                    &lookups,
-                ));
+                location.entity_key =
+                    Some(lookups.location_anchor(&location.path, Some(location.line)));
             }
         }
-        detection.semantic_anchor = detection_anchor(detection, &mut lookups);
+        detection.semantic_anchor = lookups.detection_anchor(detection);
     }
 }
 
-fn detection_anchor(detection: &DetectedEvidence, lookups: &mut AnchorLookups<'_>) -> String {
-    match &detection.subject {
-        DetectedSubject::Repository => {
-            format!("repository:{}", detection.kind.as_str())
-        }
-        DetectedSubject::Directory => {
-            format!("directory:{}", normalize_anchor_path(&detection.path))
-        }
-        DetectedSubject::File => format!("file:{}", normalize_anchor_path(&detection.path)),
-        DetectedSubject::Symbol {
-            declaration_kind,
-            name,
-            signature,
-        } => direct_symbol_anchor(
-            declaration_kind,
-            name,
-            signature.as_deref(),
-            detection,
-            lookups,
-        ),
-        DetectedSubject::Group => group_anchor(detection, lookups),
-    }
-}
-
-fn direct_symbol_anchor(
-    declaration_kind: &str,
-    name: &str,
-    signature: Option<&str>,
-    detection: &DetectedEvidence,
-    lookups: &mut AnchorLookups<'_>,
-) -> String {
-    let norm_path = normalize_anchor_path(&detection.path);
-    let qualified = detection
-        .line
-        .and_then(|line| {
-            lookups
-                .qualified_symbols
-                .get(&symbol_key(declaration_kind, &norm_path, line, name))
-        })
-        .cloned()
-        .unwrap_or_else(|| normalize_whitespace(name));
-    let base = format!(
-        "{}:{}:{}::{}:{}",
-        detection.language,
-        declaration_kind,
-        norm_path,
-        qualified,
-        signature.unwrap_or("declaration")
-    );
-    // Disambiguate colliding declarations (e.g. multiple `<anonymous>` arrows or
-    // overloaded methods in one file) using their static AST declaration ordinal
-    // so fixing one symbol never mutates another symbol's anchor.
-    let scope_metrics = match declaration_kind {
-        "function" => lookups.functions.get(&norm_path),
-        "type" => lookups.types.get(&norm_path),
-        _ => None,
-    };
-    if let Some(metrics) = scope_metrics
-        && let Some(line) = detection.line
-    {
-        let mut total_same = 0usize;
-        let mut before_line = 0usize;
-        for metric in metrics {
-            if qualified_name(
-                declaration_kind,
-                &norm_path,
-                metric.line,
-                metric.name,
-                lookups.qualified_symbols,
-            ) == qualified
-            {
-                total_same += 1;
-                if metric.line < line {
-                    before_line += 1;
-                }
-            }
-        }
-        if total_same > 1 {
-            let same_line_seen = lookups
-                .same_line_ordinals
-                .entry((
-                    detection.kind,
-                    norm_path,
-                    declaration_kind.to_string(),
-                    qualified,
-                    line,
-                ))
-                .or_insert(0);
-            *same_line_seen += 1;
-            return format!("{base}#{}", before_line + *same_line_seen);
-        }
-    }
-    base
-}
-
-#[derive(Clone, Copy)]
-struct SymbolMetric<'a> {
-    name: &'a str,
+struct SymbolMetric {
+    qualified: String,
     line: usize,
     loc: usize,
 }
 
+type QualifiedSymbolMap = BTreeMap<String, BTreeMap<(&'static str, usize, String), String>>;
+
 struct AnchorLookups<'a> {
-    functions: &'a SymbolIndex<'a>,
-    types: &'a SymbolIndex<'a>,
+    functions: &'a SymbolIndex,
+    types: &'a SymbolIndex,
     sources: &'a BTreeMap<String, &'a str>,
-    qualified_symbols: &'a BTreeMap<String, String>,
+    qualified_symbols: &'a QualifiedSymbolMap,
     same_line_ordinals: BTreeMap<(crate::model::Rule, String, String, String, usize), usize>,
 }
 
-type SymbolIndex<'a> = BTreeMap<String, Vec<SymbolMetric<'a>>>;
+impl AnchorLookups<'_> {
+    fn detection_anchor(&mut self, detection: &DetectedEvidence) -> String {
+        match &detection.subject {
+            DetectedSubject::File => format!("file:{}", normalize_control_path(&detection.path)),
+            DetectedSubject::Symbol {
+                declaration_kind,
+                name,
+                signature,
+            } => self.direct_symbol_anchor(declaration_kind, name, signature.as_deref(), detection),
+            DetectedSubject::Group => self.group_anchor(detection),
+        }
+    }
 
-fn index_symbols<'a>(metrics: impl Iterator<Item = (String, SymbolMetric<'a>)>) -> SymbolIndex<'a> {
-    let mut files = BTreeMap::<String, Vec<_>>::new();
-    for (path, metric) in metrics {
-        files.entry(path).or_default().push(metric);
+    fn direct_symbol_anchor(
+        &mut self,
+        declaration_kind: &str,
+        name: &str,
+        signature: Option<&str>,
+        detection: &DetectedEvidence,
+    ) -> String {
+        let norm_path = normalize_control_path(&detection.path);
+        let qualified = detection
+            .line
+            .map(|line| {
+                qualified_name(
+                    declaration_kind,
+                    &norm_path,
+                    line,
+                    name,
+                    self.qualified_symbols,
+                )
+            })
+            .unwrap_or_else(|| normalize_whitespace(name));
+        let base = format!(
+            "{}:{}:{}::{}:{}",
+            detection.language,
+            declaration_kind,
+            norm_path,
+            qualified,
+            signature.unwrap_or("declaration")
+        );
+        // Disambiguate colliding declarations (e.g. multiple `<anonymous>` arrows or
+        // overloaded methods in one file) using their static AST declaration ordinal
+        // so fixing one symbol never mutates another symbol's anchor.
+        let scope_metrics = match declaration_kind {
+            "function" => self.functions.get(&norm_path),
+            "type" => self.types.get(&norm_path),
+            _ => None,
+        };
+        if let Some(metrics) = scope_metrics
+            && let Some(line) = detection.line
+        {
+            let mut total_same = 0usize;
+            let mut before_line = 0usize;
+            for metric in metrics {
+                if metric.qualified == qualified {
+                    total_same += 1;
+                    if metric.line < line {
+                        before_line += 1;
+                    }
+                }
+            }
+            if total_same > 1 {
+                let same_line_seen = self
+                    .same_line_ordinals
+                    .entry((
+                        detection.kind,
+                        norm_path,
+                        declaration_kind.to_string(),
+                        qualified,
+                        line,
+                    ))
+                    .or_insert(0);
+                *same_line_seen += 1;
+                return format!("{base}#{}", before_line + *same_line_seen);
+            }
+        }
+        base
+    }
+
+    fn group_anchor(&self, detection: &DetectedEvidence) -> String {
+        let mut members = if !detection.related_locations.is_empty()
+            && detection
+                .related_locations
+                .iter()
+                .all(|location| location.entity_key.is_some())
+        {
+            detection
+                .related_locations
+                .iter()
+                .filter_map(|location| location.entity_key.clone())
+                .collect::<Vec<_>>()
+        } else {
+            std::iter::once((detection.path.as_str(), detection.line))
+                .chain(
+                    detection
+                        .related_locations
+                        .iter()
+                        .map(|location| (location.path.as_str(), Some(location.line))),
+                )
+                .map(|(path, line)| self.location_anchor(path, line))
+                .collect::<Vec<_>>()
+        };
+        members.sort();
+        members.dedup();
+        format!("group:{}:{}", detection.kind.as_str(), members.join("|"))
+    }
+
+    fn location_anchor(&self, path: &str, line: Option<usize>) -> String {
+        let norm_path = normalize_control_path(path);
+        if let Some(line) = line {
+            if let Some(anchor) =
+                enclosing_symbol_anchor("function", &norm_path, line, self.functions)
+            {
+                return anchor;
+            }
+            if let Some(anchor) = enclosing_symbol_anchor("type", &norm_path, line, self.types) {
+                return anchor;
+            }
+        }
+        text_anchor_normalized(&norm_path, line, self.sources)
+    }
+}
+
+type SymbolIndex = BTreeMap<String, Vec<SymbolMetric>>;
+
+fn index_symbols<'a>(
+    scope: &'static str,
+    metrics: impl Iterator<Item = (&'a str, &'a str, usize, usize)>,
+    qualified_symbols: &QualifiedSymbolMap,
+) -> SymbolIndex {
+    let mut files = SymbolIndex::new();
+    for (path, name, line, loc) in metrics {
+        let norm_path = normalize_control_path(path);
+        let qualified = qualified_name(scope, &norm_path, line, name, qualified_symbols);
+        files.entry(norm_path).or_default().push(SymbolMetric {
+            qualified,
+            line,
+            loc,
+        });
     }
     files
 }
 
-fn symbol_anchor<'a>(
+fn find_enclosing_symbol(metrics: &[SymbolMetric], line: usize) -> Option<&SymbolMetric> {
+    metrics
+        .iter()
+        .filter(|metric| metric.line <= line && line < metric.line + metric.loc.max(1))
+        .max_by_key(|metric| metric.line)
+}
+
+fn enclosing_symbol_anchor(
     scope: &str,
-    path: &str,
-    line: Option<usize>,
-    metrics: &[SymbolMetric<'a>],
-    lookups: &AnchorLookups<'_>,
-) -> String {
-    let norm_path = normalize_anchor_path(path);
-    let selected = line.and_then(|line| {
-        metrics
-            .iter()
-            .filter(|metric| metric.line <= line && line < metric.line + metric.loc.max(1))
-            .max_by_key(|metric| metric.line)
-            .copied()
-            .or_else(|| metrics.iter().find(|metric| metric.line == line).copied())
-    });
-    let Some(selected) = selected else {
-        return format!(
-            "{scope}:{norm_path}:{}",
-            text_anchor(&norm_path, line, lookups.sources)
-        );
-    };
-    let qualified = qualified_name(
-        scope,
-        &norm_path,
-        selected.line,
-        selected.name,
-        lookups.qualified_symbols,
-    );
+    norm_path: &str,
+    line: usize,
+    index: &SymbolIndex,
+) -> Option<String> {
+    let metrics = index.get(norm_path)?;
+    let selected = find_enclosing_symbol(metrics, line)?;
     let ordinal = metrics
         .iter()
-        .filter(|metric| {
-            metric.line <= selected.line
-                && qualified_name(
-                    scope,
-                    &norm_path,
-                    metric.line,
-                    metric.name,
-                    lookups.qualified_symbols,
-                ) == qualified
-        })
+        .filter(|metric| metric.line <= selected.line && metric.qualified == selected.qualified)
         .count();
-    format!("{scope}:{norm_path}::{qualified}#{ordinal}")
+    Some(format!(
+        "{scope}:{norm_path}::{}#{ordinal}",
+        selected.qualified
+    ))
 }
 
-fn group_anchor(detection: &DetectedEvidence, lookups: &AnchorLookups<'_>) -> String {
-    let mut members = if !detection.related_locations.is_empty()
-        && detection
-            .related_locations
-            .iter()
-            .all(|location| location.entity_key.is_some())
-    {
-        detection
-            .related_locations
-            .iter()
-            .filter_map(|location| location.entity_key.clone())
-            .collect::<Vec<_>>()
-    } else {
-        std::iter::once((detection.path.as_str(), detection.line))
-            .chain(
-                detection
-                    .related_locations
-                    .iter()
-                    .map(|location| (location.path.as_str(), Some(location.line))),
-            )
-            .map(|(path, line)| location_anchor(path, line, lookups))
-            .collect::<Vec<_>>()
-    };
-    members.sort();
-    members.dedup();
-    format!("group:{}:{}", detection.kind.as_str(), members.join("|"))
-}
-
-fn location_anchor(path: &str, line: Option<usize>, lookups: &AnchorLookups<'_>) -> String {
-    let norm_path = normalize_anchor_path(path);
-    let functions = lookups
-        .functions
-        .get(&norm_path)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if line.is_some_and(|line| {
-        functions
-            .iter()
-            .any(|metric| metric.line <= line && line < metric.line + metric.loc.max(1))
-    }) {
-        return symbol_anchor("function", &norm_path, line, functions, lookups);
-    }
-    let types = lookups
-        .types
-        .get(&norm_path)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    if line.is_some_and(|line| {
-        types
-            .iter()
-            .any(|metric| metric.line <= line && line < metric.line + metric.loc.max(1))
-    }) {
-        return symbol_anchor("type", &norm_path, line, types, lookups);
-    }
-    text_anchor(&norm_path, line, lookups.sources)
-}
-
-fn text_anchor(path: &str, line: Option<usize>, sources: &BTreeMap<String, &str>) -> String {
-    let norm_path = normalize_anchor_path(path);
-    let Some(source) = sources.get(&norm_path) else {
+fn text_anchor_normalized(
+    norm_path: &str,
+    line: Option<usize>,
+    sources: &BTreeMap<String, &str>,
+) -> String {
+    let Some(source) = sources.get(norm_path) else {
         return format!("text:{norm_path}:unavailable");
     };
     let line_index = line.unwrap_or(1).saturating_sub(1);
@@ -339,32 +301,44 @@ fn normalize_whitespace(text: &str) -> String {
 
 fn qualified_name(
     scope: &str,
-    path: &str,
+    norm_path: &str,
     line: usize,
     name: &str,
-    qualified_symbols: &BTreeMap<String, String>,
+    qualified_symbols: &QualifiedSymbolMap,
 ) -> String {
-    qualified_symbols
-        .get(&symbol_key(scope, path, line, name))
+    let normalized = normalize_whitespace(name);
+    let static_scope = match scope {
+        "function" => Some("function"),
+        "type" => Some("type"),
+        _ => None,
+    };
+    static_scope
+        .and_then(|s| {
+            qualified_symbols
+                .get(norm_path)
+                .and_then(|file_map| file_map.get(&(s, line, normalized.clone())))
+        })
         .cloned()
-        .unwrap_or_else(|| normalize_whitespace(name))
+        .unwrap_or(normalized)
 }
 
 fn qualified_symbol_index(
     parsed_sources: &[ParsedSourceFile],
+    partial_parsed_sources: &[ParsedSourceFile],
     relevant_paths: &BTreeSet<String>,
-) -> BTreeMap<String, String> {
-    let mut index = BTreeMap::new();
-    for parsed in parsed_sources {
-        if !relevant_paths.contains(&normalize_anchor_path(&parsed.file.display_path)) {
+) -> QualifiedSymbolMap {
+    let mut index = QualifiedSymbolMap::new();
+    for parsed in parsed_sources.iter().chain(partial_parsed_sources.iter()) {
+        let norm_path = normalize_control_path(&parsed.file.display_path);
+        if !relevant_paths.contains(&norm_path) {
             continue;
         }
+        let file_map = index.entry(norm_path).or_default();
         collect_qualified_symbols(
             parsed.tree.root_node(),
             parsed.family.spec(),
             parsed.file.source.as_ref(),
-            &parsed.file.display_path,
-            &mut index,
+            file_map,
         );
     }
     index
@@ -374,8 +348,7 @@ fn collect_qualified_symbols(
     node: tree_sitter::Node<'_>,
     spec: &'static LanguageSpec,
     source: &str,
-    path: &str,
-    index: &mut BTreeMap<String, String>,
+    file_map: &mut BTreeMap<(&'static str, usize, String), String>,
 ) {
     let symbol = if let Some(callable) = spec.extract_callable(node, source) {
         callable.name.map(|name| ("function", name))
@@ -394,30 +367,17 @@ fn collect_qualified_symbols(
             parent = container.parent();
         }
         segments.reverse();
-        segments.push(normalize_whitespace(&name));
-        index.insert(
-            symbol_key(scope, path, node.start_position().row + 1, &name),
+        let normalized_name = normalize_whitespace(&name);
+        segments.push(normalized_name.clone());
+        file_map.insert(
+            (scope, node.start_position().row + 1, normalized_name),
             segments.join("::"),
         );
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_qualified_symbols(child, spec, source, path, index);
+        collect_qualified_symbols(child, spec, source, file_map);
     }
-}
-
-fn symbol_key(scope: &str, path: &str, line: usize, name: &str) -> String {
-    format!(
-        "{scope}\0{}\0{line}\0{}",
-        normalize_anchor_path(path),
-        normalize_whitespace(name)
-    )
-}
-
-fn normalize_anchor_path(path: &str) -> String {
-    crate::pathing::normalize_path_text(path)
-        .trim_start_matches("./")
-        .to_string()
 }
 
 #[cfg(test)]
@@ -450,7 +410,16 @@ mod tests {
             .map(|(p, s)| parse_source_file(SourceFile::new(p, s)).unwrap().unwrap())
             .collect();
         let relevant: BTreeSet<String> = cases.iter().map(|(p, _)| (*p).to_string()).collect();
-        let index = qualified_symbol_index(&parsed, &relevant);
+        let partial_outcome = crate::index::parse_source_file_preserving_partial(SourceFile::new(
+            "src/partial.rs",
+            "struct Partial;\nimpl Partial {\n    fn method(&self) {}\n}\nfn broken( {\n",
+        ))
+        .unwrap();
+        assert!(partial_outcome.has_syntax_error);
+        let partial = vec![partial_outcome.parsed.unwrap()];
+        let mut all_relevant = relevant;
+        all_relevant.insert("src/partial.rs".to_string());
+        let index = qualified_symbol_index(&parsed, &partial, &all_relevant);
         for (scope, path, line, name, expected) in [
             ("function", "src/lib.rs", 2, "inner", "inner"),
             ("function", "src/lib.rs", 3, "method", "Foo::method"),
@@ -464,38 +433,44 @@ mod tests {
                 "Run",
                 "Core.App::Worker::Run",
             ),
+            ("function", "src/partial.rs", 3, "method", "Partial::method"),
         ] {
             assert_eq!(
                 index
-                    .get(&symbol_key(scope, path, line, name))
+                    .get(path)
+                    .and_then(|m| m.get(&(scope, line, name.to_owned())))
                     .map(String::as_str),
                 Some(expected)
             );
         }
-        assert!(!index.contains_key(&symbol_key("type", "src/lib.rs", 2, "Foo")));
+        assert!(!index.get("src/lib.rs").is_some_and(|m| m.contains_key(&(
+            "type",
+            2,
+            "Foo".to_owned()
+        ))));
 
         let sources = BTreeMap::from([(
             "src/a.rs".to_string(),
             "let  x = 1;\n\n   let x   =   1;\nempty\n\n",
         )]);
         assert_eq!(
-            text_anchor("src/a.rs", Some(1), &sources),
+            text_anchor_normalized("src/a.rs", Some(1), &sources),
             "text:src/a.rs:let x = 1;#1"
         );
         assert_eq!(
-            text_anchor("src/a.rs", Some(3), &sources),
+            text_anchor_normalized("src/a.rs", Some(3), &sources),
             "text:src/a.rs:let x = 1;#2"
         );
         assert_eq!(
-            text_anchor("src/a.rs", Some(2), &sources),
+            text_anchor_normalized("src/a.rs", Some(2), &sources),
             "text-blank:src/a.rs#1"
         );
         assert_eq!(
-            text_anchor("src/a.rs", Some(4), &sources),
+            text_anchor_normalized("src/a.rs", Some(4), &sources),
             "text:src/a.rs:empty#1"
         );
         assert_eq!(
-            text_anchor("src/a.rs", Some(5), &sources),
+            text_anchor_normalized("src/a.rs", Some(5), &sources),
             "text-blank:src/a.rs#2"
         );
     }

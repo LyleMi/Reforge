@@ -1,5 +1,18 @@
+use anyhow::Result;
+
 use super::*;
 use crate::index::{SourceFile, parse_source_files};
+
+fn collect_full_metrics(parsed: &[ParsedSourceFile]) -> Vec<RawStructureFileMetric> {
+    scan_parsed_structure_with_metrics(
+        parsed,
+        &crate::execution::ThresholdPreset::default().thresholds(),
+        StructureMetricsMode::Full,
+        |_| false,
+    )
+    .raw_metrics
+    .unwrap()
+}
 
 #[test]
 fn complexity_and_nesting_handle_else_if_switches_and_closures_across_languages() -> Result<()> {
@@ -42,7 +55,7 @@ fn complexity_and_nesting_handle_else_if_switches_and_closures_across_languages(
             "fn dispatch(x: u8) -> u8 { match x { 1 => 10, 2 => 20, _ => 0 } }\nfn with_closure(xs: &[i32]) -> usize { xs.iter().filter(|x| { if **x > 0 { if **x < 10 { return true; } } false }).count() }\n",
         ),
     ])?;
-    let metrics = collect_raw_structure_metrics(&parsed);
+    let metrics = collect_full_metrics(&parsed);
 
     let js_check = metrics[0]
         .functions
@@ -155,7 +168,7 @@ fn type_metrics_imports_and_public_items_are_accurate_across_languages() -> Resu
             ),
         ),
     ])?;
-    let m = collect_raw_structure_metrics(&parsed);
+    let m = collect_full_metrics(&parsed);
 
     assert_eq!(m[0].types[0].member_count, 2);
     assert_eq!(m[0].public_items, 2);
@@ -272,21 +285,26 @@ fn scan_parsed_structure_filters_wanted_rules_and_excludes_inline_tests() -> Res
         SourceFile::new("src/mod.py", py),
         SourceFile::new("src/lib.rs", rs),
     ])?;
-    let opts = StructureOptions {
+    let opts = ThresholdSettings {
+        max_file_lines: 2_000,
         max_function_lines: 3,
         max_function_complexity: 2,
         max_nesting_depth: 1,
         max_type_lines: 50,
         max_type_members: 50,
-        include_test_structure: false,
     };
 
     let only_redef =
-        scan_parsed_structure_with_metrics(&parsed, &opts, false, |r| r == Rule::RedefinedName)?;
+        scan_parsed_structure_with_metrics(&parsed, &opts, StructureMetricsMode::None, |r| {
+            r == Rule::RedefinedName
+        });
     assert_eq!(only_redef.detections.len(), 1);
     assert_eq!(only_redef.detections[0].kind, Rule::RedefinedName);
 
-    let rs_out = scan_parsed_structure_with_metrics(&parsed[1..], &opts, true, |_| true)?;
+    let rs_out =
+        scan_parsed_structure_with_metrics(&parsed[1..], &opts, StructureMetricsMode::Full, |_| {
+            true
+        });
     assert!(rs_out.detections.is_empty(), "{:?}", rs_out.detections);
     let file = &rs_out.raw_metrics.unwrap()[0];
     assert_eq!(file.public_items, 1);

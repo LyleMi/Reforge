@@ -104,10 +104,12 @@ fn changed_file_from_diff(path: &str, old: &str, new: &str) -> ChangedFile {
 }
 
 fn inline_findings(old: &str, new: &str) -> Vec<CheckFinding> {
+    let old_parsed = ParsedSource::parse(Path::new("src/lib.rs"), old);
+    let new_parsed = ParsedSource::parse(Path::new("src/lib.rs"), new);
     let mut out = Vec::new();
     check_rust_inline_test_weakening(
-        Some(old),
-        Some(new),
+        old_parsed.as_ref(),
+        new_parsed.as_ref(),
         &changed_file_from_diff("src/lib.rs", old, new),
         &mut out,
     );
@@ -115,10 +117,12 @@ fn inline_findings(old: &str, new: &str) -> Vec<CheckFinding> {
 }
 
 fn test_findings(path: &str, old: &str, new: &str) -> Vec<CheckFinding> {
+    let old_parsed = ParsedSource::parse(Path::new(path), old);
+    let new_parsed = ParsedSource::parse(Path::new(path), new);
     let mut out = Vec::new();
     check_test_file_weakening(
-        Some(old),
-        Some(new),
+        old_parsed.as_ref(),
+        new_parsed.as_ref(),
         &changed_file_from_diff(path, old, new),
         &mut out,
     );
@@ -300,8 +304,9 @@ fn catches_deleted_inline_test_modules_and_renamed_away_tests() {
     // Deleting entire .rs file with inline tests emits test_file_deleted; emptying dedicated test file emits test_module_deleted.
     let mut del_rs = changed_file_from_diff("src/lib.rs", old_panic, "");
     del_rs.is_deleted = true;
+    let old_panic_parsed = ParsedSource::parse(Path::new("src/lib.rs"), old_panic);
     let mut f3 = Vec::new();
-    check_rust_inline_test_weakening(Some(old_panic), None, &del_rs, &mut f3);
+    check_rust_inline_test_weakening(old_panic_parsed.as_ref(), None, &del_rs, &mut f3);
     assert_eq!(f3.len(), 1);
     assert!(f3[0].issue_id.contains("test_file_deleted"));
     assert!(
@@ -315,7 +320,8 @@ fn catches_deleted_inline_test_modules_and_renamed_away_tests() {
     );
 
     // Renamed-away test files and Rust files with inline tests.
-    use crate::check::git_diff::{DiffScope, DiffSource, TestGitRepo};
+    use crate::check::git_diff::{DiffScope, DiffSource};
+    use crate::test_support::TestGitRepo;
     let repo = TestGitRepo::new("tw-renames");
     repo.write("tests/test_auth.py", "def test_ok():\n    assert 1 == 1\n");
     repo.write("src/with_tests.rs", "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod t { #[test] fn ok() { assert_eq!(super::f(), 1); } }\n");
@@ -333,29 +339,22 @@ fn catches_deleted_inline_test_modules_and_renamed_away_tests() {
         e.renamed_from_outside_scan = out_from.map(Into::into);
         (p.to_string(), e)
     };
-    let scope = DiffScope {
-        source_label: "working-tree".into(),
-        diff_source: DiffSource::WorkingTree {
+    use std::collections::BTreeMap;
+    let scope = DiffScope::for_test(
+        "working-tree",
+        DiffSource::WorkingTree {
             git_root: repo.dir.clone(),
             has_head: true,
         },
-        scan_root: Some(repo.dir.clone()),
-        files: BTreeMap::from([
+        Some(repo.dir.clone()),
+        BTreeMap::from([
             ren("vendor/test_auth.py", Some("tests/test_auth.py"), None),
             ren("src/with_tests.rs.bak", Some("src/with_tests.rs"), None),
             ren("src/plain.rs.bak", Some("src/plain.rs"), None),
             ren("src/moved.rs", None, Some("other/tests/t.rs")),
         ]),
-        ..Default::default()
-    };
-    let ctx = GuardContext {
-        root: &repo.dir,
-        config_path: None,
-        config: &cfg,
-        scope: &scope,
-        selected_rules: &[],
-        allow_config_changes: false,
-    };
+    );
+    let ctx = CheckEvalContext::new(&repo.dir, None, &cfg, &scope, &[], false).unwrap();
     let mut findings = Vec::new();
     evaluate_test_weakening(&ctx, &mut findings).unwrap();
     for expected in [
@@ -400,7 +399,7 @@ fn symmetric_multiline_assertion_counting_and_anchor_line() {
     assert!(test_findings("tests/ml_ok.rs", old_ml, &new_ml).is_empty());
 
     // Disjoint removed hunks stay separate in snippet fallback.
-    let groups = vacuous::group_removed_hunks_with_start(&[
+    let groups = crate::check::git_diff::group_removed_hunks_with_start(&[
         removed(10, 10, 0, "assert_eq!(a, 1);"),
         removed(11, 10, 0, "assert_eq!(b, 2);"),
         removed(13, 11, 1, "assert_eq!(c, 3);"),

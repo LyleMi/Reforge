@@ -19,12 +19,6 @@ pub(crate) fn scan_macro_architecture(
         detections.extend(fragmentation::detect(root, parsed, dep_graph));
     }
 
-    detections.sort_by(|left, right| {
-        left.kind
-            .cmp(&right.kind)
-            .then(left.path.cmp(&right.path))
-            .then(left.line.cmp(&right.line))
-            .then(left.message.cmp(&right.message))
-    });
+    crate::evidence_analysis::sort_detections(&mut detections);
     detections
 }

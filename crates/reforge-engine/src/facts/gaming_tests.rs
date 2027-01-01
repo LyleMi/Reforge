@@ -5,6 +5,7 @@ fn extract_gaming(sources: &[SourceFile]) -> Vec<gaming::GamingFinding> {
     extract_workspace_facts(
         Path::new("."),
         &parsed,
+        &[],
         sources,
         FactExtractionPlan {
             architecture: false,
@@ -398,6 +399,7 @@ fn rust_cfg_test_items_plan_gating_and_lenient_parse_fallback_work() {
     let arch_only = extract_workspace_facts(
         Path::new("."),
         &parsed,
+        &[],
         &py,
         FactExtractionPlan {
             architecture: true,
@@ -412,6 +414,7 @@ fn rust_cfg_test_items_plan_gating_and_lenient_parse_fallback_work() {
     let none = extract_workspace_facts(
         Path::new("."),
         &parsed,
+        &[],
         &py,
         FactExtractionPlan {
             architecture: false,
@@ -426,7 +429,13 @@ fn rust_cfg_test_items_plan_gating_and_lenient_parse_fallback_work() {
         "src/broken.rs",
         "fn wrap(x: i32) -> i32 { real(x) }\npub fn entry(x: i32, m: &Map<&str, i32>) -> i32 { let _ = m.get(\"default_enabled\"); wrap(x) }\nfn bad( {\n",
     );
-    let facts = extract_workspace_facts(Path::new("."), &[], &[broken], FactExtractionPlan::all());
+    let facts = extract_workspace_facts(
+        Path::new("."),
+        &[],
+        &[],
+        &[broken],
+        FactExtractionPlan::all(),
+    );
     assert!(facts.capability_ast.iter().any(|a| {
         a.scopes
             .iter()

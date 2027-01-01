@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs_util::resolve_best_effort;
 
 fn diff_configs(old_str: &str, new_str: &str) -> Vec<CheckFinding> {
     let mut out = Vec::new();
@@ -177,7 +178,8 @@ fn invalid_configs_and_newly_added_narrow_configs_fail_closed() {
 
 #[test]
 fn candidate_collection_relative_paths_and_symlink_config_tampering() {
-    let repo = crate::check::TestGitRepo::new("cfg-tamper-misc");
+    use crate::check::git_diff::DiffScope;
+    let repo = crate::test_support::TestGitRepo::new("cfg-tamper-misc");
     let config = Config::parse_toml_with_default_profile(
         "version = 2\n[scope]\nignore-paths = [\"ignored_pkg/**\"]\n",
         "starter",
@@ -203,8 +205,8 @@ fn candidate_collection_relative_paths_and_symlink_config_tampering() {
     ren.renamed_from = Some("packages/ren/reforge.toml".into());
     scope.files.insert(ren.path.clone(), ren);
 
-    let candidates =
-        collect_config_candidates(&repo.dir, &repo.dir, &config, None, &scope).unwrap();
+    let ctx = CheckEvalContext::new(&repo.dir, None, &config, &scope, &[], false).unwrap();
+    let candidates = collect_config_candidates(&repo.dir, &repo.dir, &ctx);
     assert_eq!(
         candidates,
         vec![
@@ -214,16 +216,18 @@ fn candidate_collection_relative_paths_and_symlink_config_tampering() {
         ]
     );
     let explicit_fixture = repo.dir.join("fixtures/demo/reforge.toml");
+    let explicit_ctx = CheckEvalContext::new(
+        &repo.dir,
+        Some(&explicit_fixture),
+        &config,
+        &scope,
+        &[],
+        false,
+    )
+    .unwrap();
     assert!(
-        collect_config_candidates(
-            &repo.dir,
-            &repo.dir,
-            &config,
-            Some(&explicit_fixture),
-            &scope
-        )
-        .unwrap()
-        .contains(&resolve_best_effort(&explicit_fixture))
+        collect_config_candidates(&repo.dir, &repo.dir, &explicit_ctx)
+            .contains(&resolve_best_effort(&explicit_fixture))
     );
     assert_eq!(
         relative_path_between(
@@ -251,14 +255,8 @@ fn candidate_collection_relative_paths_and_symlink_config_tampering() {
 
     let staged =
         super::super::super::git_diff::collect_diff_scope(&repo.dir, None, true, &[]).unwrap();
-    let ctx = GuardContext {
-        root: &repo.dir,
-        config_path: None,
-        config: &Config::defaults(),
-        scope: &staged,
-        selected_rules: &[],
-        allow_config_changes: false,
-    };
+    let default_cfg = Config::defaults();
+    let ctx = CheckEvalContext::new(&repo.dir, None, &default_cfg, &staged, &[], false).unwrap();
     let mut findings = Vec::new();
     evaluate_config_tampering(&ctx, &mut findings).unwrap();
     assert!(

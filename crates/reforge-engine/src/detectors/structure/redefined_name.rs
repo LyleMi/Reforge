@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, VecDeque};
 
 use tree_sitter::Node;
 
-use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::evidence_analysis::{DetectedEvidenceInput, related_location};
 use crate::index::ParsedSourceFile;
 #[cfg(test)]
 use crate::index::{SourceFile, parse_source_files};
-use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, DetectedMeasurement, MetricId, Rule};
 
 /// Only direct lexical children are compared. Conditional definitions and
 /// decorated names are deliberately excluded: their binding semantics differ.
@@ -51,15 +51,17 @@ pub(super) fn scan(file: &ParsedSourceFile, detections: &mut Vec<DetectedEvidenc
                     lines
                         .into_iter()
                         .enumerate()
-                        .map(|(ord, line)| RelatedLocation {
-                            path: file.file.display_path.clone(),
-                            line,
-                            name: Some(qualified_name.clone()),
-                            entity_key: Some(format!(
-                                "redefined_name:{}:{qualified_name}#{}",
-                                file.file.display_path,
-                                ord + 1
-                            )),
+                        .map(|(ord, line)| {
+                            related_location(
+                                &file.file.display_path,
+                                line,
+                                Some(qualified_name.clone()),
+                                Some(format!(
+                                    "redefined_name:{}:{qualified_name}#{}",
+                                    file.file.display_path,
+                                    ord + 1
+                                )),
+                            )
                         })
                         .collect(),
                 )
@@ -67,6 +69,26 @@ pub(super) fn scan(file: &ParsedSourceFile, detections: &mut Vec<DetectedEvidenc
             );
         }
     }
+}
+
+fn unwrap_python_def<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, bool)> {
+    let is_decorated = node.kind() == "decorated_definition";
+    crate::lang::unwrap_python_decorated_def(node).map(|def| (def, is_decorated))
+}
+
+fn enqueue_def_body<'tree, 'source>(
+    definition: Node<'tree>,
+    scope_path: &[String],
+    source: &'source str,
+    scopes: &mut VecDeque<(Node<'tree>, Vec<String>)>,
+) -> Option<&'source str> {
+    let name = definition
+        .child_by_field_name("name")
+        .and_then(|node| node.utf8_text(source.as_bytes()).ok());
+    if let Some(body) = definition.child_by_field_name("body") {
+        scopes.push_back((body, extend_scope_path(scope_path, name)));
+    }
+    name
 }
 
 fn scope_definitions<'tree, 'source>(
@@ -78,25 +100,11 @@ fn scope_definitions<'tree, 'source>(
     let mut definitions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut cursor = scope.walk();
     for child in scope.named_children(&mut cursor) {
-        let is_decorated = child.kind() == "decorated_definition";
-        let definition = if is_decorated {
-            child.child_by_field_name("definition")
-        } else {
-            Some(child)
-        };
-        let Some(definition) = definition
-            .filter(|node| matches!(node.kind(), "function_definition" | "class_definition"))
-        else {
+        let Some((definition, is_decorated)) = unwrap_python_def(child) else {
             enqueue_nested_definition_bodies(child, scope_path, source, scopes);
             continue;
         };
-        let name = definition
-            .child_by_field_name("name")
-            .and_then(|node| node.utf8_text(source.as_bytes()).ok());
-        if let Some(body) = definition.child_by_field_name("body") {
-            scopes.push_back((body, extend_scope_path(scope_path, name)));
-        }
-        let Some(name) = name else {
+        let Some(name) = enqueue_def_body(definition, scope_path, source, scopes) else {
             continue;
         };
         if !is_decorated {
@@ -125,22 +133,8 @@ fn enqueue_nested_definition_bodies<'tree>(
 ) {
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        let definition = if matches!(child.kind(), "function_definition" | "class_definition") {
-            Some(child)
-        } else if child.kind() == "decorated_definition" {
-            child
-                .child_by_field_name("definition")
-                .filter(|def| matches!(def.kind(), "function_definition" | "class_definition"))
-        } else {
-            None
-        };
-        if let Some(def) = definition {
-            if let Some(body) = def.child_by_field_name("body") {
-                let name = def
-                    .child_by_field_name("name")
-                    .and_then(|n| n.utf8_text(source.as_bytes()).ok());
-                scopes.push_back((body, extend_scope_path(scope_path, name)));
-            }
+        if let Some((def, _)) = unwrap_python_def(child) {
+            enqueue_def_body(def, scope_path, source, scopes);
             continue;
         }
         enqueue_nested_definition_bodies(child, scope_path, source, scopes);

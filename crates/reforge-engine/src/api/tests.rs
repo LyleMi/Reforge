@@ -60,8 +60,7 @@ fn typed_config_validation_rules_and_suppressions_reject_invalid_inputs() {
     );
     assert!(
         cfg("[rules]\nenable = [\"reforge.codebase.large_file\"]")
-            .rules
-            .enabled
+            .effective_enabled_rules()
             .contains("reforge.codebase.large_file")
     );
     for (body, expected) in [
@@ -140,7 +139,7 @@ fn rule_profiles_wildcards_defaults_and_registry_invariants() {
     }
 
     assert_eq!(
-        profile_rules("starter").unwrap(),
+        crate::config::profile_rules("starter").unwrap(),
         vec![
             "reforge.codebase.large_file",
             "reforge.codebase.long_function",
@@ -148,7 +147,7 @@ fn rule_profiles_wildcards_defaults_and_registry_invariants() {
             "reforge.codebase.duplicate_file",
         ]
     );
-    let guard_rules = profile_rules("agent-guard").unwrap();
+    let guard_rules = crate::config::profile_rules("agent-guard").unwrap();
     assert_eq!(guard_rules.len(), total);
     assert_eq!(
         guard_rules.iter().collect::<BTreeSet<_>>().len(),
@@ -172,7 +171,7 @@ fn rule_profiles_wildcards_defaults_and_registry_invariants() {
     let explicit_over = cfg(
         "[rules]\nenforce = [\"reforge.codebase.large_file\"]\ndisable = [\"reforge.codebase.*\"]",
     );
-    assert!(explicit_over.rule_enforced("reforge.codebase.large_file"));
+    assert!(explicit_over.rule_enforced(crate::model::Rule::LargeFile));
     assert_eq!(
         explicit_over.effective_enabled_rules(),
         BTreeSet::from(["reforge.codebase.large_file".to_owned()])
@@ -194,12 +193,7 @@ fn presets_default_toml_scope_overrides_and_test_path_exports() {
         merged["codebase"]["preset"] = toml::Value::String(preset.into());
         let c = Config::from_toml_value(&merged).unwrap();
         assert_eq!(c.effective_thresholds().max_file_lines, expected);
-        assert_eq!(
-            c.effective_config(PathBuf::from("."), false)
-                .thresholds
-                .max_file_lines,
-            expected
-        );
+        assert_eq!(c.effective_config().thresholds.max_file_lines, expected);
     }
 
     for (path, expected) in [
@@ -220,7 +214,7 @@ fn presets_default_toml_scope_overrides_and_test_path_exports() {
         config.scope_ignore_paths(),
         &["vendor/**", "generated/**", "tmp/**"]
     );
-    let matched = presets::ignored_relative_paths(
+    let matched = crate::scan::ignored_relative_paths(
         &["vendor/**".into(), "gen/*.rs".into()],
         &[
             r".\vendor\dep.rs".into(),
@@ -379,11 +373,11 @@ fn rule_mutation_helpers_and_layered_resolution_follow_precedence() {
             4,
         ),
     ] {
-        let configured: toml::Value = toml::from_str(&format!("version = 2\n{body}\n")).unwrap();
+        let configured_toml = format!("version = 2\n{body}\n");
         let overrides: Vec<String> = raw_overrides.iter().map(|s| (*s).to_owned()).collect();
         let layered = Config::resolve_layered(LayeredConfigOptions {
             default_profile: Some("starter"),
-            configured: Some(&configured),
+            configured_toml: Some(&configured_toml),
             overrides: &overrides,
             ..Default::default()
         })

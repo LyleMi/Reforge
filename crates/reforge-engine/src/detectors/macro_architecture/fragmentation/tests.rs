@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::index::{SourceFile, parse_source_files};
-use crate::model::{DependencyGraphEdge, DependencyGraphNode, DetectedSubject, MetricId, Rule};
+use crate::model::{DependencyGraphEdge, DetectedSubject, MetricId, Rule};
 
 fn dep_graph_from_edges(edges: &[(&str, &str)]) -> DependencyGraphSnapshot {
     let mut nodes_set = BTreeSet::new();
@@ -15,16 +15,8 @@ fn dep_graph_from_edges(edges: &[(&str, &str)]) -> DependencyGraphSnapshot {
             to: to.to_string(),
         });
     }
-    let nodes = nodes_set
-        .into_iter()
-        .map(|path| DependencyGraphNode {
-            fan_in: graph_edges.iter().filter(|e| e.to == path).count(),
-            fan_out: graph_edges.iter().filter(|e| e.from == path).count(),
-            path,
-        })
-        .collect();
     DependencyGraphSnapshot {
-        nodes,
+        nodes: nodes_set.into_iter().collect(),
         edges: graph_edges,
     }
 }

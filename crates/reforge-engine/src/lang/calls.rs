@@ -2,7 +2,7 @@
 
 use tree_sitter::Node;
 
-use super::ast::is_comment_node_kind;
+use super::ast::{is_comment_node_kind, node_text_without_comments};
 use super::node_kinds::{CALL_EXPRESSION_KINDS, METHOD_CALL_KINDS};
 
 /// Returns `true` for call and macro invocation nodes, excluding object creations.
@@ -78,24 +78,27 @@ impl DelimiterDepth {
         match byte {
             b'(' => self.paren += 1,
             b')' => {
-                if self.paren == 0 {
+                if let Some(next) = self.paren.checked_sub(1) {
+                    self.paren = next;
+                } else {
                     return false;
                 }
-                self.paren -= 1;
             }
             b'[' => self.bracket += 1,
             b']' => {
-                if self.bracket == 0 {
+                if let Some(next) = self.bracket.checked_sub(1) {
+                    self.bracket = next;
+                } else {
                     return false;
                 }
-                self.bracket -= 1;
             }
             b'{' => self.brace += 1,
             b'}' => {
-                if self.brace == 0 {
+                if let Some(next) = self.brace.checked_sub(1) {
+                    self.brace = next;
+                } else {
                     return false;
                 }
-                self.brace -= 1;
             }
             _ => {}
         }
@@ -103,15 +106,8 @@ impl DelimiterDepth {
     }
 
     fn step(&mut self, byte: u8) {
-        match byte {
-            b'(' => self.paren += 1,
-            b')' => self.paren = self.paren.saturating_sub(1),
-            b'[' => self.bracket += 1,
-            b']' => self.bracket = self.bracket.saturating_sub(1),
-            b'{' => self.brace += 1,
-            b'}' => self.brace = self.brace.saturating_sub(1),
-            _ => {}
-        }
+        // Top-level callee scanners clamp unmatched closing delimiters at zero.
+        let _ = self.step_checked(byte);
     }
 }
 
@@ -302,51 +298,6 @@ pub(crate) fn unwrap_argument_wrapper<'tree>(mut node: Node<'tree>) -> Node<'tre
         node = inner;
     }
     node
-}
-
-fn collect_comment_ranges(node: Node<'_>, out: &mut Vec<std::ops::Range<usize>>) {
-    if is_comment_node_kind(node.kind()) {
-        out.push(node.byte_range());
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_comment_ranges(child, out);
-    }
-}
-
-fn node_text_without_comments(node: Node<'_>, source: &str) -> Option<String> {
-    let range = node.byte_range();
-    let raw = source.get(range.clone())?;
-    let may_have_comment = ["/*", "//", "#", "--", "/-"]
-        .iter()
-        .any(|m| raw.contains(m));
-    let mut comments = Vec::new();
-    if may_have_comment {
-        collect_comment_ranges(node, &mut comments);
-    }
-    if comments.is_empty() {
-        let trimmed = raw.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
-    let mut out = String::with_capacity(raw.len());
-    let mut cursor = range.start;
-    for comment in comments {
-        if comment.start > cursor
-            && let Some(slice) = source.get(cursor..comment.start)
-        {
-            out.push_str(slice);
-        }
-        out.push(' ');
-        cursor = cursor.max(comment.end);
-    }
-    if cursor < range.end
-        && let Some(tail) = source.get(cursor..range.end)
-    {
-        out.push_str(tail);
-    }
-    let trimmed = out.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]

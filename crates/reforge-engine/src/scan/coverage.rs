@@ -1,22 +1,48 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use reforge_schema::{CoverageLimitation, CoverageObservation, CoverageStatus, RuleExecution};
+use reforge_schema::{
+    CoverageLimitation, CoverageObservation, CoverageStatus, LIMITATION_POLICY_NOT_CONFIGURED,
+    LIMITATION_UNSUPPORTED_LANGUAGE, RuleExecution,
+};
 
-use crate::index::SourceFile;
-use crate::model::{CoveragePolicyRequirement, ObservationSource, Rule, RuleSpec, SourceFailure};
+use crate::config::Config;
+use crate::lang::language_name_for_path;
+use crate::manifest::RuleSpec;
+use crate::model::{
+    ObservationSource, Rule, RuleConfigBinding, parse_failure_limitation,
+    source_read_failure_limitation,
+};
 
-use super::WorkspaceIndex;
+use super::{ExecutionPlan, WorkspaceIndex};
 
 pub(super) fn coverage(
     scan: &WorkspaceIndex,
     manifest: &[RuleSpec],
-    architecture_configured: bool,
+    plan: ExecutionPlan,
+    config: &Config,
 ) -> BTreeMap<Rule, RuleExecution> {
+    let mut language_source_counts = BTreeMap::<&'static str, usize>::new();
+    for s in &scan.codebase_sources {
+        if let Some(lang) = language_name_for_path(&s.path) {
+            *language_source_counts.entry(lang).or_insert(0) += 1;
+        }
+    }
+    let mut language_total_counts = language_source_counts.clone();
+    let mut has_unknown_language_source_failure = false;
+    for f in &scan.source_failures {
+        match language_name_for_path(Path::new(f.path.as_str())) {
+            Some(lang) => *language_total_counts.entry(lang).or_insert(0) += 1,
+            None => has_unknown_language_source_failure = true,
+        }
+    }
     let context = CoverageContext {
         scan,
-        architecture_configured,
-        detected_languages: coverage_languages(&scan.codebase_sources, &scan.source_failures),
+        plan,
+        config,
+        language_source_counts,
+        language_total_counts,
+        has_unknown_language_source_failure,
     };
     manifest
         .iter()
@@ -26,50 +52,46 @@ pub(super) fn coverage(
 
 struct CoverageContext<'a> {
     scan: &'a WorkspaceIndex,
-    architecture_configured: bool,
-    detected_languages: BTreeSet<String>,
-}
-
-fn coverage_languages(
-    source_files: &[SourceFile],
-    source_failures: &[SourceFailure],
-) -> BTreeSet<String> {
-    source_files
-        .iter()
-        .map(|s| s.path.as_path())
-        .chain(source_failures.iter().map(|f| Path::new(f.path.as_str())))
-        .filter_map(detected_language)
-        .collect()
+    plan: ExecutionPlan,
+    config: &'a Config,
+    language_source_counts: BTreeMap<&'static str, usize>,
+    language_total_counts: BTreeMap<&'static str, usize>,
+    has_unknown_language_source_failure: bool,
 }
 
 impl CoverageContext<'_> {
+    fn not_applicable(
+        &self,
+        entry: &RuleSpec,
+        limitations: Vec<CoverageLimitation>,
+    ) -> RuleExecution {
+        RuleExecution {
+            status: CoverageStatus::NotApplicable,
+            maturity: entry.maturity,
+            enabled_source: self.config.rule_activation(entry.kind),
+            observations: Vec::new(),
+            limitations,
+        }
+    }
+
     fn rule_execution(&self, entry: &RuleSpec) -> RuleExecution {
-        let maturity = entry.maturity;
-        let missing_policy = matches!(
-            entry.coverage_policy,
-            CoveragePolicyRequirement::ArchitectureContract
-        ) && !self.architecture_configured;
+        if entry.analysis == reforge_schema::ANALYSIS_CODEBASE && !self.plan.wants(entry.kind) {
+            return self.not_applicable(entry, Vec::new());
+        }
+        let missing_policy = entry.config_binding == RuleConfigBinding::Architecture
+            && self.config.architecture.is_empty();
         if missing_policy {
-            return RuleExecution {
-                status: CoverageStatus::NotApplicable,
-                maturity,
-                enabled_source: reforge_schema::RuleActivation::Internal,
-                observations: Vec::new(),
-                limitations: vec![CoverageLimitation {
-                    code: "policy_not_configured".into(),
+            return self.not_applicable(
+                entry,
+                vec![CoverageLimitation {
+                    code: LIMITATION_POLICY_NOT_CONFIGURED.into(),
                     count: 1,
                     message: "no architecture contract policy is configured".into(),
                 }],
-            };
+            );
         }
         if !self.detector_runtime_applicable(entry) {
-            return RuleExecution {
-                status: CoverageStatus::NotApplicable,
-                maturity,
-                enabled_source: reforge_schema::RuleActivation::Internal,
-                observations: Vec::new(),
-                limitations: Vec::new(),
-            };
+            return self.not_applicable(entry, Vec::new());
         }
         let limitations = self.rule_limitations(entry);
         RuleExecution {
@@ -78,8 +100,8 @@ impl CoverageContext<'_> {
             } else {
                 CoverageStatus::Partial
             },
-            maturity,
-            enabled_source: reforge_schema::RuleActivation::Internal,
+            maturity: entry.maturity,
+            enabled_source: self.config.rule_activation(entry.kind),
             observations: vec![CoverageObservation {
                 name: entry.observation_source.metric_name().into(),
                 count: self.observation_count(entry),
@@ -91,32 +113,15 @@ impl CoverageContext<'_> {
 
     fn observation_count(&self, entry: &RuleSpec) -> usize {
         match entry.observation_source {
-            ObservationSource::Repositories => 1,
-            ObservationSource::Directories if is_language_neutral(entry) => {
-                self.scan.stats.directories_scanned
-            }
-            ObservationSource::Directories => self
-                .scan
-                .codebase_sources
-                .iter()
-                .filter(|s| rule_supports_path(entry, &s.path))
-                .map(|s| {
-                    Path::new(&s.display_path)
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                })
-                .collect::<BTreeSet<_>>()
-                .len(),
-            ObservationSource::Files if is_language_neutral(entry) => {
+            ObservationSource::Files if entry.is_language_neutral() => {
                 self.scan.stats.source_files_analyzed
             }
             ObservationSource::Files => self
-                .scan
-                .codebase_sources
+                .language_source_counts
                 .iter()
-                .filter(|s| rule_supports_path(entry, &s.path))
-                .count(),
+                .filter(|(lang, _)| entry.supports_language(lang))
+                .map(|(_, count)| *count)
+                .sum(),
             ObservationSource::Functions => self
                 .scan
                 .raw_metrics
@@ -136,7 +141,7 @@ impl CoverageContext<'_> {
                 .dependency_graph
                 .nodes
                 .iter()
-                .filter(|n| rule_supports_path(entry, Path::new(&n.path)))
+                .filter(|path| rule_supports_path(entry, Path::new(path)))
                 .count(),
         }
     }
@@ -153,21 +158,13 @@ impl CoverageContext<'_> {
             .scan
             .source_failures
             .iter()
-            .filter(|f| failure_relevant(entry, detected_language(Path::new(&f.path)).as_deref()))
+            .filter(|f| failure_relevant(entry, language_name_for_path(Path::new(&f.path))))
             .count();
         if entry.requires_ast && parse_failures > 0 {
-            limitations.push(CoverageLimitation {
-                code: "parse_failure".into(),
-                count: parse_failures,
-                message: "source files could not be parsed".into(),
-            });
+            limitations.push(parse_failure_limitation(parse_failures));
         }
         if source_failures > 0 {
-            limitations.push(CoverageLimitation {
-                code: "source_read_failure".into(),
-                count: source_failures,
-                message: "source files could not be read".into(),
-            });
+            limitations.push(source_read_failure_limitation(source_failures));
         }
         if let Some(unsupported) = self.unsupported_language_limitation(entry) {
             limitations.push(unsupported);
@@ -185,36 +182,23 @@ impl CoverageContext<'_> {
     }
 
     fn unsupported_language_limitation(&self, entry: &RuleSpec) -> Option<CoverageLimitation> {
-        if is_language_neutral(entry) {
+        if entry.is_language_neutral() {
             return None;
         }
         let mut count = 0usize;
-        let mut languages = BTreeSet::new();
-        for path in self
-            .scan
-            .codebase_sources
-            .iter()
-            .map(|s| s.path.as_path())
-            .chain(
-                self.scan
-                    .source_failures
-                    .iter()
-                    .map(|f| Path::new(f.path.as_str())),
-            )
-        {
-            if let Some(lang) = detected_language(path)
-                && !entry.language_capabilities.contains_key(&lang)
-            {
-                count += 1;
-                languages.insert(lang);
+        let mut languages = Vec::new();
+        for (&lang, &lang_count) in &self.language_total_counts {
+            if !entry.supports_language(lang) {
+                count += lang_count;
+                languages.push(lang);
             }
         }
         if count == 0 {
             return None;
         }
-        let list = languages.into_iter().collect::<Vec<_>>().join(", ");
+        let list = languages.join(", ");
         Some(CoverageLimitation {
-            code: "unsupported_language".into(),
+            code: LIMITATION_UNSUPPORTED_LANGUAGE.into(),
             count,
             message: format!(
                 "rule does not analyze {count} source file(s) in unsupported language(s): {list}"
@@ -223,45 +207,31 @@ impl CoverageContext<'_> {
     }
 
     fn detector_runtime_applicable(&self, entry: &RuleSpec) -> bool {
-        entry.language_capabilities.keys().any(|lang| {
-            matches!(lang.as_str(), "repository" | "language_neutral_paths")
-                || self.detected_languages.contains(lang)
-        }) || self
-            .scan
-            .source_failures
-            .iter()
-            .any(|f| detected_language(Path::new(&f.path)).is_none())
+        entry.is_language_neutral()
+            || self
+                .language_total_counts
+                .keys()
+                .any(|lang| entry.supports_language(lang))
+            || self.has_unknown_language_source_failure
     }
 }
 
-fn is_language_neutral(entry: &RuleSpec) -> bool {
-    entry
-        .language_capabilities
-        .contains_key("language_neutral_paths")
-        || entry.language_capabilities.contains_key("repository")
-}
-
 fn rule_supports_path(entry: &RuleSpec, path: &Path) -> bool {
-    is_language_neutral(entry)
-        || detected_language(path)
-            .is_some_and(|lang| entry.language_capabilities.contains_key(&lang))
+    entry.is_language_neutral()
+        || language_name_for_path(path).is_some_and(|lang| entry.supports_language(lang))
 }
 
 fn failure_relevant(entry: &RuleSpec, language: Option<&str>) -> bool {
-    is_language_neutral(entry)
-        || language.is_none_or(|lang| entry.language_capabilities.contains_key(lang))
-}
-
-fn detected_language(path: &Path) -> Option<String> {
-    crate::lang::language_name_for_path(path).map(str::to_owned)
+    entry.is_language_neutral() || language.is_none_or(|lang| entry.supports_language(lang))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::SourceFile;
     use crate::manifest::rule_registry;
     use crate::model::{
-        DependencyGraphNode, DependencyGraphSnapshot, FunctionRawMetric, RawMetrics, RunStats,
+        DependencyGraphSnapshot, FunctionRawMetric, RawMetrics, RunStats, SourceFailure,
         TypeRawMetric,
     };
 
@@ -311,11 +281,7 @@ mod tests {
             dependency_graph: DependencyGraphSnapshot {
                 nodes: ["src/app.py", "src/lib.rs", "src/main.go"]
                     .into_iter()
-                    .map(|p| DependencyGraphNode {
-                        path: p.into(),
-                        fan_in: 0,
-                        fan_out: 0,
-                    })
+                    .map(String::from)
                     .collect(),
                 ..Default::default()
             },
@@ -325,7 +291,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let result = coverage(&scan, rule_registry(), false);
+        let plan = ExecutionPlan {
+            codebase: true,
+            collect_raw_metrics: false,
+            selected_rules: [true; Rule::ALL.len()],
+        };
+        let result = coverage(&scan, rule_registry(), plan, &Config::defaults());
 
         assert_eq!(result[&Rule::RedefinedName].observations[0].count, 1);
         assert_eq!(result[&Rule::DependencyCycle].observations[0].count, 2);

@@ -1,9 +1,9 @@
 use tree_sitter::Node;
 
 use crate::facts::context::FileCommentMap;
-use crate::index::ParsedSourceFile;
 use crate::lang::{
-    FUNCTION_ITEM, LanguageSpec, comment_body, is_comment_node_kind, terminal_callee_name,
+    FUNCTION_ITEM, enclosing_rust_impl_trait, extract_callee_text, first_non_comment_named_child,
+    identifier_like, is_comment_node_kind, node_trimmed_text, terminal_callee_name,
     unwrap_argument_wrapper,
 };
 
@@ -57,81 +57,42 @@ const BENIGN_RUST_DISCARD_LEAVES: &[&str] = &[
     "expect",
 ];
 
-pub(super) fn extract_rust_silent_swallows(
+pub(super) fn visit_rust_swallow_node(
+    node: Node<'_>,
+    source: &str,
     path: &str,
-    parsed: &ParsedSourceFile,
-    spec: &'static LanguageSpec,
     comments: &FileCommentMap,
     out: &mut Vec<GamingFinding>,
 ) {
-    RustSwallowContext {
-        source: parsed.file.source.as_ref(),
-        spec,
-        path,
-        comments,
-    }
-    .walk(parsed.tree.root_node(), out);
-}
-
-struct RustSwallowContext<'a> {
-    source: &'a str,
-    spec: &'static LanguageSpec,
-    path: &'a str,
-    comments: &'a FileCommentMap,
-}
-
-impl RustSwallowContext<'_> {
-    fn walk(&self, node: Node<'_>, out: &mut Vec<GamingFinding>) {
-        if self.spec.is_inline_test_item(node, self.source)
-            || is_comment_node_kind(node.kind())
-            || is_rust_drop_method(node, self.source)
-        {
-            return;
-        }
-        let finding = match node.kind() {
-            "match_arm" => check_rust_err_arm(node, self.source),
-            "if_expression" => check_rust_if_let_ok(node, self.source),
-            "expression_statement" => node
-                .named_child(0)
-                .and_then(|e| check_dot_ok_call(e, self.source)),
-            "let_declaration" => check_rust_let_underscore(node, self.source),
-            _ => None,
-        };
-        if let Some(msg) = finding {
-            let (start, end) = (node.start_position().row + 1, node.end_position().row + 1);
-            if !has_nearby_comment(start, end, self.comments, None, is_substantive_comment) {
-                push_gaming(out, GamingKind::SilentSwallow, self.path, start, msg);
-            }
-        }
-        let mut c = node.walk();
-        for ch in node.named_children(&mut c) {
-            self.walk(ch, out);
+    let finding = match node.kind() {
+        "match_arm" => check_rust_err_arm(node, source),
+        "if_expression" => check_rust_if_let_ok(node, source),
+        "expression_statement" => node
+            .named_child(0)
+            .and_then(|e| check_dot_ok_call(e, source)),
+        "let_declaration" => check_rust_let_underscore(node, source),
+        _ => None,
+    };
+    if let Some(msg) = finding {
+        let (start, end) = (node.start_position().row + 1, node.end_position().row + 1);
+        if !has_nearby_comment(start, end, comments, None, is_substantive_comment) {
+            push_gaming(out, GamingKind::SilentSwallow, path, start, msg);
         }
     }
 }
 
-fn is_rust_drop_method(node: Node<'_>, source: &str) -> bool {
+pub(super) fn is_rust_drop_method(node: Node<'_>, source: &str) -> bool {
     if node.kind() != FUNCTION_ITEM
         || node
             .child_by_field_name("name")
-            .and_then(|n| n.utf8_text(source.as_bytes()).ok())
-            .map(str::trim)
+            .and_then(|n| node_trimmed_text(n, source))
             != Some("drop")
     {
         return false;
     }
-    let mut cur = node.parent();
-    while let Some(p) = cur {
-        if p.kind() == "impl_item" {
-            return p
-                .child_by_field_name("trait")
-                .and_then(|t| t.utf8_text(source.as_bytes()).ok())
-                .map(str::trim)
-                .is_some_and(|t| t == "Drop" || t.ends_with("::Drop"));
-        }
-        cur = p.parent();
-    }
-    false
+    enclosing_rust_impl_trait(node)
+        .and_then(|t| node_trimmed_text(t, source))
+        .is_some_and(|t| t == "Drop" || t.ends_with("::Drop"))
 }
 
 fn check_rust_err_arm(arm: Node<'_>, source: &str) -> Option<String> {
@@ -141,8 +102,8 @@ fn check_rust_err_arm(arm: Node<'_>, source: &str) -> Option<String> {
     }
     let binding = find_err_discard_binding(pattern, source)?;
     let value = arm.child_by_field_name("value")?;
-    let empty = value.kind() == "unit_expression"
-        || (value.kind() == "block" && block_is_silent(value, source));
+    let empty =
+        value.kind() == "unit_expression" || (value.kind() == "block" && block_is_silent(value));
     empty.then(|| {
         format!("Rust `Err({binding})` match arm silently discards errors without explanation")
     })
@@ -196,12 +157,7 @@ fn single_tuple_pattern_arg<'a>(
 }
 
 fn is_discard_binding(pat: &str) -> bool {
-    pat == "_"
-        || pat == ".."
-        || (pat.starts_with('_')
-            && pat
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    pat == "_" || pat == ".." || (pat.starts_with('_') && identifier_like(pat))
 }
 
 fn check_rust_if_let_ok(node: Node<'_>, source: &str) -> Option<String> {
@@ -216,40 +172,17 @@ fn check_rust_if_let_ok(node: Node<'_>, source: &str) -> Option<String> {
         .filter(|p| p.kind() == "tuple_struct_pattern")?;
     let is_ok_discard = single_tuple_pattern_arg(pat, source, "Ok")
         .is_some_and(|p| p == "()" || is_discard_binding(p));
-    (is_ok_discard && block_is_silent(node.child_by_field_name("consequence")?, source)).then(
-        || {
-            "Rust `if let Ok(...)` with empty body silently discards errors without explanation"
-                .into()
-        },
-    )
+    (is_ok_discard && block_is_silent(node.child_by_field_name("consequence")?)).then(|| {
+        "Rust `if let Ok(...)` with empty body silently discards errors without explanation".into()
+    })
 }
 
-fn block_is_silent(block: Node<'_>, source: &str) -> bool {
-    let mut c = block.walk();
-    for ch in block.children(&mut c) {
-        if is_comment_node_kind(ch.kind()) {
-            if ch
-                .utf8_text(source.as_bytes())
-                .ok()
-                .is_some_and(|raw| is_substantive_comment(&comment_body(raw)))
-            {
-                return false;
-            }
-        } else if ch.is_named() {
-            return false;
-        }
-    }
-    true
+fn block_is_silent(block: Node<'_>) -> bool {
+    first_non_comment_named_child(block).is_none()
 }
 
 fn check_rust_let_underscore(decl: Node<'_>, source: &str) -> Option<String> {
-    if decl
-        .child_by_field_name("pattern")?
-        .utf8_text(source.as_bytes())
-        .ok()
-        .map(str::trim)
-        != Some("_")
-    {
+    if node_trimmed_text(decl.child_by_field_name("pattern")?, source) != Some("_") {
         return None;
     }
     let value = unwrap_argument_wrapper(decl.child_by_field_name("value")?);
@@ -260,12 +193,8 @@ fn check_rust_let_underscore(decl: Node<'_>, source: &str) -> Option<String> {
     if inner.kind() != "call_expression" {
         return None;
     }
-    let callee = inner
-        .child_by_field_name("function")?
-        .utf8_text(source.as_bytes())
-        .ok()?
-        .trim();
-    (!callee.is_empty() && !is_benign_discard(callee)).then(|| {
+    let callee = extract_callee_text(inner, source)?;
+    (!is_benign_discard(&callee)).then(|| {
         format!("Rust `let _ = ...;` silently discards the return value/error of `{callee}(...)` without explanation")
     })
 }
@@ -277,24 +206,19 @@ fn check_dot_ok_call(expr: Node<'_>, source: &str) -> Option<String> {
     let func = expr
         .child_by_field_name("function")
         .filter(|f| f.kind() == "field_expression")?;
-    let method = func
-        .child_by_field_name("field")?
-        .utf8_text(source.as_bytes())
-        .ok()?
-        .trim();
+    let method = node_trimmed_text(func.child_by_field_name("field")?, source)?;
     if !matches!(method, "ok" | "is_ok" | "is_err")
         || expr.child_by_field_name("arguments")?.named_child_count() != 0
     {
         return None;
     }
     let recv = unwrap_await(func.child_by_field_name("value")?);
-    let callee_node = if recv.kind() == "call_expression" {
-        recv.child_by_field_name("function").unwrap_or(recv)
+    let callee = if recv.kind() == "call_expression" {
+        extract_callee_text(recv, source)?
     } else {
-        recv
+        node_trimmed_text(recv, source)?.to_string()
     };
-    let callee = callee_node.utf8_text(source.as_bytes()).ok()?.trim();
-    (!callee.is_empty() && !is_benign_discard(callee)).then(|| {
+    (!is_benign_discard(&callee)).then(|| {
         format!(
             "Rust statement `.{method}();` silently discards a Result error without explanation"
         )

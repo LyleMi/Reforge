@@ -5,13 +5,168 @@ use tree_sitter::{Node, Tree};
 
 use crate::index::ParsedSourceFile;
 use crate::lang::{
-    ATTRIBUTE_KIND, LanguageFamily, decode_ast_string_literal, expand_rust_use_argument,
-    is_comment_node_kind, preceding_rust_attributes,
+    DepGraphSpec, LanguageFamily, child_by_kind, decode_ast_string_literal,
+    expand_rust_use_argument, non_comment_named_children, preceding_rust_attributes,
 };
 use crate::pathing::{
     normalize_lookup_path, rust_crate_root as shared_rust_crate_root,
-    rust_module_directory as shared_rust_module_directory,
+    rust_module_directory as shared_rust_module_directory, walk_up_within_root,
 };
+
+use super::super::DependencyGraph;
+use super::{ResolutionContext, resolve_file_candidate, resolve_module_path};
+
+pub(super) struct RustResolutionIndex<'a> {
+    deps: BTreeMap<&'a str, RustFileDependencies>,
+    module_contexts: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl<'a> RustResolutionIndex<'a> {
+    pub(super) fn build(
+        parsed_by_path: &BTreeMap<&'a str, &ParsedSourceFile>,
+        index: &BTreeMap<PathBuf, String>,
+    ) -> Self {
+        let deps = collect_rust_file_dependencies(parsed_by_path);
+        let module_contexts = rust_module_contexts(parsed_by_path, &deps, index);
+        Self {
+            deps,
+            module_contexts,
+        }
+    }
+}
+
+pub(super) fn add_rust_dependencies(
+    ctx: &ResolutionContext<'_>,
+    parsed: &ParsedSourceFile,
+    dep_spec: DepGraphSpec,
+    rust_index: &RustResolutionIndex<'_>,
+    graph: &mut DependencyGraph,
+) -> usize {
+    let source = &parsed.file;
+    let Some(deps) = rust_index.deps.get(source.display_path.as_str()) else {
+        return 0;
+    };
+    let mut unresolved = 0;
+    for included in &deps.includes {
+        match source
+            .path
+            .parent()
+            .and_then(|parent| resolve_file_candidate(&parent.join(included), dep_spec, ctx.index))
+        {
+            Some(target) => graph.add_edge(source.display_path.clone(), target),
+            None => unresolved += 1,
+        }
+    }
+    let crate_root = shared_rust_crate_root(
+        &source.path,
+        |candidate| ctx.index.contains_key(candidate),
+        ctx.root,
+    );
+    let module_dir = resolve_rust_module_dir(&source.path, &rust_index.module_contexts, ctx.index);
+    let source_parent = source.path.parent().unwrap_or_else(|| Path::new(""));
+
+    for module in &deps.modules {
+        let target = match module {
+            RustModuleSpecifier::Standard { inline_path, name } => {
+                let base =
+                    resolve_rust_inline_mod_dir(source_parent, &module_dir, inline_path, false);
+                resolve_file_candidate(&base.join(name), dep_spec, ctx.index)
+            }
+            RustModuleSpecifier::PathOverride { inline_path, path } => {
+                let base =
+                    resolve_rust_inline_mod_dir(source_parent, &module_dir, inline_path, true);
+                resolve_file_candidate(&base.join(path), dep_spec, ctx.index)
+            }
+        };
+        match target {
+            Some(target) => graph.add_edge(source.display_path.clone(), target),
+            None => unresolved += 1,
+        }
+    }
+
+    for (inline_path, segments) in &deps.uses {
+        if let Some(target) = resolve_rust_use_path(
+            segments,
+            inline_path,
+            source_parent,
+            &crate_root,
+            &module_dir,
+            dep_spec,
+            ctx.index,
+        ) {
+            graph.add_edge(source.display_path.clone(), target);
+        }
+    }
+
+    unresolved
+}
+
+fn resolve_rust_use_path(
+    segments: &[String],
+    inline_path: &[InlineModSegment],
+    source_parent: &Path,
+    crate_root: &Path,
+    module_dir: &Path,
+    dep_spec: DepGraphSpec,
+    index: &BTreeMap<PathBuf, String>,
+) -> Option<String> {
+    match segments.first()?.as_str() {
+        "crate" => resolve_rust_prefix(crate_root, &segments[1..], dep_spec, index),
+        "super" => resolve_rust_super_use(
+            segments,
+            inline_path,
+            source_parent,
+            crate_root,
+            module_dir,
+            dep_spec,
+            index,
+        ),
+        "self" => {
+            let current_dir =
+                resolve_rust_inline_mod_dir(source_parent, module_dir, inline_path, false);
+            resolve_rust_prefix(&current_dir, &segments[1..], dep_spec, index)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_rust_prefix(
+    base_dir: &Path,
+    rest: &[String],
+    dep_spec: DepGraphSpec,
+    index: &BTreeMap<PathBuf, String>,
+) -> Option<String> {
+    if rest.is_empty() {
+        return None;
+    }
+    resolve_module_path(base_dir, rest.iter().map(String::as_str), dep_spec, index)
+}
+
+fn resolve_rust_super_use(
+    segments: &[String],
+    inline_path: &[InlineModSegment],
+    source_parent: &Path,
+    crate_root: &Path,
+    module_dir: &Path,
+    dep_spec: DepGraphSpec,
+    index: &BTreeMap<PathBuf, String>,
+) -> Option<String> {
+    let super_count = segments.iter().take_while(|seg| *seg == "super").count();
+    let base = if super_count <= inline_path.len() {
+        let remaining = &inline_path[..inline_path.len() - super_count];
+        resolve_rust_inline_mod_dir(source_parent, module_dir, remaining, false)
+    } else {
+        walk_up_within_root(module_dir, crate_root, super_count - inline_path.len())?
+    };
+    // Intentionally resolves only sibling/descendant modules under `base` and does NOT emit
+    // a child->parent back-edge for `use super::*` / `use super::ParentItem`, preventing false
+    // cycles on idiomatic Rust parent `mod child;` + child `use super::...` layouts.
+    resolve_rust_prefix(&base, &segments[super_count..], dep_spec, index)
+}
+
+fn strip_raw_ident(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InlineModSegment {
@@ -31,7 +186,7 @@ pub(super) enum RustModuleSpecifier {
     },
 }
 
-pub(super) fn resolve_rust_inline_mod_dir(
+fn resolve_rust_inline_mod_dir(
     source_parent: &Path,
     file_module_dir: &Path,
     inline_path: &[InlineModSegment],
@@ -45,15 +200,12 @@ pub(super) fn resolve_rust_inline_mod_dir(
         };
     }
     let mut dir = match &inline_path[0] {
-        InlineModSegment::Name(seg) => file_module_dir.join(seg.strip_prefix("r#").unwrap_or(seg)),
+        InlineModSegment::Name(seg) => file_module_dir.join(seg),
         InlineModSegment::PathOverride(seg) => source_parent.join(seg),
     };
     for segment in &inline_path[1..] {
         match segment {
-            InlineModSegment::Name(seg) => {
-                dir = dir.join(seg.strip_prefix("r#").unwrap_or(seg));
-            }
-            InlineModSegment::PathOverride(seg) => {
+            InlineModSegment::Name(seg) | InlineModSegment::PathOverride(seg) => {
                 dir = dir.join(seg);
             }
         }
@@ -104,6 +256,19 @@ fn record_pass_context(
     }
 }
 
+fn resolve_rust_module_dir(
+    source_path: &Path,
+    contexts: &BTreeMap<PathBuf, PathBuf>,
+    index: &BTreeMap<PathBuf, String>,
+) -> PathBuf {
+    contexts
+        .get(&normalize_lookup_path(source_path))
+        .cloned()
+        .unwrap_or_else(|| {
+            shared_rust_module_directory(source_path, |candidate| index.contains_key(candidate))
+        })
+}
+
 pub(super) fn rust_module_contexts(
     parsed_by_path: &BTreeMap<&str, &ParsedSourceFile>,
     rust_deps: &BTreeMap<&str, RustFileDependencies>,
@@ -122,11 +287,7 @@ pub(super) fn rust_module_contexts(
             let Some(parent) = source.path.parent() else {
                 continue;
             };
-            let normalized_source = normalize_lookup_path(&source.path);
-            let context = contexts
-                .get(&normalized_source)
-                .cloned()
-                .unwrap_or_else(|| rust_module_directory(&source.path, index));
+            let context = resolve_rust_module_dir(&source.path, &contexts, index);
             for included in &deps.includes {
                 let included = normalize_lookup_path(&parent.join(included));
                 if index.contains_key(&included) {
@@ -161,18 +322,6 @@ pub(super) fn rust_module_contexts(
     contexts
 }
 
-pub(super) fn rust_module_directory(path: &Path, index: &BTreeMap<PathBuf, String>) -> PathBuf {
-    shared_rust_module_directory(path, |candidate| index.contains_key(candidate))
-}
-
-pub(super) fn rust_crate_root(
-    source_path: &Path,
-    index: &BTreeMap<PathBuf, String>,
-    root: &Path,
-) -> PathBuf {
-    shared_rust_crate_root(source_path, |candidate| index.contains_key(candidate), root)
-}
-
 pub(super) fn extract_rust_file_dependencies(tree: &Tree, source: &str) -> RustFileDependencies {
     let mut deps = RustFileDependencies::default();
     let mut inline_stack = Vec::new();
@@ -201,7 +350,9 @@ fn walk_rust_file_dependencies(
             if let Some(body) = node.child_by_field_name("body") {
                 let segment = match (path_attr, name) {
                     (Some(override_dir), _) => Some(InlineModSegment::PathOverride(override_dir)),
-                    (None, Some(mod_name)) => Some(InlineModSegment::Name(mod_name.to_string())),
+                    (None, Some(mod_name)) => Some(InlineModSegment::Name(
+                        strip_raw_ident(mod_name).to_string(),
+                    )),
                     (None, None) => None,
                 };
                 if let Some(seg) = segment {
@@ -219,7 +370,7 @@ fn walk_rust_file_dependencies(
                     },
                     None => RustModuleSpecifier::Standard {
                         inline_path: inline_stack.clone(),
-                        name: name.to_string(),
+                        name: strip_raw_ident(name).to_string(),
                     },
                 };
                 deps.modules.push(spec);
@@ -233,6 +384,11 @@ fn walk_rust_file_dependencies(
                         segments.pop();
                     }
                     if !segments.is_empty() {
+                        for seg in &mut segments {
+                            if let Some(stripped) = seg.strip_prefix("r#") {
+                                *seg = stripped.to_string();
+                            }
+                        }
                         deps.uses.push((inline_stack.clone(), segments));
                     }
                 }
@@ -260,36 +416,16 @@ fn walk_rust_file_dependencies(
 }
 
 fn rust_path_attribute(node: Node<'_>, source: &str) -> Option<String> {
-    preceding_rust_attributes(node).find_map(|attr| extract_path_attr_value(attr, source))
-}
-
-fn extract_path_attr_value(attr_item: Node<'_>, source: &str) -> Option<String> {
-    let mut cursor = attr_item.walk();
-    let attr = attr_item
-        .named_children(&mut cursor)
-        .find(|child| child.kind() == ATTRIBUTE_KIND)?;
-    let mut inner = attr.walk();
-    let mut named = attr.named_children(&mut inner);
-    let key = named.next()?.utf8_text(source.as_bytes()).ok()?;
-    if key != "path" {
-        return None;
-    }
-    first_string_literal_value(attr, source)
+    preceding_rust_attributes(node)
+        .find_map(|attr| crate::lang::rust_name_value_attribute(attr, source, "path"))
 }
 
 /// Extract a string literal ONLY when it is the sole direct argument of a macro
 /// invocation (e.g. `include!("foo.rs")`), ignoring dynamic expressions like
 /// `include!(concat!(env!("OUT_DIR"), "/bindings.rs"))`.
 fn direct_macro_string_literal_value(macro_node: Node<'_>, source: &str) -> Option<String> {
-    let mut cursor = macro_node.walk();
-    let token_tree = macro_node
-        .named_children(&mut cursor)
-        .find(|child| child.kind() == "token_tree")?;
-    let mut inner = token_tree.walk();
-    let meaningful: Vec<Node<'_>> = token_tree
-        .named_children(&mut inner)
-        .filter(|child| !is_comment_node_kind(child.kind()))
-        .collect();
+    let token_tree = child_by_kind(macro_node, "token_tree")?;
+    let meaningful = non_comment_named_children(token_tree);
     if meaningful.len() == 1
         && matches!(
             meaningful[0].kind(),
@@ -297,19 +433,6 @@ fn direct_macro_string_literal_value(macro_node: Node<'_>, source: &str) -> Opti
         )
     {
         return decode_ast_string_literal(meaningful[0], source);
-    }
-    None
-}
-
-fn first_string_literal_value(node: Node<'_>, source: &str) -> Option<String> {
-    if matches!(node.kind(), "string_literal" | "raw_string_literal") {
-        return decode_ast_string_literal(node, source);
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(found) = first_string_literal_value(child, source) {
-            return Some(found);
-        }
     }
     None
 }

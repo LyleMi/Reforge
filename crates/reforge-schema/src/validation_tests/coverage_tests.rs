@@ -1,11 +1,7 @@
 use super::*;
 
 fn zero_issue_report() -> Report {
-    let mut r = large_file_report();
-    r.issues.clear();
-    r.summary.issue_count = 0;
-    r.summary.evidence_count = 0;
-    r
+    crate::test_support::without_issues(&large_file_report())
 }
 
 fn set_lang(r: &mut Report, name: &str, l: LanguageCoverage) {

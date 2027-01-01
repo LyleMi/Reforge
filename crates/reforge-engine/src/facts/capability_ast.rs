@@ -4,13 +4,17 @@ use tree_sitter::Node;
 
 use crate::index::ParsedSourceFile;
 use crate::lang::{
-    COLLECTION_NODE_KINDS, IDENTIFIER_KIND, LOOP_NODE_KINDS, LanguageSpec, PATTERN_MATCH_KINDS,
-    SUBSCRIPT_KINDS, call_arguments_node, child_by_kind, decode_ast_string_or_char_literal,
-    is_char_literal_kind, is_comment_node_kind, is_static_string_node_kind, terminal_callee_name,
-    unwrap_argument_wrapper,
+    ANONYMOUS_CALLABLE_KINDS, COLLECTION_NODE_KINDS, IDENTIFIER_KIND, LOOP_NODE_KINDS,
+    LanguageSpec, PATTERN_MATCH_KINDS, SUBSCRIPT_KINDS, call_arguments_node, child_by_kind,
+    csharp_switch_section_case_nodes, decode_ast_string_or_char_literal, direct_binary_operator,
+    first_non_comment_named_child, is_char_literal_kind, is_comment_node_kind,
+    is_equality_operator, is_number_literal_kind, is_static_string_node_kind, node_trimmed_text,
+    non_comment_named_children, terminal_callee_name, unwrap_argument_wrapper,
 };
 
-use super::context::{AstImportCallVisitor, FileLayerFacts, walk_ast_imports_and_calls};
+use super::context::{
+    AstImportCallVisitor, AstSymbolOccurrence, FileLayerFacts, walk_ast_imports_and_calls,
+};
 
 const COMPARISON_KINDS: &[&str] = &[
     "binary_expression",
@@ -77,19 +81,9 @@ const LOOKUP_CALLEES: &[&str] = &[
 
 const AMBIGUOUS_LOOKUPS: &[&str] = &["get", "get_mut", "remove", "fetch"];
 
-fn is_collection_kind(kind: &str) -> bool {
-    COLLECTION_NODE_KINDS.contains(&kind) || kind == "initializer_expression"
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AstLiteralOccurrence {
     pub(crate) value: String,
-    pub(crate) line: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AstSymbolOccurrence {
-    pub(crate) text: String,
     pub(crate) line: usize,
 }
 
@@ -108,8 +102,6 @@ pub(crate) struct CapabilityScopeFacts {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FileCapabilityAst {
     pub(crate) path: String,
-    pub(crate) imports: Vec<AstSymbolOccurrence>,
-    pub(crate) calls: Vec<AstSymbolOccurrence>,
     pub(crate) scopes: Vec<CapabilityScopeFacts>,
 }
 
@@ -204,24 +196,23 @@ impl<'a> ExtractorState<'a> {
 
 impl AstImportCallVisitor for ExtractorState<'_> {
     fn on_import(&mut self, line: usize, text: String, in_inline_test: bool) {
-        if !in_inline_test {
-            self.out.imports.push(AstSymbolOccurrence {
-                text: text.clone(),
-                line,
-            });
-        }
-        self.layer_facts.imports.push((line, text));
+        self.layer_facts.imports.push(AstSymbolOccurrence {
+            text,
+            line,
+            in_inline_test,
+        });
     }
 
     fn on_call(&mut self, node: Node<'_>, line: usize, callee: String, in_inline_test: bool) {
-        self.layer_facts.calls.push((line, callee.clone()));
-        if in_inline_test {
+        let terminal = (!in_inline_test).then(|| terminal_callee_name(&callee).to_string());
+        self.layer_facts.calls.push(AstSymbolOccurrence {
+            text: callee,
+            line,
+            in_inline_test,
+        });
+        let Some(terminal) = terminal else {
             return;
-        }
-        let terminal = terminal_callee_name(&callee).to_string();
-        self.out
-            .calls
-            .push(AstSymbolOccurrence { text: callee, line });
+        };
         if node.kind() == "macro_invocation" {
             if terminal == "matches" {
                 let mut found = Vec::new();
@@ -254,11 +245,11 @@ impl AstImportCallVisitor for ExtractorState<'_> {
         }
         if self.active_binding.is_none() || self.active_callable.is_some() {
             if kind == IDENTIFIER_KIND
-                && let Some(ident) = node_text(node, self.source)
+                && let Some(ident) = node_trimmed_text(node, self.source)
             {
                 self.scope_mut().referenced_idents.insert(ident);
             }
-            if is_collection_kind(kind) {
+            if COLLECTION_NODE_KINDS.contains(&kind) {
                 let mut lits = Vec::new();
                 self.collect_collection_lits(node, &mut lits);
                 self.scope_mut().collection_lits.extend(lits);
@@ -352,7 +343,7 @@ impl ExtractorState<'_> {
         else {
             return false;
         };
-        let Some(name) = node_text(name_node, self.source) else {
+        let Some(name) = node_trimmed_text(name_node, self.source) else {
             return false;
         };
         let Some(value_node) = node
@@ -386,15 +377,10 @@ impl ExtractorState<'_> {
         out: &mut Vec<AstLiteralOccurrence>,
     ) {
         let kind = node.kind();
-        if self.spec.callable_kinds.contains(&kind)
-            || matches!(
-                kind,
-                "closure_expression" | "lambda" | "lambda_expression" | "func_literal"
-            )
-        {
+        if self.spec.callable_kinds.contains(&kind) || ANONYMOUS_CALLABLE_KINDS.contains(&kind) {
             return;
         }
-        if is_collection_kind(kind) {
+        if COLLECTION_NODE_KINDS.contains(&kind) {
             self.collect_collection_lits(node, out);
         } else if depth > 0 {
             let mut c = node.walk();
@@ -463,11 +449,7 @@ impl ExtractorState<'_> {
         let Some(args) = args_node else {
             return !AMBIGUOUS_LOOKUPS.contains(&terminal);
         };
-        let mut c = args.walk();
-        let arg_nodes: Vec<_> = args
-            .named_children(&mut c)
-            .filter(|ch| !is_comment_node_kind(ch.kind()))
-            .collect();
+        let arg_nodes = non_comment_named_children(args);
         if arg_nodes.is_empty() {
             return !AMBIGUOUS_LOOKUPS.contains(&terminal);
         }
@@ -496,17 +478,8 @@ impl ExtractorState<'_> {
                 }
             }
             "switch_section" => {
-                let mut in_case = false;
-                for ch in node.children(&mut c) {
-                    if !ch.is_named() {
-                        if ch.kind() == "case" {
-                            in_case = true;
-                        } else if ch.kind() == ":" {
-                            in_case = false;
-                        }
-                    } else if in_case || ch.kind().ends_with("switch_label") {
-                        self.collect_lits(ch, usize::MAX, out);
-                    }
+                for ch in csharp_switch_section_case_nodes(node) {
+                    self.collect_lits(ch, usize::MAX, out);
                 }
             }
             _ => {
@@ -550,13 +523,6 @@ impl ExtractorState<'_> {
     }
 }
 
-fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
-    node.utf8_text(source.as_bytes())
-        .ok()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-}
-
 fn is_numeric_or_range(mut node: Node<'_>, source: &str) -> bool {
     for _ in 0..4 {
         node = unwrap_argument_wrapper(node);
@@ -564,11 +530,7 @@ fn is_numeric_or_range(mut node: Node<'_>, source: &str) -> bool {
             && let Some(inner) = node
                 .child_by_field_name("value")
                 .or_else(|| node.child_by_field_name("argument"))
-                .or_else(|| {
-                    let mut c = node.walk();
-                    node.named_children(&mut c)
-                        .find(|ch| !is_comment_node_kind(ch.kind()))
-                })
+                .or_else(|| first_non_comment_named_child(node))
         {
             node = inner;
             continue;
@@ -576,16 +538,11 @@ fn is_numeric_or_range(mut node: Node<'_>, source: &str) -> bool {
         break;
     }
     let kind = node.kind();
-    if kind.contains("number")
-        || kind.contains("integer")
-        || kind.contains("float")
-        || kind.contains("range")
-        || matches!(kind, "int_literal" | "num_lit" | "decimal_integer_literal")
-    {
+    if is_number_literal_kind(kind) || kind.contains("range") {
         return true;
     }
     if matches!(kind, "binary_expression" | "binary_operator")
-        && node_text(node, source).is_some_and(|t| t.contains(['+', '-', '*', '/', '%']))
+        && node_trimmed_text(node, source).is_some_and(|t| t.contains(['+', '-', '*', '/', '%']))
     {
         let mut c = node.walk();
         let kids: Vec<_> = node.named_children(&mut c).collect();
@@ -595,10 +552,7 @@ fn is_numeric_or_range(mut node: Node<'_>, source: &str) -> bool {
 }
 
 fn is_equality_comparison(node: Node<'_>, source: &str) -> bool {
-    let mut c = node.walk();
-    node.children(&mut c).any(|ch| {
-        !ch.is_named() && matches!(node_text(ch, source), Some("==" | "!=" | "===" | "!=="))
-    })
+    direct_binary_operator(node, source).is_some_and(is_equality_operator)
 }
 
 #[cfg(test)]
@@ -643,14 +597,24 @@ mod tests {
         ];
         let parsed = parse_source_files(&sources).unwrap();
         let (layers, rs) = extract_file_architecture_facts("src/sample.rs", &parsed[0]);
-        assert!(layers.imports.iter().any(|(_, i)| i == "ok"));
         assert!(
             layers
                 .imports
                 .iter()
-                .any(|(_, i)| i == "crate::forbidden::dep")
+                .any(|i| i.text == "ok" && !i.in_inline_test)
         );
-        assert!(!rs.imports.iter().any(|i| i.text == "crate::forbidden::dep"));
+        assert!(
+            layers
+                .imports
+                .iter()
+                .any(|i| i.text == "crate::forbidden::dep" && i.in_inline_test)
+        );
+        assert!(
+            !layers
+                .imports
+                .iter()
+                .any(|i| !i.in_inline_test && i.text == "crate::forbidden::dep")
+        );
         assert_eq!(rs.scopes.len(), 1);
         assert!(lits(&rs, |s| &s.pattern_literals).contains(&"\\"));
         assert!(lits(&rs, |s| &s.prefix_literals).contains(&"use "));

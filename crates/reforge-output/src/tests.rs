@@ -89,30 +89,64 @@ fn infers_extensions_without_yaml() {
 }
 
 #[test]
-fn load_report_delegates_to_schema_validation() {
-    let report = report_with_issue();
-    let json = serde_json::to_string(&report).unwrap();
-    assert_eq!(load_report_str(&json).unwrap(), report);
+fn write_report_json_round_trips_and_sarif_hardens_unknown_reasons_and_active_rules() {
+    let mut report = report_with_issue();
+    let mut out = Vec::new();
+    write_report(&mut out, &report, OutputFormat::Json).unwrap();
+    let json = String::from_utf8(out).unwrap();
+    assert_eq!(reforge_schema::load_report_str(&json).unwrap(), report);
+    assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
 
-    let older = load_report_str(r#"{"schema_version": 27}"#)
-        .unwrap_err()
-        .to_string();
-    assert!(older.contains("older Reforge report schema 27"), "{older}");
-    assert!(
-        older.contains(&format!("expected schema {REPORT_SCHEMA_VERSION}")),
-        "{older}"
+    // Blank/missing unknown baseline reasons normalize to `"baseline_state_unknown"` in SARIF.
+    let present_id = report.issues[0].id.clone();
+    let missing_id = "ri7-fedcba9876543210fedc".to_owned();
+    report.baseline_comparison = Some(BaselineComparison {
+        issues: BTreeMap::from([
+            (
+                present_id,
+                BaselineEntry {
+                    state: BaselineState::Unknown,
+                    reason: Some("   ".into()),
+                },
+            ),
+            (
+                missing_id.clone(),
+                BaselineEntry {
+                    state: BaselineState::Unknown,
+                    reason: None,
+                },
+            ),
+        ]),
+    });
+    // Inactive provenance rule (not active in coverage) is omitted from SARIF driver rules.
+    report.provenance.rules.insert(
+        "reforge.codebase.inactive_rule".into(),
+        RuleProvenance {
+            semantic_version: "0.0.0".into(),
+            evaluation_digest: "eval7-inactive".into(),
+        },
     );
-    assert!(!older.contains("Reforge 0.2"));
-
-    let newer = load_report_str(r#"{"schema_version": 29}"#)
-        .unwrap_err()
-        .to_string();
-    assert!(newer.contains("newer Reforge report schema 29"), "{newer}");
-    assert!(
-        newer.contains(&format!("expected schema {REPORT_SCHEMA_VERSION}")),
-        "{newer}"
+    let sarif_doc = sarif(&report);
+    let run = &sarif_doc["runs"][0];
+    let driver_ids: Vec<&str> = run["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(!driver_ids.contains(&"reforge.codebase.inactive_rule"));
+    assert_eq!(
+        run["results"][0]["properties"]["baselineReason"],
+        "baseline_state_unknown"
     );
-    assert!(!newer.contains("Reforge 0.2"));
+    assert_eq!(
+        run["properties"]["unknownBaselineIssues"][0]["id"],
+        missing_id
+    );
+    assert_eq!(
+        run["properties"]["unknownBaselineIssues"][0]["reason"],
+        "baseline_state_unknown"
+    );
 }
 
 fn report_with_issue() -> Report {
@@ -259,7 +293,7 @@ fn sarif_uses_subject_location_omits_file_region_and_excludes_orphan_provenance_
     let mut json_buf = Vec::new();
     write_report(&mut json_buf, &report, OutputFormat::Json).unwrap();
     assert_eq!(
-        load_report_str(std::str::from_utf8(&json_buf).unwrap()).unwrap(),
+        reforge_schema::load_report_str(std::str::from_utf8(&json_buf).unwrap()).unwrap(),
         report
     );
 

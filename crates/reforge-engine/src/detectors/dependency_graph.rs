@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::evidence_analysis::DetectedEvidenceInput;
+use crate::evidence_analysis::{DetectedEvidenceInput, file_related_location};
 use crate::index::{ParsedSourceFile, SourceFile};
 use crate::model::{
-    DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot, DetectedEvidence,
-    DetectedMeasurement, MetricId, PERCENT_SCALE, RelatedLocation, Rule, UNIT_FILES,
+    DependencyGraphEdge, DependencyGraphSnapshot, DetectedEvidence, DetectedMeasurement, MetricId,
+    PERCENT_SCALE, Rule, UNIT_FILES,
 };
+
+pub(crate) const RULES: &[Rule] = &[Rule::DependencyCycle];
 
 mod resolution;
 
@@ -44,17 +46,7 @@ impl DependencyGraph {
     }
 
     fn snapshot(&self) -> DependencyGraphSnapshot {
-        let fan_in = fan_in_counts(self);
-        let nodes = self
-            .nodes
-            .values()
-            .map(|node| DependencyGraphNode {
-                path: node.path.clone(),
-                fan_in: fan_in.get(&node.path).copied().unwrap_or(0),
-                fan_out: node.edges.len(),
-            })
-            .collect::<Vec<_>>();
-
+        let nodes = self.nodes.keys().cloned().collect::<Vec<_>>();
         let edges = self
             .nodes
             .values()
@@ -79,19 +71,16 @@ pub(crate) fn scan_dependency_graph_report(
         .iter()
         .filter_map(|source| crate::index::parse_source_file_lenient(source.clone()))
         .collect::<Vec<_>>();
-    scan_parsed_dependency_graph_report(sources, &parsed, root)
+    scan_parsed_dependency_graph_report(sources, &parsed, &[], root)
 }
 
 pub(crate) fn scan_parsed_dependency_graph_report(
     sources: &[SourceFile],
     parsed: &[ParsedSourceFile],
+    partial_parsed: &[ParsedSourceFile],
     root: &Path,
 ) -> DependencyGraphScan {
-    let parsed_by_path: BTreeMap<&str, &ParsedSourceFile> = parsed
-        .iter()
-        .map(|entry| (entry.file.display_path.as_str(), entry))
-        .collect();
-    let (graph, unresolved_by_file) = build_dependency_graph(sources, &parsed_by_path, root);
+    let (graph, unresolved_by_file) = build_dependency_graph(sources, parsed, partial_parsed, root);
     let unresolved_edges = unresolved_by_file.values().sum();
     let detections = dependency_cycle_detections(&graph);
     DependencyGraphScan {
@@ -122,15 +111,7 @@ fn dependency_cycle_detections(graph: &DependencyGraph) -> Vec<DetectedEvidence>
         let cycle_density = edge_density_percent(cycle_edges, component.len());
         let related_locations = component
             .iter()
-            .map(|path| RelatedLocation {
-                path: path.clone(),
-                line: 1,
-                name: Some("cycle member".to_string()),
-                entity_key: Some(format!(
-                    "file:{}",
-                    crate::pathing::normalize_control_path(path)
-                )),
-            })
+            .map(|path| file_related_location(path, Some("cycle member")))
             .collect::<Vec<_>>();
         detections.push(DetectedEvidence::from(
             DetectedEvidenceInput::group(
@@ -192,16 +173,6 @@ fn rounded_percent(numerator: usize, denominator: usize) -> usize {
     }
 
     ((numerator * PERCENT_SCALE) + (denominator / 2)) / denominator
-}
-
-fn fan_in_counts(graph: &DependencyGraph) -> BTreeMap<String, usize> {
-    let mut counts = BTreeMap::<String, usize>::new();
-    for node in graph.nodes.values() {
-        for target in &node.edges {
-            *counts.entry(target.clone()).or_default() += 1;
-        }
-    }
-    counts
 }
 
 fn strongly_connected_components(graph: &DependencyGraph) -> Vec<Vec<String>> {

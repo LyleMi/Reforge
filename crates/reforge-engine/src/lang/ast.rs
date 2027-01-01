@@ -5,19 +5,14 @@ use tree_sitter::Node;
 mod callables;
 mod params;
 
+pub(crate) use callables::{callable_body_node, callable_parameters_node, js_expression_name};
 pub(super) use callables::{
-    count_csharp_imports, count_go_imports, count_js_ts_imports, extract_declared_callable,
-    extract_js_ts_callable, extract_lean_callable,
+    extract_declared_callable, extract_js_ts_callable, extract_lean_callable,
 };
 pub(super) use params::{
-    field_named_parameter_names, go_parameter_names, js_ts_parameter_names, lean_parameter_names,
-    python_parameter_names, rust_parameter_names,
+    csharp_parameter_names, go_parameter_names, java_parameter_names, js_ts_parameter_names,
+    lean_parameter_names, python_parameter_names, rust_parameter_names,
 };
-
-pub(crate) const PYTHON_LANGUAGE: &str = "python";
-pub(crate) const LEAN_LANGUAGE: &str = "lean";
-pub(crate) const JAVASCRIPT_LANGUAGE: &str = "javascript";
-pub(crate) const TYPESCRIPT_LANGUAGE: &str = "typescript";
 
 pub(crate) const BODY_FIELD: &str = "body";
 pub(crate) const NAME_FIELD: &str = "name";
@@ -27,7 +22,6 @@ pub(crate) const ARROW_FUNCTION: &str = "arrow_function";
 pub(crate) const FUNCTION_DECLARATION: &str = "function_declaration";
 pub(crate) const FUNCTION_DEFINITION: &str = "function_definition";
 pub(crate) const FUNCTION_ITEM: &str = "function_item";
-pub(crate) const GENERATOR_FUNCTION_DECLARATION: &str = "generator_function_declaration";
 pub(crate) const METHOD_DECLARATION: &str = "method_declaration";
 pub(crate) const METHOD_DEFINITION: &str = "method_definition";
 
@@ -36,13 +30,6 @@ pub(crate) const ATTRIBUTE_KIND: &str = "attribute";
 pub(crate) const FIELD_IDENTIFIER_KIND: &str = "field_identifier";
 pub(crate) const PROPERTY_IDENTIFIER_KIND: &str = "property_identifier";
 pub(crate) const SHORTHAND_PROPERTY_IDENTIFIER_KIND: &str = "shorthand_property_identifier";
-
-#[derive(Clone, Copy)]
-pub(crate) struct DepGraphSpec {
-    pub(crate) extensions: &'static [&'static str],
-    pub(crate) directory_index_file: Option<&'static str>,
-    pub(crate) supports_ts_nodenext: bool,
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct CallableNode<'tree> {
@@ -65,6 +52,266 @@ pub(crate) fn is_comment_node_kind(kind: &str) -> bool {
     kind.contains("comment")
 }
 
+pub(crate) fn node_line_span(node: Node<'_>) -> usize {
+    node.end_position()
+        .row
+        .saturating_sub(node.start_position().row)
+        + 1
+}
+
+pub(crate) fn unwrap_python_decorated_def(node: Node<'_>) -> Option<Node<'_>> {
+    match node.kind() {
+        "decorated_definition" => node
+            .child_by_field_name("definition")
+            .filter(|inner| matches!(inner.kind(), FUNCTION_DEFINITION | "class_definition")),
+        FUNCTION_DEFINITION | "class_definition" => Some(node),
+        _ => None,
+    }
+}
+
+pub(crate) fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    node.utf8_text(source.as_bytes()).ok()
+}
+
+pub(crate) fn node_trimmed_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    node_text(node, source)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+/// Extract trimmed UTF-8 text for `node`, replacing any embedded comment nodes with spaces.
+pub(crate) fn node_text_without_comments(node: Node<'_>, source: &str) -> Option<String> {
+    let raw = node_text(node, source)?;
+    let range = node.byte_range();
+    let comments: Vec<std::ops::Range<usize>> = if raw.contains("/*")
+        || raw.contains("//")
+        || raw.contains('#')
+        || raw.contains("--")
+        || raw.contains("/-")
+    {
+        collect_comment_nodes_in(node)
+            .into_iter()
+            .map(|c| c.byte_range())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if comments.is_empty() {
+        let trimmed = raw.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = range.start;
+    for comment in comments {
+        if comment.start > cursor
+            && let Some(slice) = source.get(cursor..comment.start)
+        {
+            out.push_str(slice);
+        }
+        out.push(' ');
+        cursor = cursor.max(comment.end);
+    }
+    if cursor < range.end
+        && let Some(tail) = source.get(cursor..range.end)
+    {
+        out.push_str(tail);
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Extract non-empty UTF-8 text for `node` with embedded comments and whitespace removed.
+pub(crate) fn node_compact_text(node: Node<'_>, source: &str) -> Option<String> {
+    node_text_without_comments(node, source)
+        .map(|text| {
+            text.chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect::<String>()
+        })
+        .filter(|text| !text.is_empty())
+}
+
+pub(crate) fn identifier_like(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|character| character == '_' || character.is_ascii_alphanumeric())
+}
+
+/// Return the primary constructor parameter list of a Java or C# `record_declaration`.
+pub(crate) fn record_parameter_list<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    (node.kind() == "record_declaration").then(|| {
+        node.child_by_field_name(PARAMETERS_FIELD)
+            .or_else(|| child_by_kind(node, "parameter_list"))
+    })?
+}
+
+/// Count direct positional parameters in a Java (`formal_parameters`) or C# (`parameter_list`)
+/// `record_declaration` primary constructor.
+pub(crate) fn count_record_parameters(node: Node<'_>) -> usize {
+    let Some(params) = record_parameter_list(node) else {
+        return 0;
+    };
+    match params.kind() {
+        "formal_parameters" => {
+            count_direct_named_children(params, &["formal_parameter", "spread_parameter"])
+        }
+        "parameter_list" => count_direct_named_children(params, &["parameter"]),
+        _ => 0,
+    }
+}
+
+/// Extract the direct operator token of a binary/comparison/logical expression node
+/// (checking `operator`/`op` fields first, then falling back to direct unnamed tokens).
+pub(crate) fn direct_binary_operator<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if let Some(op_node) = node
+        .child_by_field_name("operator")
+        .or_else(|| node.child_by_field_name("op"))
+    {
+        return node_trimmed_text(op_node, source);
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|child| !child.is_named() && !is_comment_node_kind(child.kind()))
+        .find_map(|child| node_trimmed_text(child, source))
+}
+
+pub(crate) fn is_equality_operator(op: &str) -> bool {
+    matches!(op, "==" | "!=" | "===" | "!==")
+}
+
+/// Collect named AST nodes appearing inside C# `switch_section` `case <expr>:` labels
+/// (including `*_switch_label` wrapper nodes).
+pub(crate) fn csharp_switch_section_case_nodes<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    let mut in_case = false;
+    for child in node.children(&mut cursor) {
+        if !child.is_named() {
+            if child.kind() == "case" {
+                in_case = true;
+            } else if child.kind() == ":" {
+                in_case = false;
+            }
+        } else if in_case || child.kind().ends_with("switch_label") {
+            out.push(child);
+        }
+    }
+    out
+}
+
+pub(crate) fn non_comment_children<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|child| !is_comment_node_kind(child.kind()))
+        .collect()
+}
+
+pub(crate) fn non_comment_named_children<'tree>(node: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| !is_comment_node_kind(child.kind()))
+        .collect()
+}
+
+pub(crate) fn first_non_comment_named_child<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| !is_comment_node_kind(child.kind()))
+}
+
+pub(crate) fn count_direct_named_children(node: Node<'_>, kinds: &[&str]) -> usize {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| kinds.contains(&child.kind()))
+        .count()
+}
+
+/// Depth-first pre-order traversal of named nodes in natural source order.
+/// Return `true` from `visit` to descend into `node`'s named children.
+pub(crate) fn walk_named_tree<'tree>(
+    root: Node<'tree>,
+    mut visit: impl FnMut(Node<'tree>) -> bool,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if visit(node) {
+            push_named_children(node, &mut stack);
+        }
+    }
+}
+
+/// Returns `true` when any named node in `root`'s subtree satisfies `pred`.
+pub(crate) fn any_named_descendant<'tree>(
+    root: Node<'tree>,
+    mut pred: impl FnMut(Node<'tree>) -> bool,
+) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if pred(node) {
+            return true;
+        }
+        push_named_children(node, &mut stack);
+    }
+    false
+}
+
+/// Collect all Tree-sitter comment nodes within `root` in natural source order.
+pub(crate) fn collect_comment_nodes_in<'tree>(root: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut nodes = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if is_comment_node_kind(node.kind()) {
+            nodes.push(node);
+            continue;
+        }
+        let start = stack.len();
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+        stack[start..].reverse();
+    }
+    nodes
+}
+
+/// Return the `trait` node of the nearest enclosing Rust `impl Trait for Type` block.
+pub(crate) fn enclosing_rust_impl_trait<'tree>(mut node: Node<'tree>) -> Option<Node<'tree>> {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "impl_item" {
+            return parent.child_by_field_name("trait");
+        }
+        node = parent;
+    }
+    None
+}
+
+/// Extract `(operator_text, operand_node)` for unary prefix/not expressions across languages.
+pub(crate) fn unary_op_and_operand<'tree, 'src>(
+    expr: Node<'tree>,
+    source: &'src str,
+) -> Option<(&'src str, Node<'tree>)> {
+    if !matches!(
+        expr.kind(),
+        "not_operator" | "unary_expression" | "unary_operator" | "prefix_unary_expression"
+    ) {
+        return None;
+    }
+    let op = if expr.kind() == "not_operator" {
+        "!"
+    } else {
+        node_text(
+            expr.child_by_field_name("operator")
+                .or_else(|| expr.child(0))?,
+            source,
+        )?
+    };
+    let mut cursor = expr.walk();
+    let operand = expr
+        .child_by_field_name("argument")
+        .or_else(|| expr.child_by_field_name("operand"))
+        .or_else(|| expr.named_children(&mut cursor).next())?;
+    Some((op, operand))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RustVisibility {
     Public,
@@ -74,24 +321,19 @@ pub(crate) enum RustVisibility {
     Restricted,
 }
 
-pub(crate) fn rust_visibility(node: Node<'_>, source: &str) -> Option<RustVisibility> {
+fn rust_visibility_node<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
-    let vis = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == "visibility_modifier")?;
-    let mut vis_cursor = vis.walk();
-    let mut scope_children = vis
-        .named_children(&mut vis_cursor)
-        .filter(|child| !is_comment_node_kind(child.kind()));
-    let Some(scope) = scope_children.next() else {
+    node.children(&mut cursor)
+        .find(|child| child.kind() == "visibility_modifier")
+}
+
+pub(crate) fn rust_visibility(node: Node<'_>, source: &str) -> Option<RustVisibility> {
+    let vis = rust_visibility_node(node)?;
+    let Some(scope) = first_non_comment_named_child(vis) else {
         return Some(RustVisibility::Public);
     };
     let kind = scope.kind();
-    let trimmed = scope
-        .utf8_text(source.as_bytes())
-        .ok()
-        .map(str::trim)
-        .unwrap_or("");
+    let trimmed = node_trimmed_text(scope, source).unwrap_or("");
     if kind == "crate" || trimmed == "crate" {
         Some(RustVisibility::Crate)
     } else if kind == "super" || trimmed == "super" {
@@ -107,14 +349,7 @@ pub(crate) fn rust_visibility(node: Node<'_>, source: &str) -> Option<RustVisibi
 /// (e.g. `pub(in /* note */ crate::a::b)` -> `["crate", "a", "b"]`,
 /// `pub(in super::/* c */x)` -> `["super", "x"]`).
 pub(crate) fn rust_visibility_scope_segments(node: Node<'_>, source: &str) -> Option<Vec<String>> {
-    let mut cursor = node.walk();
-    let vis = node
-        .children(&mut cursor)
-        .find(|child| child.kind() == "visibility_modifier")?;
-    let mut vis_cursor = vis.walk();
-    let scope = vis
-        .named_children(&mut vis_cursor)
-        .find(|child| !is_comment_node_kind(child.kind()))?;
+    let scope = first_non_comment_named_child(rust_visibility_node(node)?)?;
     let mut segments = Vec::new();
     push_rust_scoped_segments(scope, source, &mut segments);
     (!segments.is_empty()).then_some(segments)
