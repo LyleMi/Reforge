@@ -4,26 +4,50 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use reforge_schema::ANALYSIS_CODEBASE;
 
+pub use crate::config::SurfaceRatchets;
 pub use crate::config::diff::ConfigRelaxation;
-pub use crate::execution::{ChurnMode, ThresholdSettings};
-use crate::execution::{
-    DEFAULT_CHURN_MAX_COMMIT_LINES, DEFAULT_CHURN_WINDOW_DAYS, EffectiveConfig,
-};
+pub use crate::execution::ThresholdSettings;
+use crate::execution::{EffectiveConfig, ScopeConfig, ThresholdField, ThresholdPreset};
 use crate::model::{Rule, RuleMaturity};
 
 use super::presets::{ARCHITECTURE_CONTRACT_RULE, profile_rules};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SurfaceRatchets {
-    pub forbid_new_cli_flags: bool,
-    pub forbid_new_env_vars: bool,
-    pub forbid_new_compat_branches: bool,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeOverrides {
+    pub include_hidden: bool,
+    pub include_generated: bool,
+    pub no_gitignore: bool,
+    pub exclude_tests: bool,
+    pub ignore_paths: Vec<String>,
 }
 
-impl SurfaceRatchets {
-    pub const fn any_enabled(self) -> bool {
-        self.forbid_new_cli_flags || self.forbid_new_env_vars || self.forbid_new_compat_branches
-    }
+/// Input options for resolving a layered Reforge configuration (built-in defaults,
+/// optional repository `reforge.toml`, and CLI `--set KEY=VALUE` overrides).
+#[derive(Debug, Clone, Default)]
+pub struct LayeredConfigOptions<'a> {
+    /// Default `rules.profile` applied when neither `configured` nor `overrides`
+    /// declare `rules.profile`, `rules.enable`, or `rules.enforce`.
+    pub default_profile: Option<&'a str>,
+    /// Optional parsed repository `reforge.toml`.
+    pub configured: Option<&'a toml::Value>,
+    /// Human-readable source label for keys coming from `configured` (e.g. `config <path>`).
+    pub config_source_label: Option<&'a str>,
+    /// CLI `--set KEY=VALUE` overrides applied on top of defaults and `configured`.
+    pub overrides: &'a [String],
+    /// Clear `rules.{profile,enable,enforce}` from defaults and `configured` before
+    /// applying `overrides` (used by `check --rule` and `check` without a config file).
+    pub clear_base_rule_declarations: bool,
+    /// Materialize preset-derived integer thresholds into `effective_toml` and `sources`.
+    pub materialize_preset_thresholds: bool,
+}
+
+/// Result of resolving layered Reforge configuration with per-key provenance.
+#[derive(Debug, Clone)]
+pub struct LayeredConfig {
+    pub config: Config,
+    pub effective_toml: toml::Value,
+    pub sources: BTreeMap<String, String>,
+    pub rules_overridden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,10 +64,10 @@ impl Analysis {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectiveRules {
-    pub enabled: BTreeSet<String>,
-    pub enforced: BTreeSet<String>,
-    pub disabled: BTreeSet<String>,
+struct EffectiveRules {
+    enabled: BTreeSet<String>,
+    enforced: BTreeSet<String>,
+    disabled: BTreeSet<String>,
 }
 
 const RULE_REMOVAL_ACTION: &str = "Do not remove enabled or enforced rules from reforge.toml to clear findings; pass --allow-config-changes after human review.";
@@ -157,7 +181,7 @@ fn diff_rule_and_analysis_relaxations(old: &Config, new: &Config, out: &mut Vec<
 pub struct Config {
     pub(crate) engine: crate::config::ConfigFile,
     pub(super) enabled: BTreeSet<Analysis>,
-    pub(crate) scope: crate::config::ScopeConfig,
+    pub(crate) scope: ScopeConfig,
     pub(super) rules: RuleSelection,
 }
 
@@ -167,6 +191,7 @@ pub(super) struct RuleSelection {
     pub(super) enabled: BTreeSet<String>,
     pub(super) disabled: BTreeSet<String>,
     pub(super) enforced: BTreeSet<String>,
+    explicit_only: bool,
 }
 
 impl Config {
@@ -201,18 +226,11 @@ min-duplicate-file-lines = 20
     pub fn parse_toml_with_default_profile(input: &str, default_profile: &str) -> Result<Self> {
         let value: toml::Value =
             toml::from_str(input).context("failed to parse Reforge engine configuration")?;
-        Self::from_toml_value_with_default_profile(&value, default_profile)
+        Self::from_toml_value_inner(&value, Some(default_profile))
     }
 
     pub fn from_toml_value(value: &toml::Value) -> Result<Self> {
         Self::from_toml_value_inner(value, None)
-    }
-
-    pub fn from_toml_value_with_default_profile(
-        value: &toml::Value,
-        default_profile: &str,
-    ) -> Result<Self> {
-        Self::from_toml_value_inner(value, Some(default_profile))
     }
 
     fn from_toml_value_inner(value: &toml::Value, default_profile: Option<&str>) -> Result<Self> {
@@ -220,11 +238,13 @@ min-duplicate-file-lines = 20
         if let Some(profile) = default_profile
             && raw.rules.profile.is_none()
             && raw.rules.enable.is_none()
+            && raw.rules.enforce.is_none()
         {
             raw.rules.profile = Some(profile.to_owned());
         }
         let enabled = parse_enabled(raw.analysis.enabled)?;
         let rules = parse_rule_selection(raw.rules)?;
+        crate::scan::IgnorePaths::new(&raw.scope.ignore_paths)?;
         let scope = raw.scope;
         let engine =
             crate::config::build_config_file(raw.codebase, raw.architecture, raw.suppressions)?;
@@ -236,49 +256,94 @@ min-duplicate-file-lines = 20
         })
     }
 
-    pub fn is_rule_selection_override_key(key: &str) -> bool {
-        matches!(key, "rules.enable" | "rules.profile" | "rules.enforce")
-    }
-
-    pub fn is_rules_enable_override_key(key: &str) -> bool {
-        key == "rules.enable"
-    }
-
-    pub fn is_rules_profile_override_key(key: &str) -> bool {
-        key == "rules.profile"
-    }
-
-    pub fn toml_declares_profile(value: &toml::Value) -> bool {
-        value
-            .get("rules")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|rules| rules.contains_key("profile"))
-    }
-
-    pub fn clear_toml_profile(value: &mut toml::Value) {
-        if let Some(rules) = value.get_mut("rules").and_then(toml::Value::as_table_mut) {
-            rules.remove("profile");
+    /// Resolve layered configuration from built-in defaults, an optional repository
+    /// `reforge.toml`, and CLI `--set KEY=VALUE` overrides, tracking per-key provenance.
+    pub fn resolve_layered(options: LayeredConfigOptions<'_>) -> Result<LayeredConfig> {
+        let mut effective: toml::Value = toml::from_str(Self::DEFAULT_TOML)
+            .expect("built-in engine configuration must be valid");
+        if let Some(profile) = options.default_profile
+            && !options.clear_base_rule_declarations
+            && let Some(rules) = effective
+                .get_mut("rules")
+                .and_then(toml::Value::as_table_mut)
+        {
+            rules.insert("profile".into(), toml::Value::String(profile.to_owned()));
         }
-    }
 
-    /// Removes the built-in default `rules.profile` from `defaults` when `configured`
-    /// explicitly declares `rules.enable` without `rules.profile`, so explicit rule lists
-    /// do not accidentally inherit starter rules.
-    pub fn prepare_toml_for_merge(defaults: &mut toml::Value, configured: &toml::Value) {
-        let configured_rules = configured.get("rules").and_then(toml::Value::as_table);
-        let declares_enable = configured_rules.is_some_and(|rules| rules.contains_key("enable"));
-        let declares_profile = configured_rules.is_some_and(|rules| rules.contains_key("profile"));
-        if declares_enable && !declares_profile {
-            Self::clear_toml_profile(defaults);
+        let mut explicit_profile = false;
+        let mut configured_keys = BTreeSet::<String>::new();
+        if let Some(configured) = options.configured {
+            // Validate the raw repository config before merging so missing `version = 2`
+            // or unknown keys fail immediately rather than inheriting defaults.
+            Self::from_toml_value(configured)?;
+            let configured_rules = configured.get("rules").and_then(toml::Value::as_table);
+            let declares_profile =
+                configured_rules.is_some_and(|rules| rules.contains_key("profile"));
+            let declares_enable =
+                configured_rules.is_some_and(|rules| rules.contains_key("enable"));
+            let declares_enforce =
+                configured_rules.is_some_and(|rules| rules.contains_key("enforce"));
+            explicit_profile = declares_profile;
+            if (declares_enable || declares_enforce) && !declares_profile {
+                remove_toml_rule_key(&mut effective, "profile");
+            }
+            visit_leaf_paths(configured, "", &mut |key| {
+                configured_keys.insert(key.to_owned());
+            });
+            merge_toml_values(&mut effective, configured.clone());
         }
-    }
 
-    pub fn clear_toml_rule_declarations(value: &mut toml::Value) {
-        if let Some(rules) = value.get_mut("rules").and_then(toml::Value::as_table_mut) {
-            rules.remove("profile");
-            rules.remove("enable");
-            rules.remove("enforce");
+        if options.clear_base_rule_declarations {
+            for key in ["profile", "enable", "enforce"] {
+                remove_toml_rule_key(&mut effective, key);
+            }
+            explicit_profile = false;
         }
+
+        let configured_label = options.config_source_label.unwrap_or("config");
+        let mut sources = BTreeMap::new();
+        visit_leaf_paths(&effective, "", &mut |key| {
+            let source = if configured_keys.contains(key) {
+                configured_label
+            } else {
+                "built-in default"
+            };
+            sources.insert(key.to_owned(), source.to_owned());
+        });
+
+        let mut rules_overridden = false;
+        for item in options.overrides {
+            let (key, parsed_value) = parse_set_override(item)?;
+            match key {
+                "rules.profile" => {
+                    explicit_profile = true;
+                    rules_overridden = true;
+                }
+                "rules.enable" | "rules.enforce" => {
+                    rules_overridden = true;
+                    if !explicit_profile {
+                        remove_toml_rule_key(&mut effective, "profile");
+                        sources.remove("rules.profile");
+                    }
+                }
+                _ => {}
+            }
+            set_nested_toml_value(&mut effective, key, parsed_value)?;
+            sources.insert(key.to_owned(), "cli --set".into());
+        }
+
+        let config = Self::from_toml_value(&effective)?;
+
+        if options.materialize_preset_thresholds {
+            materialize_preset_thresholds(&mut effective, &mut sources)?;
+        }
+
+        Ok(LayeredConfig {
+            config,
+            effective_toml: effective,
+            sources,
+            rules_overridden,
+        })
     }
 
     pub fn defaults() -> Self {
@@ -314,17 +379,19 @@ min-duplicate-file-lines = 20
     }
 
     pub fn scope_excluded_relative_paths(&self, paths: &[String]) -> Result<BTreeSet<String>> {
-        let mut excluded = super::ignored_relative_paths(&self.scope.ignore_paths, paths)?;
+        let mut excluded = super::presets::ignored_relative_paths(&self.scope.ignore_paths, paths)?;
         if self.scope.include_generated && self.scope.include_hidden {
             return Ok(excluded);
         }
         for path in paths {
             let normalized = path.replace('\\', "/");
-            let mut segments = normalized.split('/').filter(|seg| !seg.is_empty()).peekable();
+            let mut segments = normalized
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .peekable();
             while let Some(seg) = segments.next() {
                 let is_dir_segment = segments.peek().is_some();
-                if !self.scope.include_hidden && seg.starts_with('.') && seg != "." && seg != ".."
-                {
+                if !self.scope.include_hidden && seg.starts_with('.') && seg != "." && seg != ".." {
                     excluded.insert(path.clone());
                     break;
                 }
@@ -341,24 +408,11 @@ min-duplicate-file-lines = 20
     }
 
     pub fn surface_ratchets(&self) -> SurfaceRatchets {
-        let ratchets = &self.engine.architecture.ratchets;
-        SurfaceRatchets {
-            forbid_new_cli_flags: ratchets.forbid_new_cli_flags,
-            forbid_new_env_vars: ratchets.forbid_new_env_vars,
-            forbid_new_compat_branches: ratchets.forbid_new_compat_branches,
-        }
+        self.engine.architecture.ratchets
     }
 
-    pub fn has_declared_architecture_contracts(&self) -> bool {
+    pub(super) fn has_declared_architecture_contracts(&self) -> bool {
         !self.engine.architecture.is_empty()
-    }
-
-    pub fn churn_mode(&self) -> Option<ChurnMode> {
-        self.engine.churn
-    }
-
-    pub fn set_churn_mode(&mut self, mode: ChurnMode) {
-        self.engine.churn = Some(mode);
     }
 
     /// Populate default `reforge check` rules (the 10 deterministic non-contract `stable` rules
@@ -403,6 +457,7 @@ min-duplicate-file-lines = 20
         let (explicit, mut expanded) = parse_rule_list(rules, "--rule", &registered, false)?;
         self.rules.profile = None;
         self.rules.enforced.clear();
+        self.rules.explicit_only = true;
         for rule in &explicit {
             self.rules.disabled.remove(rule);
         }
@@ -423,7 +478,7 @@ min-duplicate-file-lines = 20
             .collect()
     }
 
-    pub fn effective_rules(&self) -> EffectiveRules {
+    fn effective_rules(&self) -> EffectiveRules {
         EffectiveRules {
             enabled: self.effective_enabled_rules(),
             enforced: self.rules.enforced.clone(),
@@ -435,19 +490,12 @@ min-duplicate-file-lines = 20
         self.engine.effective_thresholds()
     }
 
-    pub fn apply_scope_overrides(
-        &mut self,
-        include_hidden: bool,
-        include_generated: bool,
-        no_gitignore: bool,
-        exclude_tests: bool,
-        ignore_paths: &[String],
-    ) {
-        self.scope.include_hidden |= include_hidden;
-        self.scope.include_generated |= include_generated;
-        self.scope.no_gitignore |= no_gitignore;
-        self.scope.exclude_tests |= exclude_tests;
-        for path in ignore_paths {
+    pub fn apply_scope_overrides(&mut self, overrides: &ScopeOverrides) {
+        self.scope.include_hidden |= overrides.include_hidden;
+        self.scope.include_generated |= overrides.include_generated;
+        self.scope.no_gitignore |= overrides.no_gitignore;
+        self.scope.exclude_tests |= overrides.exclude_tests;
+        for path in &overrides.ignore_paths {
             if !self.scope.ignore_paths.contains(path) {
                 self.scope.ignore_paths.push(path.clone());
             }
@@ -459,24 +507,7 @@ min-duplicate-file-lines = 20
             path: root,
             thresholds: self.engine.effective_thresholds(),
             min_duplicate_file_lines: self.engine.effective_min_duplicate_file_lines(),
-            filters: crate::execution::ScanFilterArgs {
-                include_hidden: self.scope.include_hidden,
-                include_generated: self.scope.include_generated,
-                no_gitignore: self.scope.no_gitignore,
-                exclude_tests: self.scope.exclude_tests,
-                ignore_paths: self.scope.ignore_paths.clone(),
-            },
-            churn: Some(self.engine.churn.unwrap_or(ChurnMode::Auto)),
-            churn_window_days: Some(
-                self.engine
-                    .churn_window_days
-                    .unwrap_or(DEFAULT_CHURN_WINDOW_DAYS),
-            ),
-            churn_max_commit_lines: Some(
-                self.engine
-                    .churn_max_commit_lines
-                    .unwrap_or(DEFAULT_CHURN_MAX_COMMIT_LINES),
-            ),
+            filters: self.scope.clone(),
             reproducible,
         }
     }
@@ -497,7 +528,7 @@ min-duplicate-file-lines = 20
         !self.rules.disabled.contains(rule)
             && (self.rules.enabled.contains(rule)
                 || self.rules.enforced.contains(rule)
-                || default_enabled)
+                || (!self.rules.explicit_only && default_enabled))
     }
 
     pub(super) fn rule_enforced(&self, rule: &str) -> bool {
@@ -549,12 +580,13 @@ fn parse_rule_selection(raw: crate::config::RawRulesConfig) -> Result<RuleSelect
         .collect::<BTreeSet<_>>();
 
     let raw_enable = raw.enable.unwrap_or_default();
+    let raw_enforce = raw.enforce.unwrap_or_default();
     let (explicit_enable, expanded_enable) =
         parse_rule_list(&raw_enable, "rules.enable", &registered, false)?;
     let (explicit_disable, expanded_disable) =
         parse_rule_list(&raw.disable, "rules.disable", &registered, false)?;
     let (explicit_enforce, expanded_enforce) =
-        parse_rule_list(&raw.enforce, "rules.enforce", &registered, true)?;
+        parse_rule_list(&raw_enforce, "rules.enforce", &registered, true)?;
 
     validate_disjoint_rule_sets(&explicit_enable, &explicit_disable, &explicit_enforce)?;
 
@@ -568,13 +600,21 @@ fn parse_rule_selection(raw: crate::config::RawRulesConfig) -> Result<RuleSelect
     }
 
     enabled.extend(expanded_enable);
-    let disabled = expanded_disable;
+    let mut disabled = expanded_disable;
     let mut enforced = expanded_enforce;
 
-    // `disable` overrides rules introduced via `profile` or wildcards.
+    // `disable` overrides rules introduced via `profile` or wildcards, while
+    // preserving explicitly declared `enable` / `enforce` entries.
     for rule in &disabled {
-        enabled.remove(rule);
-        enforced.remove(rule);
+        if !explicit_enable.contains(rule) {
+            enabled.remove(rule);
+        }
+        if !explicit_enforce.contains(rule) {
+            enforced.remove(rule);
+        }
+    }
+    for rule in explicit_enable.iter().chain(explicit_enforce.iter()) {
+        disabled.remove(rule);
     }
     // `enforce` promotes rules introduced via `profile` or enable wildcards.
     for rule in &enforced {
@@ -586,6 +626,7 @@ fn parse_rule_selection(raw: crate::config::RawRulesConfig) -> Result<RuleSelect
         enabled,
         disabled,
         enforced,
+        explicit_only: false,
     })
 }
 
@@ -655,6 +696,132 @@ fn validate_disjoint_rule_sets(
     ] {
         if let Some(rule) = left.intersection(right).next() {
             bail!("rule `{rule}` appears in both {left_name} and {right_name}");
+        }
+    }
+    Ok(())
+}
+
+fn remove_toml_rule_key(value: &mut toml::Value, key: &str) {
+    if let Some(rules) = value.get_mut("rules").and_then(toml::Value::as_table_mut) {
+        rules.remove(key);
+    }
+}
+
+fn merge_toml_values(target: &mut toml::Value, configured: toml::Value) {
+    match (target, configured) {
+        (toml::Value::Table(target), toml::Value::Table(configured)) => {
+            for (key, value) in configured {
+                if let Some(existing) = target.get_mut(&key) {
+                    merge_toml_values(existing, value);
+                } else {
+                    target.insert(key, value);
+                }
+            }
+        }
+        (target, configured) => *target = configured,
+    }
+}
+
+fn parse_set_override(input: &str) -> Result<(&str, toml::Value)> {
+    let (key, raw_value) = input.split_once('=').context("--set expects key=value")?;
+    let key = key.trim();
+    if key.is_empty() {
+        bail!("--set key must not be empty");
+    }
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        bail!("--set value for `{key}` must not be empty");
+    }
+    let parsed = match toml::from_str::<toml::Value>(&format!("value = {trimmed}")) {
+        Ok(document) => document
+            .get("value")
+            .cloned()
+            .with_context(|| format!("invalid TOML value `{trimmed}` for --set `{key}`"))?,
+        Err(err) => {
+            if is_plain_bare_identifier(trimmed) {
+                toml::Value::String(trimmed.to_owned())
+            } else {
+                bail!("invalid TOML value `{trimmed}` for --set `{key}`: {err}");
+            }
+        }
+    };
+    Ok((key, parsed))
+}
+
+fn is_plain_bare_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
+fn set_nested_toml_value(root: &mut toml::Value, key: &str, parsed: toml::Value) -> Result<()> {
+    let mut current = root;
+    let segments = key.split('.').collect::<Vec<_>>();
+    for segment in &segments[..segments.len() - 1] {
+        let table = current
+            .as_table_mut()
+            .with_context(|| format!("cannot set `{key}` because `{segment}` is not a table"))?;
+        current = table
+            .entry((*segment).to_owned())
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+    }
+    let table = current
+        .as_table_mut()
+        .with_context(|| format!("cannot set nested key `{key}`"))?;
+    table.insert(segments[segments.len() - 1].to_owned(), parsed);
+    Ok(())
+}
+
+fn toml_value_at<'a>(root: &'a toml::Value, path: &str) -> Option<&'a toml::Value> {
+    path.split('.').try_fold(root, |value, key| value.get(key))
+}
+
+fn visit_leaf_paths(value: &toml::Value, prefix: &str, visitor: &mut impl FnMut(&str)) {
+    if let Some(table) = value.as_table() {
+        for (key, child) in table {
+            let path = if prefix.is_empty() {
+                key.into()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            visit_leaf_paths(child, &path, visitor);
+        }
+    } else {
+        visitor(prefix);
+    }
+}
+
+fn materialize_preset_thresholds(
+    value: &mut toml::Value,
+    sources: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let preset_name = value
+        .get(ANALYSIS_CODEBASE)
+        .and_then(|section| section.get("preset"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("balanced")
+        .to_owned();
+    let thresholds = preset_name
+        .parse::<ThresholdPreset>()
+        .unwrap_or_default()
+        .thresholds();
+    let preset_source = sources
+        .get("codebase.preset")
+        .map(String::as_str)
+        .unwrap_or("built-in default");
+    let source = format!("{preset_name} preset ({preset_source})");
+    for field in ThresholdField::ALL {
+        let key = field.toml_key();
+        if toml_value_at(value, key).is_none() {
+            set_nested_toml_value(
+                value,
+                key,
+                toml::Value::Integer(field.get(&thresholds) as i64),
+            )?;
+            sources.insert(key.into(), source.clone());
         }
     }
     Ok(())

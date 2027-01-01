@@ -177,49 +177,113 @@ pub struct AnalysisCoverage {
 }
 
 impl AnalysisCoverage {
-    /// Aggregates `unresolved_*` limitation counts without double-counting shared rule
-    /// or per-language capability receipts.
+    /// Aggregates `unresolved_*` limitation counts across analysis, language, and active
+    /// (non-`Disabled`) rule receipts without double-counting shared rule or per-language
+    /// capability receipts.
     pub fn unresolved_limitation_counts(&self) -> BTreeMap<String, usize> {
-        let mut totals = BTreeMap::<String, usize>::new();
-        merge_unresolved_slice(&mut totals, &self.limitations);
+        self.aggregate_limitations_inner()
+            .into_iter()
+            .filter(|(code, _)| code.starts_with("unresolved_"))
+            .map(|(code, lim)| (code, lim.count))
+            .collect()
+    }
+
+    /// Aggregates analysis-level, per-language (including capabilities), and active
+    /// (non-`Disabled`) rule limitations without double-counting within a language.
+    pub fn aggregate_limitations(&self) -> Vec<CoverageLimitation> {
+        self.aggregate_limitations_inner().into_values().collect()
+    }
+
+    fn aggregate_limitations_inner(&self) -> BTreeMap<String, CoverageLimitation> {
+        let mut by_code = BTreeMap::<String, CoverageLimitation>::new();
+        merge_slice_max(&mut by_code, &self.limitations);
+        merge_language_limitations(&mut by_code, &self.languages);
         for rule in self.rules.values() {
-            merge_unresolved_slice(&mut totals, &rule.limitations);
+            if rule.enabled_source != RuleActivation::Disabled {
+                merge_slice_max(&mut by_code, &rule.limitations);
+            }
         }
-        for (code, count) in sum_language_unresolved_counts(&self.languages) {
-            merge_max(&mut totals, code, count);
-        }
-        totals
+        by_code
     }
 }
 
-fn sum_language_unresolved_counts(
+fn merge_language_limitations(
+    by_code: &mut BTreeMap<String, CoverageLimitation>,
     languages: &BTreeMap<String, LanguageCoverage>,
-) -> BTreeMap<String, usize> {
-    let mut lang_sums = BTreeMap::<String, usize>::new();
-    for lang in languages.values() {
-        let mut per_lang = BTreeMap::<String, usize>::new();
-        merge_unresolved_slice(&mut per_lang, &lang.limitations);
-        for cap in lang.capabilities.values() {
-            merge_unresolved_slice(&mut per_lang, &cap.limitations);
+) {
+    let mut lang_totals = BTreeMap::<String, (usize, Vec<(&str, usize)>, String)>::new();
+    for (lang_name, receipt) in languages {
+        let mut per_lang = BTreeMap::<String, CoverageLimitation>::new();
+        merge_slice_max(&mut per_lang, &receipt.limitations);
+        for cap in receipt.capabilities.values() {
+            merge_slice_max(&mut per_lang, &cap.limitations);
         }
-        for (code, count) in per_lang {
-            let entry = lang_sums.entry(code).or_insert(0);
-            *entry = entry.saturating_add(count);
+        for (code, lim) in per_lang {
+            let entry = lang_totals
+                .entry(code)
+                .or_insert_with(|| (0, Vec::new(), lim.message));
+            entry.0 = entry.0.saturating_add(lim.count);
+            entry.1.push((lang_name.as_str(), lim.count));
         }
     }
-    lang_sums
+    for (code, (total_count, langs, first_message)) in lang_totals {
+        let message = if code == "unsupported_language" {
+            let names: Vec<&str> = langs.iter().map(|(lang, _)| *lang).collect();
+            format!("unsupported language(s) skipped: {}", names.join(", "))
+        } else if langs.len() > 1 {
+            let breakdown: Vec<String> = langs
+                .iter()
+                .map(|(lang, count)| format!("{lang}: {count}"))
+                .collect();
+            format!(
+                "{total_count} `{code}` limitation(s) across {} languages ({})",
+                langs.len(),
+                breakdown.join(", ")
+            )
+        } else {
+            first_message
+        };
+        merge_limitation(by_code, &code, total_count, &message, true);
+    }
 }
 
-fn merge_unresolved_slice(map: &mut BTreeMap<String, usize>, limitations: &[CoverageLimitation]) {
+fn merge_slice_max(
+    by_code: &mut BTreeMap<String, CoverageLimitation>,
+    limitations: &[CoverageLimitation],
+) {
+    let mut slice_totals = BTreeMap::<&str, (usize, &str)>::new();
     for lim in limitations {
-        if lim.code.starts_with("unresolved_") && lim.count > 0 {
-            merge_max(map, lim.code.clone(), lim.count);
+        if lim.code.is_empty() || lim.count == 0 {
+            continue;
         }
+        slice_totals
+            .entry(lim.code.as_str())
+            .and_modify(|(count, _)| *count = count.saturating_add(lim.count))
+            .or_insert((lim.count, lim.message.as_str()));
+    }
+    for (code, (count, message)) in slice_totals {
+        merge_limitation(by_code, code, count, message, false);
     }
 }
 
-fn merge_max(map: &mut BTreeMap<String, usize>, code: String, count: usize) {
-    map.entry(code)
-        .and_modify(|existing| *existing = (*existing).max(count))
-        .or_insert(count);
+fn merge_limitation(
+    by_code: &mut BTreeMap<String, CoverageLimitation>,
+    code: &str,
+    count: usize,
+    message: &str,
+    prefer_on_tie: bool,
+) {
+    by_code
+        .entry(code.to_owned())
+        .and_modify(|existing| {
+            if count > existing.count || (prefer_on_tie && count == existing.count) {
+                existing.count = count;
+                existing.message = message.to_owned();
+            }
+        })
+        .or_insert_with(|| CoverageLimitation {
+            code: code.to_owned(),
+            count,
+            message: message.to_owned(),
+        });
 }

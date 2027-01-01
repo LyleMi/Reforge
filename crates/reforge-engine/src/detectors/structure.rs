@@ -1,17 +1,15 @@
-mod aggregation;
 mod function_detections;
 mod redefined_name;
 mod syntax_metrics;
 
-use aggregation::node_line_span;
 use function_detections::{scan_function_metrics, scan_type_metrics};
-use syntax_metrics::{complexity, function_parts, max_nesting_depth, type_metric};
+use syntax_metrics::{complexity, function_parts, max_nesting_depth, node_line_span, type_metric};
 
 use anyhow::Result;
 use tree_sitter::Node;
 
 use crate::index::{ParsedSourceFile, is_test_path};
-use crate::lang::{LanguageCapability, LanguageFamily};
+use crate::lang::{LanguageCapability, LanguageSpec};
 use crate::model::{DetectedEvidence, Rule};
 
 pub(crate) const RULES: &[Rule] = &[
@@ -32,7 +30,7 @@ pub struct StructureOptions {
     pub include_test_structure: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct FunctionMetric {
     name: String,
     line: usize,
@@ -42,7 +40,7 @@ struct FunctionMetric {
     nesting_depth: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct TypeMetric {
     name: String,
     line: usize,
@@ -83,39 +81,117 @@ pub(crate) struct RawStructureTypeMetric {
 }
 
 #[derive(Debug, Default)]
-struct ProductionAstSignals {
-    functions: Vec<FunctionMetric>,
-    types: Vec<TypeMetric>,
+struct CollectedAstSignals {
+    functions: Vec<(FunctionMetric, bool)>,
+    types: Vec<(TypeMetric, bool)>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StructureScanOutput {
+    pub(crate) detections: Vec<DetectedEvidence>,
+    pub(crate) raw_metrics: Option<Vec<RawStructureFileMetric>>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct StructureTraversal<'a> {
-    source: &'a str,
-    family: LanguageFamily,
-    include_test_structure: bool,
+struct AstSignalNeeds {
+    functions: bool,
+    complexity: bool,
+    nesting: bool,
+    types: bool,
 }
 
-pub(crate) fn scan_parsed_structure(
+impl AstSignalNeeds {
+    const fn all() -> Self {
+        Self {
+            functions: true,
+            complexity: true,
+            nesting: true,
+            types: true,
+        }
+    }
+
+    const fn any(self) -> bool {
+        self.functions || self.types
+    }
+}
+
+pub(crate) fn scan_parsed_structure_with_metrics(
     files: &[ParsedSourceFile],
     options: &StructureOptions,
-) -> Result<Vec<DetectedEvidence>> {
+    collect_raw_metrics: bool,
+    wanted: impl Fn(Rule) -> bool,
+) -> Result<StructureScanOutput> {
     let mut detections = Vec::new();
+    let mut raw_metrics = collect_raw_metrics.then(|| Vec::with_capacity(files.len()));
+    let want_redefined = wanted(Rule::RedefinedName);
+    let want_fn =
+        wanted(Rule::LongFunction) || wanted(Rule::ComplexFunction) || wanted(Rule::DeepNesting);
+    let want_types = wanted(Rule::LargeType);
+    let needs = AstSignalNeeds {
+        functions: collect_raw_metrics || want_fn,
+        complexity: collect_raw_metrics || wanted(Rule::ComplexFunction),
+        nesting: collect_raw_metrics || wanted(Rule::DeepNesting),
+        types: collect_raw_metrics || want_types,
+    };
 
     for file in files {
         let spec = file.family.spec();
-        if spec
-            .capabilities
-            .contains(LanguageCapability::RedefinedName)
+        if want_redefined
+            && spec
+                .capabilities
+                .contains(LanguageCapability::RedefinedName)
         {
             redefined_name::scan(file, &mut detections);
         }
         let is_test = is_test_path(std::path::Path::new(&file.file.display_path));
-        if !is_test || options.include_test_structure {
-            scan_production_file(file, options, &mut detections);
+        let want_detections =
+            (!is_test || options.include_test_structure) && (want_fn || want_types);
+        if (!want_detections && !collect_raw_metrics) || !needs.any() {
+            continue;
+        }
+        let root = file.tree.root_node();
+        let include_inline_tests = options.include_test_structure || collect_raw_metrics;
+        let ast_signals =
+            collect_ast_signals(root, &file.file.source, spec, include_inline_tests, needs);
+
+        if want_detections {
+            if want_fn {
+                let prod_functions = ast_signals
+                    .functions
+                    .iter()
+                    .filter(|(_, in_inline_test)| {
+                        !*in_inline_test || options.include_test_structure
+                    })
+                    .map(|(metric, _)| metric);
+                scan_function_metrics(
+                    &file.file,
+                    prod_functions,
+                    options,
+                    &wanted,
+                    &mut detections,
+                );
+            }
+            if want_types {
+                let prod_types = ast_signals
+                    .types
+                    .iter()
+                    .filter(|(_, in_inline_test)| {
+                        !*in_inline_test || options.include_test_structure
+                    })
+                    .map(|(metric, _)| metric);
+                scan_type_metrics(&file.file, prod_types, options, &mut detections);
+            }
+        }
+
+        if let Some(metrics_out) = &mut raw_metrics {
+            metrics_out.push(build_raw_structure_file_metric(file, is_test, ast_signals));
         }
     }
 
-    Ok(detections)
+    Ok(StructureScanOutput {
+        detections,
+        raw_metrics,
+    })
 }
 
 pub(crate) fn collect_raw_structure_metrics(
@@ -127,112 +203,135 @@ pub(crate) fn collect_raw_structure_metrics(
             let root = file.tree.root_node();
             let spec = file.family.spec();
             let is_test = is_test_path(std::path::Path::new(&file.file.display_path));
-            let traversal = StructureTraversal {
-                source: &file.file.source,
-                family: file.family,
-                include_test_structure: true,
-            };
-            let ast_signals = collect_production_ast_signals(root, traversal);
-            let path = file.file.display_path.clone();
-            RawStructureFileMetric {
-                path: path.clone(),
-                imports: spec.count_top_level_imports(root, &file.file.source),
-                public_items: spec.count_public_items(
-                    root,
-                    &file.file.source,
-                    traversal.include_test_structure,
-                ),
-                is_test,
-                functions: ast_signals
-                    .functions
-                    .into_iter()
-                    .map(|function| RawStructureFunctionMetric {
-                        path: path.clone(),
-                        name: function.name,
-                        line: function.line,
-                        loc: function.lines,
-                        complexity: function.complexity,
-                        nesting_depth: function.nesting_depth,
-                        parameter_count: function.parameter_count,
-                        is_test,
-                    })
-                    .collect(),
-                types: ast_signals
-                    .types
-                    .into_iter()
-                    .map(|type_metric| RawStructureTypeMetric {
-                        path: path.clone(),
-                        name: type_metric.name,
-                        line: type_metric.line,
-                        loc: type_metric.lines,
-                        member_count: type_metric.members,
-                        is_test,
-                    })
-                    .collect(),
-            }
+            let ast_signals =
+                collect_ast_signals(root, &file.file.source, spec, true, AstSignalNeeds::all());
+            build_raw_structure_file_metric(file, is_test, ast_signals)
         })
         .collect()
 }
 
-fn scan_production_file(
-    parsed: &ParsedSourceFile,
-    options: &StructureOptions,
-    detections: &mut Vec<DetectedEvidence>,
-) {
-    let file = &parsed.file;
-    let root = parsed.tree.root_node();
-    let traversal = StructureTraversal {
-        source: &file.source,
-        family: parsed.family,
-        include_test_structure: options.include_test_structure,
-    };
-
-    let ast_signals = collect_production_ast_signals(root, traversal);
-    scan_function_metrics(file, &ast_signals.functions, options, detections);
-    scan_type_metrics(file, &ast_signals.types, options, detections);
+fn build_raw_structure_file_metric(
+    file: &ParsedSourceFile,
+    is_test: bool,
+    ast_signals: CollectedAstSignals,
+) -> RawStructureFileMetric {
+    let root = file.tree.root_node();
+    let spec = file.family.spec();
+    let path = file.file.display_path.clone();
+    RawStructureFileMetric {
+        path: path.clone(),
+        imports: spec.count_top_level_imports(root, &file.file.source),
+        public_items: spec.count_public_items(root, &file.file.source, is_test),
+        is_test,
+        functions: ast_signals
+            .functions
+            .into_iter()
+            .map(|(function, in_inline_test)| RawStructureFunctionMetric {
+                path: path.clone(),
+                name: function.name,
+                line: function.line,
+                loc: function.lines,
+                complexity: function.complexity,
+                nesting_depth: function.nesting_depth,
+                parameter_count: function.parameter_count,
+                is_test: is_test || in_inline_test,
+            })
+            .collect(),
+        types: ast_signals
+            .types
+            .into_iter()
+            .map(|(type_metric, in_inline_test)| RawStructureTypeMetric {
+                path: path.clone(),
+                name: type_metric.name,
+                line: type_metric.line,
+                loc: type_metric.lines,
+                member_count: type_metric.members,
+                is_test: is_test || in_inline_test,
+            })
+            .collect(),
+    }
 }
 
-fn collect_production_ast_signals(
+fn collect_ast_signals(
     root: Node<'_>,
-    traversal: StructureTraversal<'_>,
-) -> ProductionAstSignals {
-    let mut ast_signals = ProductionAstSignals::default();
-    collect_production_ast_signals_from(root, traversal, &mut ast_signals);
+    source: &str,
+    spec: &'static LanguageSpec,
+    include_inline_tests: bool,
+    needs: AstSignalNeeds,
+) -> CollectedAstSignals {
+    let mut ast_signals = CollectedAstSignals::default();
+    collect_ast_signals_from(
+        root,
+        source,
+        spec,
+        include_inline_tests,
+        false,
+        needs,
+        &mut ast_signals,
+    );
     ast_signals
 }
 
-fn collect_production_ast_signals_from(
+fn collect_ast_signals_from(
     node: Node<'_>,
-    traversal: StructureTraversal<'_>,
-    ast_signals: &mut ProductionAstSignals,
+    source: &str,
+    spec: &'static LanguageSpec,
+    include_inline_tests: bool,
+    in_inline_test: bool,
+    needs: AstSignalNeeds,
+    ast_signals: &mut CollectedAstSignals,
 ) {
-    let spec = traversal.family.spec();
-    if !traversal.include_test_structure && (spec.is_inline_test_module)(node, traversal.source) {
+    let in_inline_test = in_inline_test || spec.is_inline_test_item(node, source);
+    if in_inline_test && !include_inline_tests {
         return;
     }
 
-    if let Some(parts) = function_parts(node, traversal) {
+    if needs.functions
+        && let Some(parts) = function_parts(node, source, spec)
+    {
         let parameter_count = parts
             .parameters
-            .map(|params| spec.extract_parameters(params, traversal.source).len())
+            .map(|params| spec.extract_parameters(params, source).len())
             .unwrap_or(0);
-        ast_signals.functions.push(FunctionMetric {
-            name: parts.name,
-            line: node.start_position().row + 1,
-            lines: node_line_span(node),
-            parameter_count,
-            complexity: complexity(parts.body, traversal),
-            nesting_depth: max_nesting_depth(parts.body, 0, traversal),
-        });
+        let body_is_self = parts.body.id() == node.id();
+        ast_signals.functions.push((
+            FunctionMetric {
+                name: parts.name,
+                line: node.start_position().row + 1,
+                lines: node_line_span(node),
+                parameter_count,
+                complexity: if needs.complexity {
+                    complexity(parts.body, body_is_self, source, spec)
+                } else {
+                    0
+                },
+                nesting_depth: if needs.nesting {
+                    max_nesting_depth(parts.body, body_is_self, spec)
+                } else {
+                    0
+                },
+            },
+            in_inline_test,
+        ));
     }
 
-    if let Some(metric) = type_metric(node, traversal) {
-        ast_signals.types.push(metric);
+    if needs.types
+        && let Some(metric) = type_metric(node, source, spec)
+    {
+        ast_signals.types.push((metric, in_inline_test));
     }
 
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_production_ast_signals_from(child, traversal, ast_signals);
+    for child in node.named_children(&mut cursor) {
+        collect_ast_signals_from(
+            child,
+            source,
+            spec,
+            include_inline_tests,
+            in_inline_test,
+            needs,
+            ast_signals,
+        );
     }
 }
 

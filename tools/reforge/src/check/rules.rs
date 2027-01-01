@@ -13,6 +13,9 @@ pub(super) const CONFIG_TAMPERING_RULE: &str = "reforge.anti_gaming.config_tampe
 pub(super) const TEST_WEAKENING_RULE: &str = "reforge.anti_gaming.test_weakening";
 pub(super) const COVERAGE_REGRESSION_RULE: &str = "reforge.anti_gaming.coverage_regression";
 
+pub(super) const ANTI_GAMING_FAMILY: &str = "reforge.check.anti_gaming";
+pub(super) const BOUNDARY_INTEGRITY_FAMILY: &str = "reforge.check.boundary_integrity";
+
 struct LocalRuleSpec {
     rule: &'static str,
     family: &'static str,
@@ -25,7 +28,7 @@ struct LocalRuleSpec {
 const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
     LocalRuleSpec {
         rule: CONFIG_TAMPERING_RULE,
-        family: "reforge.check.anti_gaming",
+        family: ANTI_GAMING_FAMILY,
         source: "git_diff",
         unit: "config_diff",
         description: "Detects weakening edits, contract gutting, or deletion of reforge.toml in diff-scoped checks.",
@@ -33,7 +36,7 @@ const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
     },
     LocalRuleSpec {
         rule: COVERAGE_REGRESSION_RULE,
-        family: "reforge.check.anti_gaming",
+        family: ANTI_GAMING_FAMILY,
         source: "baseline_diff",
         unit: "coverage_receipt",
         description: "Detects suppression count growth and unresolved limitation regressions relative to a baseline report.",
@@ -41,7 +44,7 @@ const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
     },
     LocalRuleSpec {
         rule: TEST_WEAKENING_RULE,
-        family: "reforge.check.anti_gaming",
+        family: ANTI_GAMING_FAMILY,
         source: "git_diff",
         unit: "test_hunk",
         description: "Detects deleted test files, added skip/ignore directives, tautological assertions, and net assertion deletion in test diffs (including inline Rust #[cfg(test)] modules).",
@@ -49,13 +52,35 @@ const LOCAL_RULE_SPECS: &[LocalRuleSpec] = &[
     },
     LocalRuleSpec {
         rule: SURFACE_RATCHET_RULE,
-        family: "reforge.check.boundary_integrity",
+        family: BOUNDARY_INTEGRITY_FAMILY,
         source: "git_diff",
         unit: "added_line",
         description: "Enforces declared [architecture.ratchets] forbidding new CLI flags, environment variable reads, or compatibility/fallback branches in changed code.",
         guidance: "Reuse existing configuration and interfaces instead of expanding CLI flags, ad-hoc env switches, or fallback branches.",
     },
 ];
+
+pub(super) fn is_check_local_rule(rule: &str) -> bool {
+    LOCAL_RULE_SPECS.iter().any(|spec| spec.rule == rule)
+}
+
+pub(super) fn is_check_local_only_selector(rule: &str) -> bool {
+    is_check_local_rule(rule) || rule == "reforge.check.*"
+}
+
+pub(super) fn local_rule_selected(
+    selected_rules: &[String],
+    local_rule: &str,
+    alias_rule: &str,
+) -> bool {
+    selected_rules.is_empty()
+        || selected_rules.iter().any(|rule| {
+            rule == local_rule
+                || rule == alias_rule
+                || rule == "reforge.*"
+                || rule == "reforge.check.*"
+        })
+}
 
 pub(crate) fn check_local_rule_entries() -> Vec<RuleMetadata> {
     LOCAL_RULE_SPECS.iter().map(local_rule_entry).collect()
@@ -77,7 +102,7 @@ fn local_rule_entry(spec: &LocalRuleSpec) -> RuleMetadata {
         semantic_version: "1.0.0".into(),
         validation_basis: "diff_guard_contract".into(),
         default_enabled: true,
-        enforceable: true,
+        enforceable: false,
         languages: BTreeMap::from([(
             "language_neutral_diff".into(),
             RuleLanguageCapability {

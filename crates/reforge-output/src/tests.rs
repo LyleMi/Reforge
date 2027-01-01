@@ -205,6 +205,7 @@ fn sarif_omits_missing_and_unknown_baseline_states() {
     let unknown = sarif(&report);
     let result = &unknown["runs"][0]["results"][0];
     assert!(result.get("baselineState").is_none());
+    assert_eq!(result["properties"]["baselineState"], "unknown");
     assert_eq!(result["properties"]["baselineReason"], "scope_changed");
 }
 
@@ -257,7 +258,10 @@ fn sarif_uses_subject_location_omits_file_region_and_excludes_orphan_provenance_
     // Write JSON through public API and ensure Human does not end with double newline.
     let mut json_buf = Vec::new();
     write_report(&mut json_buf, &report, OutputFormat::Json).unwrap();
-    assert_eq!(load_report_str(std::str::from_utf8(&json_buf).unwrap()).unwrap(), report);
+    assert_eq!(
+        load_report_str(std::str::from_utf8(&json_buf).unwrap()).unwrap(),
+        report
+    );
 
     let mut human_buf = Vec::new();
     write_report(&mut human_buf, &report, OutputFormat::Human).unwrap();
@@ -338,8 +342,22 @@ fn human_output_renders_dynamic_schema_baseline_states_suppressions_and_capabili
         output.contains("- reforge.codebase.long_function: src/old.rs"),
         "{output}"
     );
-    assert!(output.contains("language rust: Partial (1 files, 1 functions)"));
-    assert!(output.contains("capability direct_calls: Partial"));
+    assert!(output.contains("kind: advisory"), "{output}");
+    assert!(output.contains("codebase: observed (1 files)"), "{output}");
+    assert!(
+        output.contains("language rust: partial (1 files, 1 functions)"),
+        "{output}"
+    );
+    assert!(
+        output.contains("capability direct_calls: partial"),
+        "{output}"
+    );
+    assert!(
+        output.contains(
+            "rule reforge.codebase.large_file: maturity=stable source=enable status=observed"
+        ),
+        "{output}"
+    );
     assert!(output.contains("unresolved_direct_call (1): one call could not be resolved"));
 }
 
@@ -458,7 +476,7 @@ fn human_output_renders_locations_and_measurements() {
     let output = String::from_utf8(output).unwrap();
 
     assert!(output.contains("locations: src/a.rs:12 (entry)"));
-    assert!(output.contains("measurements: function.loc=120 lines (threshold: 80)"));
+    assert!(output.contains("measurements: function.loc=120 lines (threshold: > 80)"));
 }
 
 #[path = "tests/format_tests.rs"]

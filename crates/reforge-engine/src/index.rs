@@ -76,7 +76,10 @@ fn parse_source_file_with_options(
         return Ok(None);
     };
     let mut file = file;
-    if let Some(source) = crate::lang::vue_script_source(&file.path, &file.source) {
+    let should_extract_vue = !allow_errors || crate::lang::has_vue_sfc_tag(&file.source);
+    if should_extract_vue
+        && let Some(source) = crate::lang::vue_script_source(&file.path, &file.source)
+    {
         file.source = Arc::from(source);
     }
 
@@ -147,8 +150,18 @@ fn has_test_dir_segment(path: &Path) -> bool {
     dir_segments.iter().copied().any(is_test_dir_name)
 }
 
+fn normalized_file_name(path: &Path) -> Option<String> {
+    let normalized = crate::pathing::normalize_path_text(&path.to_string_lossy());
+    let name = normalized
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())?;
+    Some(name.to_owned())
+}
+
 fn has_test_file_name(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+    let Some(file_name) = normalized_file_name(path) else {
         return false;
     };
     let lower_name = file_name.to_ascii_lowercase();
@@ -159,7 +172,10 @@ fn has_test_file_name(path: &Path) -> bool {
 }
 
 fn has_test_stem(path: &Path) -> bool {
-    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+    let Some(file_name) = normalized_file_name(path) else {
+        return false;
+    };
+    let Some(stem) = Path::new(&file_name).file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
     let lower_stem = stem.to_ascii_lowercase();

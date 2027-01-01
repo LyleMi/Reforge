@@ -1,10 +1,12 @@
 //! Per-language public-API item counters wired into `LanguageSpec::count_public_items`.
 
+use std::collections::BTreeSet;
+
 use tree_sitter::Node;
 
 use super::ast::{
     FUNCTION_DECLARATION, FUNCTION_DEFINITION, METHOD_DECLARATION, NAME_FIELD, RustVisibility,
-    child_by_kind, lean_declaration_has_modifier, rust_visibility,
+    child_by_kind, has_modifier_token, lean_declaration_has_modifier, rust_visibility,
 };
 
 pub(crate) fn has_unrestricted_rust_pub_visibility(node: Node<'_>, source: &str) -> bool {
@@ -21,6 +23,13 @@ pub(crate) fn count_js_ts_public_items(root: Node<'_>, _source: &str) -> usize {
 pub(crate) fn count_python_public_items(root: Node<'_>, source: &str) -> usize {
     let mut cursor = root.walk();
     root.named_children(&mut cursor)
+        .filter_map(|child| {
+            if child.kind() == "decorated_definition" {
+                child.child_by_field_name("definition")
+            } else {
+                Some(child)
+            }
+        })
         .filter(|child| {
             matches!(child.kind(), FUNCTION_DEFINITION | "class_definition")
                 && child
@@ -74,11 +83,11 @@ pub(crate) fn count_java_public_items(
     let mut cursor = root.walk();
     for child in root.named_children(&mut cursor) {
         if is_java_type_decl(child.kind(), type_kinds) {
-            if has_modifier_token(child, source, "public") {
+            if has_modifier_token(child, source, &["public"]) {
                 count += 1;
                 count += count_java_public_members(child, source, type_kinds, member_kinds);
             }
-        } else if has_modifier_token(child, source, "public") {
+        } else if has_modifier_token(child, source, &["public"]) {
             count += 1;
         }
     }
@@ -95,7 +104,10 @@ fn count_java_public_members(
     type_kinds: &[&str],
     member_kinds: &[&str],
 ) -> usize {
-    let is_interface = type_node.kind() == "interface_declaration";
+    let is_interface = matches!(
+        type_node.kind(),
+        "interface_declaration" | "annotation_type_declaration"
+    );
     let Some(body) = child_by_kind(type_node, "class_body")
         .or_else(|| child_by_kind(type_node, "interface_body"))
         .or_else(|| child_by_kind(type_node, "enum_body"))
@@ -103,12 +115,33 @@ fn count_java_public_members(
     else {
         return 0;
     };
+    count_java_public_body_members(body, is_interface, source, type_kinds, member_kinds)
+}
+
+fn count_java_public_body_members(
+    body: Node<'_>,
+    is_interface: bool,
+    source: &str,
+    type_kinds: &[&str],
+    member_kinds: &[&str],
+) -> usize {
     let mut count = 0;
     let mut cursor = body.walk();
     for member in body.named_children(&mut cursor) {
         let kind = member.kind();
-        let is_exposed = has_modifier_token(member, source, "public")
-            || (is_interface && !has_modifier_token(member, source, "private"));
+        if kind == "enum_body_declarations" {
+            count += count_java_public_body_members(
+                member,
+                is_interface,
+                source,
+                type_kinds,
+                member_kinds,
+            );
+            continue;
+        }
+        let is_exposed = kind == "enum_constant"
+            || has_modifier_token(member, source, &["public"])
+            || (is_interface && !has_modifier_token(member, source, &["private"]));
         if is_java_type_decl(kind, type_kinds) {
             if is_exposed {
                 count += 1;
@@ -129,54 +162,224 @@ fn count_java_public_members(
 }
 
 pub(crate) fn count_csharp_public_items(scope: Node<'_>, source: &str) -> usize {
+    count_csharp_public_items_in(scope, source, false)
+}
+
+fn count_csharp_public_items_in(scope: Node<'_>, source: &str, in_public_interface: bool) -> usize {
     let mut count = 0;
     let mut cursor = scope.walk();
     for child in scope.named_children(&mut cursor) {
+        let kind = child.kind();
         if matches!(
-            child.kind(),
+            kind,
             "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list"
         ) {
-            count += count_csharp_public_items(child, source);
-        } else if has_modifier_token(child, source, "public") {
+            count += count_csharp_public_items_in(child, source, in_public_interface);
+            continue;
+        }
+        let is_exposed = has_modifier_token(child, source, &["public"])
+            || (in_public_interface
+                && !has_modifier_token(child, source, &["private", "internal", "protected"])
+                && matches!(
+                    kind,
+                    "method_declaration"
+                        | "property_declaration"
+                        | "event_field_declaration"
+                        | "event_declaration"
+                        | "indexer_declaration"
+                        | "class_declaration"
+                        | "struct_declaration"
+                        | "interface_declaration"
+                        | "record_declaration"
+                        | "enum_declaration"
+                ));
+        if is_exposed {
+            count += 1;
+            if let Some(body) = child_by_kind(child, "declaration_list") {
+                count +=
+                    count_csharp_public_items_in(body, source, kind == "interface_declaration");
+            }
+        }
+    }
+    count
+}
+
+pub(crate) fn count_lean_public_items(
+    scope: Node<'_>,
+    source: &str,
+    callable_kinds: &[&str],
+    type_kinds: &[&str],
+) -> usize {
+    let mut count = 0;
+    let mut cursor = scope.walk();
+    for child in scope.named_children(&mut cursor) {
+        if matches!(child.kind(), "namespace" | "section") {
+            count += count_lean_public_items(child, source, callable_kinds, type_kinds);
+            continue;
+        }
+        if child.kind() != "declaration"
+            || lean_declaration_has_modifier(child, source, "private")
+            || lean_declaration_has_modifier(child, source, "local")
+        {
+            continue;
+        }
+        let mut inner = child.walk();
+        if child.named_children(&mut inner).any(|decl| {
+            let kind = decl.kind();
+            callable_kinds.contains(&kind)
+                || type_kinds.contains(&kind)
+                || matches!(kind, "axiom" | "constant")
+        }) {
             count += 1;
         }
     }
     count
 }
 
-fn has_modifier_token(node: Node<'_>, source: &str, token: &str) -> bool {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor).any(|child| {
-        matches!(child.kind(), "modifiers" | "modifier")
-            && child
-                .utf8_text(source.as_bytes())
-                .ok()
-                .is_some_and(|text| text.split_whitespace().any(|word| word == token))
-    })
+/// Collect module-level exported identifier names from ES (`export ...`, `export { T }`,
+/// `export type { T }`) and CommonJS (`exports.foo`, `module.exports = ...`) statements.
+pub(crate) fn collect_js_module_exports(root: Node<'_>, source: &str) -> (bool, BTreeSet<String>) {
+    let mut is_module = false;
+    let mut exported = BTreeSet::new();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        match child.kind() {
+            "import_statement" => is_module = true,
+            "export_statement" => {
+                is_module = true;
+                collect_js_export_node_names(child, source, &mut exported);
+            }
+            _ => collect_commonjs_export_nodes(child, source, &mut is_module, &mut exported),
+        }
+    }
+    (is_module, exported)
 }
 
-pub(crate) fn count_lean_public_items(
-    root: Node<'_>,
-    source: &str,
-    callable_kinds: &[&str],
-    type_kinds: &[&str],
-) -> usize {
-    let mut cursor = root.walk();
-    root.named_children(&mut cursor)
-        .filter(|child| {
-            if child.kind() != "declaration"
-                || lean_declaration_has_modifier(*child, source, "private")
-                || lean_declaration_has_modifier(*child, source, "local")
-            {
-                return false;
+fn collect_js_export_node_names(node: Node<'_>, source: &str, exported: &mut BTreeSet<String>) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "identifier" => {
+                if let Ok(text) = child.utf8_text(source.as_bytes()) {
+                    insert_js_ident(text.trim(), exported);
+                }
             }
-            let mut inner = child.walk();
-            child.named_children(&mut inner).any(|decl| {
-                let kind = decl.kind();
-                callable_kinds.contains(&kind)
-                    || type_kinds.contains(&kind)
-                    || matches!(kind, "axiom" | "constant")
-            })
-        })
-        .count()
+            "export_clause" => {
+                let mut ec = child.walk();
+                for spec in child.named_children(&mut ec) {
+                    if let Some(name) = spec
+                        .child_by_field_name("name")
+                        .or_else(|| spec.named_child(0))
+                        && let Ok(text) = name.utf8_text(source.as_bytes())
+                    {
+                        insert_js_ident(text.trim(), exported);
+                    }
+                }
+            }
+            "object" => collect_module_exports_rhs_node(child, source, exported),
+            "lexical_declaration" | "variable_declaration" => {
+                let mut decl_cursor = child.walk();
+                for decl in child.named_children(&mut decl_cursor) {
+                    if decl.kind() == "variable_declarator"
+                        && let Some(value) = decl.child_by_field_name("value")
+                    {
+                        if value.kind() == "identifier" {
+                            if let Ok(text) = value.utf8_text(source.as_bytes()) {
+                                insert_js_ident(text.trim(), exported);
+                            }
+                        } else if value.kind() == "object" {
+                            collect_module_exports_rhs_node(value, source, exported);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_commonjs_export_nodes(
+    node: Node<'_>,
+    source: &str,
+    is_module: &mut bool,
+    exported: &mut BTreeSet<String>,
+) {
+    if node.kind() == "assignment_expression"
+        && let (Some(left), Some(right)) = (
+            node.child_by_field_name("left"),
+            node.child_by_field_name("right"),
+        )
+        && let Ok(lhs) = left.utf8_text(source.as_bytes())
+    {
+        let lhs = lhs.trim();
+        if let Some(prop) = lhs
+            .strip_prefix("exports.")
+            .or_else(|| lhs.strip_prefix("module.exports."))
+        {
+            *is_module = true;
+            insert_js_ident(prop.trim(), exported);
+            if let Ok(rhs) = right.utf8_text(source.as_bytes()) {
+                insert_js_ident(rhs.trim(), exported);
+            }
+        } else if lhs == "module.exports" {
+            *is_module = true;
+            collect_module_exports_rhs_node(right, source, exported);
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_commonjs_export_nodes(child, source, is_module, exported);
+    }
+}
+
+fn collect_module_exports_rhs_node(node: Node<'_>, source: &str, exported: &mut BTreeSet<String>) {
+    if node.kind() == "object" {
+        let mut cursor = node.walk();
+        for prop in node.named_children(&mut cursor) {
+            if let Ok(text) = prop.utf8_text(source.as_bytes()) {
+                for part in text.split(':') {
+                    insert_js_ident(part.trim(), exported);
+                }
+            }
+        }
+    } else if let Ok(text) = node.utf8_text(source.as_bytes()) {
+        insert_js_ident(text.trim(), exported);
+    }
+}
+
+fn insert_js_ident(ident: &str, exported: &mut BTreeSet<String>) {
+    if !ident.is_empty()
+        && ident
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+    {
+        exported.insert(ident.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::specs::LanguageFamily;
+
+    #[test]
+    fn counts_java_annotation_elements_and_public_enum_constants() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_java::LANGUAGE.into())
+            .unwrap();
+        let spec = LanguageFamily::Java.spec();
+
+        let ann = "public @interface Tag { String value(); int level() default 1; }";
+        let ann_tree = parser.parse(ann, None).unwrap();
+        // Tag + value + level = 3
+        assert_eq!(spec.count_public_items(ann_tree.root_node(), ann, false), 3);
+
+        let enum_src = "public enum Color { RED, GREEN; private void internal() {} }";
+        let enum_tree = parser.parse(enum_src, None).unwrap();
+        // Color + RED + GREEN = 3 (private internal excluded)
+        assert_eq!(
+            spec.count_public_items(enum_tree.root_node(), enum_src, false),
+            3
+        );
+    }
 }

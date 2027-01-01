@@ -1,19 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use tree_sitter::Node;
 
 use crate::index::{ParsedSourceFile, SourceFile};
+use crate::lang::syntax_queries::strip_comments_and_strings_in_tree;
 use crate::lang::{
-    LanguageFamily, LanguageSpec, blank_non_newlines, collect_comment_nodes, comment_body,
-    extract_call_or_creation_callee_text, extract_callee_text, has_rust_cfg_test_attribute,
-    is_call_node_kind, is_comment_node_kind, is_string_literal_kind, spec_for_path,
+    LanguageFamily, LanguageSpec, blank_byte_ranges, call_arguments_node, child_by_kind,
+    collect_comment_nodes, comment_body, decode_ast_string_literal, expand_rust_use_argument,
+    extract_call_or_creation_callee_text, is_call_node_kind, is_char_literal_kind,
+    is_comment_node_kind, is_string_literal_kind, preceding_rust_attributes, spec_for_path,
 };
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FileLayerFacts {
     pub(crate) imports: Vec<(usize, String)>,
     pub(crate) calls: Vec<(usize, String)>,
+}
+
+/// Precomputed per-file comment lookup shared across anti-gaming extractors.
+pub(crate) struct FileCommentMap {
+    pub(crate) line_comments: BTreeMap<usize, Vec<Arc<str>>>,
+    pub(crate) comment_only_lines: BTreeSet<usize>,
 }
 
 pub(crate) struct FileContext<'a> {
@@ -54,431 +63,359 @@ pub(super) fn build_production_views<'a>(
 ) -> (Vec<&'a str>, Vec<String>) {
     let mut lines: Vec<&'a str> = raw_text.lines().collect();
     let Some(parsed) = parsed else {
-        let owned: Vec<String> = lines.iter().map(|line| (*line).to_string()).collect();
+        let owned = lines.iter().map(|line| (*line).to_string()).collect();
         return (lines, owned);
     };
     let spec = spec.unwrap_or_else(|| parsed.family.spec());
-    let mut test_line_ranges = Vec::new();
-    let mut comment_ranges = Vec::new();
-    let mut string_ranges = Vec::new();
-    collect_mask_ranges(
-        parsed.tree.root_node(),
-        raw_text,
-        spec,
-        &mut test_line_ranges,
-        &mut comment_ranges,
-        &mut string_ranges,
-    );
+    let mut test_ranges = Vec::new();
+    if parsed.family == LanguageFamily::Rust {
+        collect_inline_test_ranges(parsed.tree.root_node(), raw_text, spec, &mut test_ranges);
+    }
 
-    for range in &test_line_ranges {
+    let code_text = strip_comments_and_strings_in_tree(&parsed.tree, raw_text);
+    let mut code_lines: Vec<String> = code_text.lines().map(str::to_string).collect();
+    for range in &test_ranges {
         let end = range.end.min(lines.len());
-        for line in &mut lines[range.start.min(end)..end] {
-            *line = "";
+        lines[range.start.min(end)..end].fill("");
+        let code_end = range.end.min(code_lines.len());
+        for line in &mut code_lines[range.start.min(code_end)..code_end] {
+            line.clear();
         }
     }
-
-    let mut code_bytes = raw_text.as_bytes().to_vec();
-    for range in comment_ranges.iter().chain(string_ranges.iter()) {
-        blank_non_newlines(&mut code_bytes, range.clone());
-    }
-
-    let code_text = String::from_utf8(code_bytes).unwrap_or_else(|_| raw_text.into());
-    let mut code_lines: Vec<String> = code_text.lines().map(str::to_string).collect();
-
-    for range in &test_line_ranges {
-        blank_string_lines(&mut code_lines, range.clone());
-    }
-
     (lines, code_lines)
 }
 
-fn blank_string_lines(lines: &mut [String], range: Range<usize>) {
-    let end = range.end.min(lines.len());
-    for line in &mut lines[range.start.min(end)..end] {
-        line.clear();
-    }
-}
-
-fn collect_mask_ranges(
+fn collect_inline_test_ranges(
     node: Node<'_>,
     source: &str,
     spec: &'static LanguageSpec,
-    test_line_ranges: &mut Vec<Range<usize>>,
-    comment_ranges: &mut Vec<Range<usize>>,
-    string_ranges: &mut Vec<Range<usize>>,
+    ranges: &mut Vec<Range<usize>>,
 ) {
-    if (spec.is_inline_test_module)(node, source) {
-        let start_row = inline_test_start_row(node);
-        let end_row = node.end_position().row + 1;
-        test_line_ranges.push(start_row..end_row);
-        return;
-    }
-    let kind = node.kind();
-    if is_comment_node_kind(kind) {
-        comment_ranges.push(node.byte_range());
-        return;
-    }
-    if is_maskable_literal_kind(kind) {
-        string_ranges.push(node.byte_range());
+    if spec.is_inline_test_item(node, source) {
+        let start = preceding_rust_attributes(node).fold(node.start_position().row, |acc, attr| {
+            acc.min(attr.start_position().row)
+        });
+        ranges.push(start..(node.end_position().row + 1));
         return;
     }
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_mask_ranges(
-            child,
-            source,
-            spec,
-            test_line_ranges,
-            comment_ranges,
-            string_ranges,
-        );
+    for child in node.named_children(&mut cursor) {
+        collect_inline_test_ranges(child, source, spec, ranges);
     }
 }
 
-fn inline_test_start_row(node: Node<'_>) -> usize {
-    let mut start_row = node.start_position().row;
-    let mut prev = node.prev_sibling();
-    while let Some(sibling) = prev {
-        match sibling.kind() {
-            "attribute_item" => start_row = sibling.start_position().row,
-            kind if is_comment_node_kind(kind) => {}
-            _ => break,
-        }
-        prev = sibling.prev_sibling();
-    }
-    start_row
-}
-
-fn is_maskable_literal_kind(kind: &str) -> bool {
-    is_string_literal_kind(kind) || crate::lang::is_char_literal_kind(kind)
-}
-
-/// Walk a parsed AST to record code-only identifiers into `all_counts`.
+/// Walk a parsed AST to record non-test code-only identifiers into `counts`.
 pub(crate) fn collect_ast_identifiers(
     parsed: &ParsedSourceFile,
-    all_counts: &mut BTreeMap<String, usize>,
+    counts: &mut BTreeMap<String, usize>,
 ) {
-    let source = parsed.file.source.as_ref();
-    walk_ast_identifiers(parsed.tree.root_node(), source, all_counts);
+    walk_ast_identifiers(
+        parsed.tree.root_node(),
+        parsed.file.source.as_ref(),
+        parsed.family.spec(),
+        counts,
+    );
 }
 
-fn walk_ast_identifiers(node: Node<'_>, source: &str, all_counts: &mut BTreeMap<String, usize>) {
+fn walk_ast_identifiers(
+    node: Node<'_>,
+    source: &str,
+    spec: &'static LanguageSpec,
+    counts: &mut BTreeMap<String, usize>,
+) {
     let kind = node.kind();
-    if is_comment_node_kind(kind) || is_maskable_literal_kind(kind) {
+    if is_comment_node_kind(kind) || spec.is_inline_test_item(node, source) {
+        return;
+    }
+    if is_string_literal_kind(kind) || is_char_literal_kind(kind) {
+        if spec.can_contain_interpolation(kind) {
+            walk_interpolations(node, source, spec, counts);
+        }
         return;
     }
     if node.child_count() == 0 {
         if let Ok(text) = node.utf8_text(source.as_bytes()) {
-            tokenize_identifiers(text, all_counts);
+            tokenize_identifiers(text, counts);
         }
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_ast_identifiers(child, source, all_counts);
+        walk_ast_identifiers(child, source, spec, counts);
     }
 }
 
-pub(crate) fn tokenize_identifiers(code: &str, all_counts: &mut BTreeMap<String, usize>) {
-    let mut token = String::new();
-    for ch in code.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            token.push(ch);
-        } else if !token.is_empty() {
-            record_identifier(&token, all_counts);
-            token.clear();
+fn walk_interpolations(
+    node: Node<'_>,
+    source: &str,
+    spec: &'static LanguageSpec,
+    counts: &mut BTreeMap<String, usize>,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if spec.is_interpolation_node_kind(child.kind()) {
+            walk_ast_identifiers(child, source, spec, counts);
+        } else {
+            walk_interpolations(child, source, spec, counts);
         }
     }
-    if !token.is_empty() {
-        record_identifier(&token, all_counts);
-    }
 }
 
-fn record_identifier(token: &str, all_counts: &mut BTreeMap<String, usize>) {
-    if token.len() < 2 || token.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
-        return;
+pub(crate) fn tokenize_identifiers(code: &str, counts: &mut BTreeMap<String, usize>) {
+    for tok in code.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if !tok.is_empty() && tok != "_" && !tok.as_bytes()[0].is_ascii_digit() {
+            *counts.entry(tok.to_string()).or_insert(0) += 1;
+        }
     }
-    *all_counts.entry(token.to_string()).or_insert(0) += 1;
-}
-
-/// Options controlling shared AST import+call traversal across `facts/`.
-#[derive(Clone, Copy)]
-pub(super) struct AstImportCallWalkOptions {
-    pub(super) skip_rust_cfg_test: bool,
-    pub(super) include_creations: bool,
 }
 
 /// Visitor invoked during `walk_ast_imports_and_calls`.
 pub(super) trait AstImportCallVisitor {
-    fn on_import(&mut self, line: usize, text: String);
-    fn on_call(&mut self, node: Node<'_>, line: usize, callee: String);
-    fn on_node(&mut self, _node: Node<'_>) {}
+    fn on_import(&mut self, line: usize, text: String, in_inline_test: bool);
+    fn on_call(&mut self, node: Node<'_>, line: usize, callee: String, in_inline_test: bool);
+    fn on_node(&mut self, _node: Node<'_>, _in_inline_test: bool) {}
+    fn on_node_exit(&mut self, _node: Node<'_>, _in_inline_test: bool) {}
 }
 
-/// Single shared Tree-sitter AST walker for imports and calls used by both
-/// `extract_file_layer_facts` and `extract_file_capability_ast`.
+/// Single shared Tree-sitter AST walker for imports and calls used by
+/// architecture layer checks and capability AST extraction.
 pub(super) fn walk_ast_imports_and_calls(
     parsed: &ParsedSourceFile,
-    options: AstImportCallWalkOptions,
     visitor: &mut impl AstImportCallVisitor,
 ) {
-    let ctx = ImportCallWalkContext {
+    ImportCallWalkContext {
         source: parsed.file.source.as_ref(),
         family: parsed.family,
         spec: parsed.family.spec(),
-        options,
-    };
-    ctx.walk(parsed.tree.root_node(), visitor);
+    }
+    .walk(parsed.tree.root_node(), false, visitor);
 }
 
 struct ImportCallWalkContext<'a> {
     source: &'a str,
     family: LanguageFamily,
     spec: &'static LanguageSpec,
-    options: AstImportCallWalkOptions,
 }
 
 impl ImportCallWalkContext<'_> {
-    fn walk(&self, node: Node<'_>, visitor: &mut impl AstImportCallVisitor) {
+    fn walk(&self, node: Node<'_>, in_inline_test: bool, visitor: &mut impl AstImportCallVisitor) {
         let kind = node.kind();
         if is_comment_node_kind(kind) {
             return;
         }
-        if self.options.skip_rust_cfg_test
-            && self.family == LanguageFamily::Rust
-            && self.is_rust_cfg_test_item(node, kind)
-        {
-            return;
-        }
-        if kind == "import_spec" {
-            self.emit_trimmed_import(node, visitor);
-            return;
-        }
-        if self.spec.is_ast_import_node(node) {
+        let in_inline_test = in_inline_test || self.spec.is_inline_test_item(node, self.source);
+        if kind == "import_spec" || self.spec.is_ast_import_node(node) {
             // For Go grouped `import (...)`, descend so each `import_spec` keeps its own line.
-            if kind == "import_declaration" && has_import_spec_descendant(node) {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    self.walk(child, visitor);
+            let has_specs = kind == "import_declaration" && {
+                let mut c = node.walk();
+                node.named_children(&mut c)
+                    .any(|ch| matches!(ch.kind(), "import_spec" | "import_spec_list"))
+            };
+            if has_specs {
+                let mut c = node.walk();
+                for child in node.children(&mut c) {
+                    self.walk(child, in_inline_test, visitor);
                 }
-                return;
+            } else {
+                self.emit_normalized_import(node, in_inline_test, visitor);
             }
-            self.emit_trimmed_import(node, visitor);
             return;
         }
 
-        self.record_ast_call(node, visitor);
-        visitor.on_node(node);
+        if let Some(callee) = extract_call_or_creation_callee_text(node, self.source) {
+            let line = node.start_position().row + 1;
+            if self.family == LanguageFamily::JavaScriptTypeScript
+                && kind != "macro_invocation"
+                && is_call_node_kind(kind)
+                && matches!(callee.as_str(), "require" | "import")
+                && let Some(target) = extract_js_call_import_target(node, self.source)
+            {
+                visitor.on_import(line, target, in_inline_test);
+            }
+            visitor.on_call(node, line, callee, in_inline_test);
+        }
+        visitor.on_node(node, in_inline_test);
 
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
-            self.walk(child, visitor);
+            self.walk(child, in_inline_test, visitor);
         }
+        visitor.on_node_exit(node, in_inline_test);
     }
 
-    fn is_rust_cfg_test_item(&self, node: Node<'_>, kind: &str) -> bool {
-        let is_item = self.spec.is_callable_or_type_kind(kind)
-            || self.spec.import_kinds.contains(&kind)
-            || self.spec.rust_public_extra_kinds.contains(&kind);
-        is_item && has_rust_cfg_test_attribute(node, self.source)
-    }
-
-    fn emit_trimmed_import(&self, node: Node<'_>, visitor: &mut impl AstImportCallVisitor) {
+    fn emit_normalized_import(
+        &self,
+        node: Node<'_>,
+        in_inline_test: bool,
+        visitor: &mut impl AstImportCallVisitor,
+    ) {
         let line = node.start_position().row + 1;
-        if self.family == LanguageFamily::Rust
-            && node.kind() == "use_declaration"
-            && let Some(arg) = node.child_by_field_name("argument")
-        {
-            let mut entries = Vec::new();
-            let mut prefix = Vec::new();
-            collect_rust_use_entries(arg, self.source, &mut prefix, &mut entries);
-            if !entries.is_empty() {
-                visitor.on_import(line, entries.join("; "));
-                return;
-            }
+        let text = extract_normalized_import_target(self.family, node, self.source).or_else(|| {
+            node.utf8_text(self.source.as_bytes())
+                .ok()
+                .map(|s| s.trim().to_string())
+        });
+        if let Some(text) = text.filter(|s| !s.is_empty()) {
+            visitor.on_import(line, text, in_inline_test);
         }
-        if self.family == LanguageFamily::Python
-            && let Some(expanded) = expand_python_import(node, self.source)
-        {
-            visitor.on_import(line, expanded);
-            return;
-        }
-        if let Ok(text) = node.utf8_text(self.source.as_bytes()) {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                visitor.on_import(line, trimmed.to_string());
-            }
-        }
-    }
-
-    fn record_ast_call(&self, node: Node<'_>, visitor: &mut impl AstImportCallVisitor) {
-        let callee = if self.options.include_creations {
-            extract_call_or_creation_callee_text(node, self.source)
-        } else {
-            extract_callee_text(node, self.source)
-        };
-        let Some(callee_text) = callee else {
-            return;
-        };
-        let line = node.start_position().row + 1;
-        let kind = node.kind();
-        if self.family == LanguageFamily::JavaScriptTypeScript
-            && kind != "macro_invocation"
-            && is_call_node_kind(kind)
-            && matches!(callee_text.as_str(), "require" | "import")
-            && let Ok(full) = node.utf8_text(self.source.as_bytes())
-        {
-            let trimmed = full.trim();
-            if !trimmed.is_empty() {
-                visitor.on_import(line, trimmed.to_string());
-            }
-        }
-        visitor.on_call(node, line, callee_text);
     }
 }
 
-fn has_import_spec_descendant(node: Node<'_>) -> bool {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .any(|child| matches!(child.kind(), "import_spec" | "import_spec_list"))
-}
-
-fn collect_rust_use_entries(
+fn extract_normalized_import_target(
+    family: LanguageFamily,
     node: Node<'_>,
     source: &str,
-    prefix: &mut Vec<String>,
-    out: &mut Vec<String>,
-) {
-    if is_comment_node_kind(node.kind()) {
-        return;
+) -> Option<String> {
+    match family {
+        LanguageFamily::Rust => match node.kind() {
+            "use_declaration" => {
+                let entries: Vec<String> =
+                    expand_rust_use_argument(node.child_by_field_name("argument")?, source)
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.join("::"))
+                        .collect();
+                (!entries.is_empty()).then(|| entries.join("; "))
+            }
+            "extern_crate_declaration" | "mod_item" => node
+                .child_by_field_name("name")?
+                .utf8_text(source.as_bytes())
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        },
+        LanguageFamily::Python => expand_python_import(node, source),
+        LanguageFamily::JavaScriptTypeScript => {
+            let src = node.child_by_field_name("source").or_else(|| {
+                child_by_kind(node, "import_require_clause")
+                    .and_then(|c| c.child_by_field_name("source"))
+            })?;
+            decode_import_string(src, source)
+        }
+        LanguageFamily::Go => decode_import_string(node.child_by_field_name("path")?, source),
+        LanguageFamily::Java => extract_java_import_target(node, source),
+        LanguageFamily::CSharp => extract_csharp_using_target(node, source),
+        LanguageFamily::Lean => None,
     }
-    let saved = prefix.len();
-    if let Some(list) = node.child_by_field_name("list") {
-        if let Some(path) = node.child_by_field_name("path") {
-            push_rust_use_segments(path, source, prefix);
+}
+
+fn decode_import_string(node: Node<'_>, source: &str) -> Option<String> {
+    decode_ast_string_literal(node, source)
+        .or_else(|| {
+            node.utf8_text(source.as_bytes())
+                .ok()
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_js_call_import_target(node: Node<'_>, source: &str) -> Option<String> {
+    let args = call_arguments_node(node)?;
+    let mut c = args.walk();
+    let first = args
+        .named_children(&mut c)
+        .find(|ch| !is_comment_node_kind(ch.kind()))?;
+    decode_ast_string_literal(first, source).filter(|s| !s.is_empty())
+}
+
+fn extract_java_import_target(node: Node<'_>, source: &str) -> Option<String> {
+    let (mut target, mut wildcard) = (None, false);
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        if is_comment_node_kind(ch.kind()) {
+            continue;
         }
-        collect_rust_use_entries(list, source, prefix, out);
-    } else if node.child_by_field_name("alias").is_some() {
-        if let Some(path) = node.child_by_field_name("path") {
-            collect_rust_use_entries(path, source, prefix, out);
-        }
-    } else if node.kind() == "use_list" {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            collect_rust_use_entries(child, source, prefix, out);
-        }
-    } else if node.kind() == "use_wildcard" {
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            push_rust_use_segments(child, source, prefix);
-        }
-        if prefix.is_empty() {
-            out.push("*".to_string());
+        if ch.kind() == "asterisk" {
+            wildcard = true;
         } else {
-            out.push(format!("{}::*", prefix.join("::")));
-        }
-    } else if node.kind() == "scoped_identifier" || node.child_by_field_name("path").is_some() {
-        if let Some(path) = node.child_by_field_name("path") {
-            push_rust_use_segments(path, source, prefix);
-        }
-        if let Some(name) = node.child_by_field_name("name") {
-            push_rust_use_segments(name, source, prefix);
-        }
-        if !prefix.is_empty() {
-            out.push(prefix.join("::"));
-        }
-    } else if node.named_child_count() == 0
-        && let Ok(text) = node.utf8_text(source.as_bytes())
-    {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            if trimmed == "self" && !prefix.is_empty() {
-                out.push(prefix.join("::"));
-            } else {
-                prefix.push(trimmed.to_string());
-                out.push(prefix.join("::"));
+            let compact = compact_non_comment_text(ch, source);
+            if !compact.is_empty() {
+                target = Some(compact);
             }
         }
     }
-    prefix.truncate(saved);
+    let mut path = target?;
+    if wildcard {
+        path.push_str(".*");
+    }
+    Some(path)
 }
 
-fn push_rust_use_segments(node: Node<'_>, source: &str, prefix: &mut Vec<String>) {
+fn extract_csharp_using_target(node: Node<'_>, source: &str) -> Option<String> {
+    let mut has_eq = false;
+    let mut items = Vec::new();
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        if !ch.is_named() {
+            has_eq |= ch.kind() == "=";
+        } else if !is_comment_node_kind(ch.kind()) {
+            let compact = compact_non_comment_text(ch, source);
+            if !compact.is_empty() {
+                items.push(compact);
+            }
+        }
+    }
+    items.into_iter().nth(usize::from(has_eq))
+}
+
+fn compact_non_comment_text(node: Node<'_>, source: &str) -> String {
+    let mut out = String::new();
+    collect_compact_non_comment_text(node, source, &mut out);
+    out
+}
+
+fn collect_compact_non_comment_text(node: Node<'_>, source: &str, out: &mut String) {
     if is_comment_node_kind(node.kind()) {
         return;
     }
-    if node.kind() == "scoped_identifier" || node.child_by_field_name("path").is_some() {
-        if let Some(path) = node.child_by_field_name("path") {
-            push_rust_use_segments(path, source, prefix);
-        }
-        if let Some(name) = node.child_by_field_name("name") {
-            push_rust_use_segments(name, source, prefix);
+    if node.child_count() == 0 {
+        if let Ok(text) = node.utf8_text(source.as_bytes()) {
+            out.extend(text.chars().filter(|ch| !ch.is_whitespace()));
         }
         return;
     }
-    if let Ok(text) = node.utf8_text(source.as_bytes()) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            prefix.push(trimmed.to_string());
-        }
+    let mut c = node.walk();
+    for ch in node.children(&mut c) {
+        collect_compact_non_comment_text(ch, source, out);
     }
 }
 
 fn expand_python_import(node: Node<'_>, source: &str) -> Option<String> {
+    let extract_name = |ch: Node<'_>| {
+        let target = if ch.kind() == "aliased_import" {
+            ch.child_by_field_name("name")?
+        } else {
+            ch
+        };
+        let compact: String = target
+            .utf8_text(source.as_bytes())
+            .ok()?
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        (!compact.is_empty()).then_some(compact)
+    };
     match node.kind() {
         "import_statement" => {
-            let mut entries = Vec::new();
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                let target = if child.kind() == "aliased_import" {
-                    child.child_by_field_name("name")
-                } else {
-                    Some(child)
-                };
-                if let Some(name_node) = target
-                    && let Ok(text) = name_node.utf8_text(source.as_bytes())
-                {
-                    let compact = compact_dotted_text(text);
-                    if !compact.is_empty() {
-                        entries.push(compact);
-                    }
-                }
-            }
+            let mut c = node.walk();
+            let entries: Vec<String> = node
+                .named_children(&mut c)
+                .filter_map(extract_name)
+                .collect();
             (!entries.is_empty()).then(|| format!("import {}", entries.join(", ")))
         }
         "import_from_statement" => {
-            let module = node
-                .child_by_field_name("module_name")
-                .and_then(|m| m.utf8_text(source.as_bytes()).ok())
-                .map(compact_dotted_text)
-                .filter(|s| !s.is_empty())?;
-            let mut entries = Vec::new();
-            let mut cursor = node.walk();
-            for child in node.children_by_field_name("name", &mut cursor) {
-                let target = if child.kind() == "aliased_import" {
-                    child.child_by_field_name("name")
-                } else {
-                    Some(child)
-                };
-                if let Some(name_node) = target
-                    && let Ok(text) = name_node.utf8_text(source.as_bytes())
-                {
-                    let name = compact_dotted_text(text);
-                    if !name.is_empty() {
-                        if module.ends_with('.') {
-                            entries.push(format!("{module}{name}"));
-                        } else {
-                            entries.push(format!("{module}.{name}"));
-                        }
-                    }
-                }
-            }
+            let module = extract_name(node.child_by_field_name("module_name")?)?;
+            let sep = if module.ends_with('.') { "" } else { "." };
+            let mut c = node.walk();
+            let mut entries: Vec<String> = node
+                .children_by_field_name("name", &mut c)
+                .filter_map(extract_name)
+                .map(|name| format!("{module}{sep}{name}"))
+                .collect();
             if entries.is_empty() {
-                if module.ends_with('.') {
-                    entries.push(format!("{module}*"));
-                } else {
-                    entries.push(format!("{module}.*"));
-                }
+                entries.push(format!("{module}{sep}*"));
             }
             Some(format!("import {}", entries.join("; ")))
         }
@@ -486,21 +423,15 @@ fn expand_python_import(node: Node<'_>, source: &str) -> Option<String> {
     }
 }
 
-fn compact_dotted_text(text: &str) -> String {
-    text.chars().filter(|ch| !ch.is_whitespace()).collect()
-}
-
-struct LayerFactsVisitor {
-    out: FileLayerFacts,
-}
+struct LayerFactsVisitor(FileLayerFacts);
 
 impl AstImportCallVisitor for LayerFactsVisitor {
-    fn on_import(&mut self, line: usize, text: String) {
-        self.out.imports.push((line, text));
+    fn on_import(&mut self, line: usize, text: String, _: bool) {
+        self.0.imports.push((line, text));
     }
 
-    fn on_call(&mut self, _node: Node<'_>, line: usize, callee: String) {
-        self.out.calls.push((line, callee));
+    fn on_call(&mut self, _: Node<'_>, line: usize, callee: String, _: bool) {
+        self.0.calls.push((line, callee));
     }
 }
 
@@ -509,66 +440,46 @@ pub(crate) fn extract_file_layer_facts(parsed: Option<&ParsedSourceFile>) -> Fil
     let Some(parsed) = parsed else {
         return FileLayerFacts::default();
     };
-    let mut visitor = LayerFactsVisitor {
-        out: FileLayerFacts::default(),
-    };
-    walk_ast_imports_and_calls(
-        parsed,
-        AstImportCallWalkOptions {
-            skip_rust_cfg_test: false,
-            include_creations: false,
-        },
-        &mut visitor,
-    );
-    visitor.out
+    let mut visitor = LayerFactsVisitor(FileLayerFacts::default());
+    walk_ast_imports_and_calls(parsed, &mut visitor);
+    visitor.0
 }
 
-/// Collect comment node texts keyed by 1-based line (excluding inline Rust test modules),
-/// along with the set of lines that contain only comments (and whitespace).
-pub(crate) fn collect_line_comments(
+/// Precompute per-line comment texts (sharing an `Arc<str>` across multiline
+/// comments) and comment-only lines in a single pass.
+pub(crate) fn collect_file_comments(
     parsed: &ParsedSourceFile,
     spec: &'static LanguageSpec,
-) -> BTreeMap<usize, Vec<String>> {
+) -> FileCommentMap {
     let source = parsed.file.source.as_ref();
-    let mut by_line = BTreeMap::<usize, Vec<String>>::new();
+    let mut line_comments = BTreeMap::<usize, Vec<Arc<str>>>::new();
+    let mut comment_ranges = Vec::new();
     for node in collect_comment_nodes(&parsed.tree) {
-        if spec.is_inside_inline_test_module(node, source) {
+        comment_ranges.push(node.byte_range());
+        if spec.is_inside_inline_test_item(node, source) {
             continue;
         }
         if let Ok(raw) = node.utf8_text(source.as_bytes()) {
-            let start = node.start_position().row + 1;
-            let end = node.end_position().row + 1;
-            let cleaned = comment_body(raw);
-            for line in start..=end {
-                by_line.entry(line).or_default().push(cleaned.clone());
+            let cleaned: Arc<str> = Arc::from(comment_body(raw));
+            for line in (node.start_position().row + 1)..=(node.end_position().row + 1) {
+                line_comments
+                    .entry(line)
+                    .or_default()
+                    .push(Arc::clone(&cleaned));
             }
         }
     }
-    by_line
-}
-
-/// Return 1-based lines in `source` whose non-whitespace content is entirely comment syntax.
-pub(crate) fn collect_comment_only_lines(
-    parsed: &ParsedSourceFile,
-    spec: &'static LanguageSpec,
-) -> std::collections::BTreeSet<usize> {
-    let source = parsed.file.source.as_ref();
-    let mut ranges = Vec::new();
-    for node in collect_comment_nodes(&parsed.tree) {
-        if !spec.is_inside_inline_test_module(node, source) {
-            ranges.push(node.byte_range());
-        }
+    let stripped = blank_byte_ranges(source, &comment_ranges);
+    let comment_only_lines = source
+        .lines()
+        .zip(stripped.lines())
+        .enumerate()
+        .filter_map(|(i, (raw, code))| {
+            (!raw.trim().is_empty() && code.trim().is_empty()).then_some(i + 1)
+        })
+        .collect();
+    FileCommentMap {
+        line_comments,
+        comment_only_lines,
     }
-    let mut bytes = source.as_bytes().to_vec();
-    for range in &ranges {
-        blank_non_newlines(&mut bytes, range.clone());
-    }
-    let stripped = String::from_utf8(bytes).unwrap_or_else(|_| source.to_string());
-    let mut only_comment_lines = std::collections::BTreeSet::new();
-    for (idx, (raw_line, code_line)) in source.lines().zip(stripped.lines()).enumerate() {
-        if !raw_line.trim().is_empty() && code_line.trim().is_empty() {
-            only_comment_lines.insert(idx + 1);
-        }
-    }
-    only_comment_lines
 }

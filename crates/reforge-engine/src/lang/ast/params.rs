@@ -4,8 +4,8 @@
 use tree_sitter::Node;
 
 use super::{
-    FIELD_IDENTIFIER_KIND, IDENTIFIER_KIND, NAME_FIELD, PROPERTY_IDENTIFIER_KIND,
-    SHORTHAND_PROPERTY_IDENTIFIER_KIND, is_binding_identifier_kind, normalize_identifier,
+    FIELD_IDENTIFIER_KIND, IDENTIFIER_KIND, NAME_FIELD, SHORTHAND_PROPERTY_IDENTIFIER_KIND,
+    is_binding_identifier_kind, normalize_identifier,
 };
 
 struct ParamCollector<'a> {
@@ -103,19 +103,40 @@ pub(crate) fn field_named_parameter_names(
 }
 
 pub(crate) fn rust_parameter_names(parameters: Node<'_>, source: &str) -> Vec<String> {
-    let mut collector = ParamCollector::new(source);
+    let mut names = Vec::new();
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
-        match child.kind() {
-            "self_parameter" | "attribute_item" => {}
-            "parameter" => {
-                let target = child.child_by_field_name("pattern").unwrap_or(child);
-                collector.collect_name(target);
-            }
-            _ => collector.collect_name(child),
+        if matches!(child.kind(), "self_parameter" | "attribute_item")
+            || super::is_comment_node_kind(child.kind())
+        {
+            continue;
+        }
+        if matches!(child.kind(), "parameter" | "variadic_parameter") {
+            let name = child
+                .child_by_field_name("pattern")
+                .and_then(|pattern| simple_rust_pattern_name(pattern, source))
+                .unwrap_or_else(|| "_".to_string());
+            names.push(name);
         }
     }
-    collector.names
+    names
+}
+
+fn simple_rust_pattern_name(pattern: Node<'_>, source: &str) -> Option<String> {
+    match pattern.kind() {
+        IDENTIFIER_KIND => pattern
+            .utf8_text(source.as_bytes())
+            .ok()
+            .map(normalize_identifier)
+            .filter(|name| !name.is_empty()),
+        "mut_pattern" | "ref_pattern" => {
+            let mut cursor = pattern.walk();
+            pattern
+                .named_children(&mut cursor)
+                .find_map(|child| simple_rust_pattern_name(child, source))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn js_ts_parameter_names(
@@ -123,6 +144,12 @@ pub(crate) fn js_ts_parameter_names(
     source: &str,
     fallback_kinds: &[&str],
 ) -> Vec<String> {
+    if is_binding_identifier_kind(parameters.kind()) {
+        let mut collector = ParamCollector::new(source);
+        collector.collect_js_ts_binding(parameters);
+        collector.names.retain(|name| name != "this");
+        return collector.names;
+    }
     let mut names = Vec::new();
     let mut cursor = parameters.walk();
     for child in parameters.named_children(&mut cursor) {
@@ -130,14 +157,8 @@ pub(crate) fn js_ts_parameter_names(
         collector.collect_js_ts_binding(child);
         let name = collector.names.into_iter().next().or_else(|| {
             let kind = child.kind();
-            (matches!(
-                kind,
-                IDENTIFIER_KIND
-                    | FIELD_IDENTIFIER_KIND
-                    | PROPERTY_IDENTIFIER_KIND
-                    | SHORTHAND_PROPERTY_IDENTIFIER_KIND
-            ) || fallback_kinds.contains(&kind))
-            .then(|| "value".to_string())
+            (is_binding_identifier_kind(kind) || fallback_kinds.contains(&kind))
+                .then(|| "value".to_string())
         });
         if let Some(name) = name
             && name != "this"

@@ -9,13 +9,13 @@ use super::specs::{
     CAP_CSHARP, CAP_GO, CAP_JAVA, CAP_JS_TS, CAP_LEAN, CAP_PYTHON, CAP_RUST, LanguageCapabilities,
     LanguageCapability, LanguageFamily, LanguageSpec,
 };
-use super::vue::{VueScriptLanguage, vue_script_language};
+use super::vue::{VueScriptLanguage, is_vue_path, vue_script_language};
 
 pub(crate) struct LanguageEntry {
     pub(crate) name: &'static str,
     pub(crate) extensions: &'static [&'static str],
-    pub(crate) family: Option<LanguageFamily>,
-    pub(crate) grammar: Option<fn() -> Language>,
+    pub(crate) family: LanguageFamily,
+    pub(crate) grammar: fn() -> Language,
     pub(crate) capabilities: LanguageCapabilities,
 }
 
@@ -23,64 +23,64 @@ pub(crate) const LANGUAGE_ENTRIES: &[LanguageEntry] = &[
     LanguageEntry {
         name: "rust",
         extensions: &["rs"],
-        family: Some(LanguageFamily::Rust),
-        grammar: Some(|| tree_sitter_rust::LANGUAGE.into()),
+        family: LanguageFamily::Rust,
+        grammar: || tree_sitter_rust::LANGUAGE.into(),
         capabilities: CAP_RUST,
     },
     LanguageEntry {
         name: JAVASCRIPT_LANGUAGE,
         extensions: &["js", "jsx", "mjs", "cjs"],
-        family: Some(LanguageFamily::JavaScriptTypeScript),
-        grammar: Some(|| tree_sitter_javascript::LANGUAGE.into()),
+        family: LanguageFamily::JavaScriptTypeScript,
+        grammar: || tree_sitter_javascript::LANGUAGE.into(),
         capabilities: CAP_JS_TS,
     },
     LanguageEntry {
         name: TYPESCRIPT_LANGUAGE,
         extensions: &["ts", "mts", "cts"],
-        family: Some(LanguageFamily::JavaScriptTypeScript),
-        grammar: Some(|| tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        family: LanguageFamily::JavaScriptTypeScript,
+        grammar: || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         capabilities: CAP_JS_TS,
     },
     LanguageEntry {
         name: "tsx",
         extensions: &["tsx", "vue"],
-        family: Some(LanguageFamily::JavaScriptTypeScript),
-        grammar: Some(|| tree_sitter_typescript::LANGUAGE_TSX.into()),
+        family: LanguageFamily::JavaScriptTypeScript,
+        grammar: || tree_sitter_typescript::LANGUAGE_TSX.into(),
         capabilities: CAP_JS_TS,
     },
     LanguageEntry {
         name: PYTHON_LANGUAGE,
         extensions: &["py"],
-        family: Some(LanguageFamily::Python),
-        grammar: Some(|| tree_sitter_python::LANGUAGE.into()),
+        family: LanguageFamily::Python,
+        grammar: || tree_sitter_python::LANGUAGE.into(),
         capabilities: CAP_PYTHON,
     },
     LanguageEntry {
         name: "go",
         extensions: &["go"],
-        family: Some(LanguageFamily::Go),
-        grammar: Some(|| tree_sitter_go::LANGUAGE.into()),
+        family: LanguageFamily::Go,
+        grammar: || tree_sitter_go::LANGUAGE.into(),
         capabilities: CAP_GO,
     },
     LanguageEntry {
         name: "java",
         extensions: &["java"],
-        family: Some(LanguageFamily::Java),
-        grammar: Some(|| tree_sitter_java::LANGUAGE.into()),
+        family: LanguageFamily::Java,
+        grammar: || tree_sitter_java::LANGUAGE.into(),
         capabilities: CAP_JAVA,
     },
     LanguageEntry {
         name: "csharp",
         extensions: &["cs", "csx"],
-        family: Some(LanguageFamily::CSharp),
-        grammar: Some(|| tree_sitter_c_sharp::LANGUAGE.into()),
+        family: LanguageFamily::CSharp,
+        grammar: || tree_sitter_c_sharp::LANGUAGE.into(),
         capabilities: CAP_CSHARP,
     },
     LanguageEntry {
         name: LEAN_LANGUAGE,
         extensions: &["lean"],
-        family: Some(LanguageFamily::Lean),
-        grammar: Some(|| tree_sitter_lean::LANGUAGE.into()),
+        family: LanguageFamily::Lean,
+        grammar: || tree_sitter_lean::LANGUAGE.into(),
         capabilities: CAP_LEAN,
     },
 ];
@@ -109,8 +109,7 @@ pub(crate) fn spec_for_path(path: &Path) -> Option<&'static LanguageSpec> {
     LANGUAGE_ENTRIES
         .iter()
         .find(|entry| entry_matches_ext(entry, ext))
-        .and_then(|entry| entry.family)
-        .map(LanguageFamily::spec)
+        .map(|entry| entry.family.spec())
 }
 
 pub(crate) fn language_names_with(capability: LanguageCapability) -> Vec<&'static str> {
@@ -135,17 +134,13 @@ pub(crate) fn adapter_for_path(path: &Path) -> Option<LanguageAdapter> {
         .iter()
         .find(|entry| entry_matches_ext(entry, ext))?;
     Some(LanguageAdapter {
-        family: entry.family?,
-        language: entry.grammar?,
+        family: entry.family,
+        language: entry.grammar,
     })
 }
 
 pub(crate) fn adapter_for_source(path: &Path, source: &str) -> Option<LanguageAdapter> {
-    if !path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("vue"))
-    {
+    if !is_vue_path(path) {
         return adapter_for_path(path);
     }
 
@@ -185,6 +180,7 @@ mod tests {
         for (idx, family) in families.into_iter().enumerate() {
             assert_eq!(family as usize, idx);
             let spec = family.spec();
+            assert_eq!(spec.family, family);
             assert!(!spec.callable_kinds.is_empty());
         }
     }

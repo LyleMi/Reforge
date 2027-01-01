@@ -1,51 +1,102 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    AnalysisCoverage, BaselineEntry, BaselineState, CapabilityReceipt, CoverageLimitation,
-    CoverageStatus, Issue, IssueKind, LanguageCoverage, Report, RuleExecution,
+    AnalysisCoverage, AnalysisProvenance, BaselineEntry, BaselineState, CoverageLimitation,
+    CoverageStatus, Issue, IssueKind, LanguageCoverage, Report, RuleActivation, RuleExecution,
 };
 
 pub(crate) fn coverage_is_downgraded(
     current: &AnalysisCoverage,
     previous: &AnalysisCoverage,
 ) -> bool {
-    current.status.rank() < previous.status.rank()
+    status_downgraded(current.status, previous.status)
         || limitations_increased(&current.limitations, &previous.limitations)
-        || unresolved_counts_increased(current, previous)
         || previous.languages.iter().any(|(language, before)| {
-            current
-                .languages
-                .get(language)
-                .is_none_or(|after| language_is_downgraded(after, before))
+            match current.languages.get(language) {
+                Some(after) => language_is_downgraded(after, before),
+                None => language_reporting_dropped(current),
+            }
         })
         || current.languages.iter().any(|(language, after)| {
-            !previous.languages.contains_key(language)
-                && (!after.limitations.is_empty()
-                    || after
-                        .capabilities
-                        .values()
-                        .any(|cap| !cap.limitations.is_empty()))
+            !previous.languages.contains_key(language) && language_is_degraded(after)
         })
         || previous.rules.iter().any(|(rule, before)| {
-            current.rules.get(rule).is_none_or(|after| {
-                after.status.rank() < before.status.rank()
-                    || limitations_increased(&after.limitations, &before.limitations)
-            })
+            if before.enabled_source == RuleActivation::Disabled {
+                current
+                    .rules
+                    .get(rule)
+                    .is_some_and(rule_is_active_and_degraded)
+            } else {
+                current.rules.get(rule).is_none_or(|after| {
+                    after.enabled_source == RuleActivation::Disabled
+                        || status_downgraded(after.status, before.status)
+                        || limitations_increased(&after.limitations, &before.limitations)
+                })
+            }
+        })
+        || current.rules.iter().any(|(rule, after)| {
+            !previous.rules.contains_key(rule) && rule_is_active_and_degraded(after)
         })
 }
 
+fn status_downgraded(current: CoverageStatus, previous: CoverageStatus) -> bool {
+    current.rank() < previous.rank()
+        || (previous == CoverageStatus::NotApplicable && is_degraded_status(current))
+}
+
+fn language_reporting_dropped(current: &AnalysisCoverage) -> bool {
+    current.scanned_files > 0 && current.languages.is_empty()
+}
+
 fn language_is_downgraded(current: &LanguageCoverage, previous: &LanguageCoverage) -> bool {
-    current.status.rank() < previous.status.rank()
+    status_downgraded(current.status, previous.status)
         || limitations_increased(&current.limitations, &previous.limitations)
         || previous.capabilities.iter().any(|(capability, before)| {
             current.capabilities.get(capability).is_none_or(|after| {
-                after.status.rank() < before.status.rank()
+                status_downgraded(after.status, before.status)
                     || limitations_increased(&after.limitations, &before.limitations)
             })
         })
         || current.capabilities.iter().any(|(capability, after)| {
-            !previous.capabilities.contains_key(capability) && !after.limitations.is_empty()
+            !previous.capabilities.contains_key(capability)
+                && receipt_is_degraded(after.status, &after.limitations)
         })
+}
+
+fn is_degraded_status(status: CoverageStatus) -> bool {
+    matches!(
+        status,
+        CoverageStatus::Partial | CoverageStatus::Unsupported
+    )
+}
+
+fn receipt_is_degraded(status: CoverageStatus, limitations: &[CoverageLimitation]) -> bool {
+    is_degraded_status(status) || !limitations.is_empty()
+}
+
+fn rule_is_active_and_degraded(rule: &RuleExecution) -> bool {
+    rule.enabled_source != RuleActivation::Disabled
+        && receipt_is_degraded(rule.status, &rule.limitations)
+}
+
+fn language_is_degraded(language: &LanguageCoverage) -> bool {
+    receipt_is_degraded(language.status, &language.limitations)
+        || language
+            .capabilities
+            .values()
+            .any(|cap| receipt_is_degraded(cap.status, &cap.limitations))
+}
+
+fn has_degraded_child(coverage: &AnalysisCoverage) -> bool {
+    coverage.languages.values().any(|lang| {
+        is_degraded_status(lang.status)
+            || lang
+                .capabilities
+                .values()
+                .any(|cap| is_degraded_status(cap.status))
+    }) || coverage.rules.values().any(|rule| {
+        rule.enabled_source != RuleActivation::Disabled && is_degraded_status(rule.status)
+    })
 }
 
 fn limitation_counts(limitations: &[CoverageLimitation]) -> BTreeMap<&str, usize> {
@@ -57,26 +108,123 @@ fn limitation_counts(limitations: &[CoverageLimitation]) -> BTreeMap<&str, usize
     counts
 }
 
-fn same_limitation_counts(
-    current: &[CoverageLimitation],
-    baseline: &[CoverageLimitation],
-) -> bool {
-    limitation_counts(current) == limitation_counts(baseline)
-}
-
 fn limitations_increased(current: &[CoverageLimitation], previous: &[CoverageLimitation]) -> bool {
     let prev_counts = limitation_counts(previous);
-    limitation_counts(current)
-        .into_iter()
-        .any(|(code, count)| count > prev_counts.get(code).copied().unwrap_or(0))
+    limitation_counts(current).into_iter().any(|(code, count)| {
+        let prev = prev_counts.get(code).copied().unwrap_or(0);
+        if code == "unsupported_language" {
+            prev == 0 && count > 0
+        } else {
+            count > prev
+        }
+    })
 }
 
-fn unresolved_counts_increased(current: &AnalysisCoverage, previous: &AnalysisCoverage) -> bool {
-    let prev = previous.unresolved_limitation_counts();
-    current
-        .unresolved_limitation_counts()
-        .into_iter()
-        .any(|(code, count)| count > prev.get(&code).copied().unwrap_or(0))
+fn rule_provenance_unknown(current: &Report, baseline: &Report, rule: &str) -> Option<String> {
+    let (Some(now), Some(before)) = (
+        current.provenance.rules.get(rule),
+        baseline.provenance.rules.get(rule),
+    ) else {
+        return Some(format!("rule_not_evaluated:{rule}"));
+    };
+    if now.semantic_version != before.semantic_version {
+        Some(format!("rule_semantics_changed:{rule}"))
+    } else if now.evaluation_digest != before.evaluation_digest {
+        Some(format!("rule_evaluation_changed:{rule}"))
+    } else {
+        None
+    }
+}
+
+fn check_analysis_digests(
+    unknowns: &mut BTreeSet<(String, String)>,
+    analysis: &str,
+    now: &AnalysisProvenance,
+    prev: &AnalysisProvenance,
+) {
+    let reason = if now.config_digest != prev.config_digest {
+        Some("analysis_config_changed")
+    } else if now.policy_digest != prev.policy_digest {
+        Some("analysis_policy_changed")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        unknowns.insert((format!("provenance:{analysis}"), reason.into()));
+    }
+}
+
+pub(crate) fn baseline_comparability_unknowns(
+    current: &Report,
+    baseline: &Report,
+) -> Vec<(String, String)> {
+    let mut unknowns = BTreeSet::<(String, String)>::new();
+    if current.provenance.scope_digest != baseline.provenance.scope_digest {
+        unknowns.insert(("provenance:scope".into(), "scope_changed".into()));
+    }
+    let analyses: BTreeSet<&str> = current
+        .provenance
+        .analyses
+        .keys()
+        .chain(baseline.provenance.analyses.keys())
+        .chain(current.coverage.keys())
+        .chain(baseline.coverage.keys())
+        .map(String::as_str)
+        .collect();
+    for analysis in analyses {
+        let (Some(now_prov), Some(prev_prov)) = (
+            current.provenance.analyses.get(analysis),
+            baseline.provenance.analyses.get(analysis),
+        ) else {
+            unknowns.insert((
+                format!("provenance:{analysis}"),
+                "analysis_not_evaluated".into(),
+            ));
+            continue;
+        };
+        match (
+            current.coverage.get(analysis),
+            baseline.coverage.get(analysis),
+        ) {
+            (None, None) => check_analysis_digests(&mut unknowns, analysis, now_prov, prev_prov),
+            (Some(now_cov), Some(prev_cov)) => {
+                let active_rules: BTreeSet<&str> = now_cov
+                    .rules
+                    .iter()
+                    .chain(prev_cov.rules.iter())
+                    .filter(|(_, exec)| exec.enabled_source != RuleActivation::Disabled)
+                    .map(|(rule, _)| rule.as_str())
+                    .collect();
+                if active_rules.is_empty() {
+                    check_analysis_digests(&mut unknowns, analysis, now_prov, prev_prov);
+                }
+                for rule in active_rules {
+                    let reason = rule_provenance_unknown(current, baseline, rule).or_else(|| {
+                        let ok = matches!(
+                            (now_cov.rules.get(rule), prev_cov.rules.get(rule)),
+                            (Some(now), Some(before)) if comparable_rule_coverage(now, before)
+                        );
+                        (!ok).then(|| "coverage_changed".to_string())
+                    });
+                    if let Some(reason) = reason {
+                        unknowns.insert((format!("provenance:{rule}"), reason));
+                    }
+                }
+                if !comparable_analysis_coverage(now_cov, prev_cov)
+                    || coverage_is_downgraded(now_cov, prev_cov)
+                {
+                    unknowns.insert((format!("coverage:{analysis}"), "coverage_changed".into()));
+                }
+            }
+            _ => {
+                unknowns.insert((
+                    format!("provenance:{analysis}"),
+                    "analysis_not_evaluated".into(),
+                ));
+            }
+        }
+    }
+    unknowns.into_iter().collect()
 }
 
 pub(crate) fn comparison_entry(
@@ -86,15 +234,9 @@ pub(crate) fn comparison_entry(
     previous_issue: Option<&Issue>,
     comparable_state: BaselineState,
 ) -> BaselineEntry {
-    let comparison = IssueComparison {
-        current,
-        baseline,
-        issue,
-        previous_issue,
-    };
     let is_policy = issue.kind == IssueKind::Policy
         || previous_issue.is_some_and(|prev| prev.kind == IssueKind::Policy);
-    match comparison.unknown_reason() {
+    match issue_unknown_reason(current, baseline, issue, previous_issue) {
         Some(reason) => BaselineEntry {
             state: BaselineState::Unknown,
             reason: Some(if is_policy {
@@ -110,253 +252,152 @@ pub(crate) fn comparison_entry(
     }
 }
 
-struct IssueComparison<'a> {
-    current: &'a Report,
-    baseline: &'a Report,
-    issue: &'a Issue,
-    previous_issue: Option<&'a Issue>,
-}
-
-impl IssueComparison<'_> {
-    fn relevant_rules(&self) -> BTreeSet<&str> {
-        self.issue
-            .evidence
-            .iter()
-            .chain(
-                self.previous_issue
-                    .into_iter()
-                    .flat_map(|prev| prev.evidence.iter()),
+fn issue_unknown_reason(
+    current: &Report,
+    baseline: &Report,
+    issue: &Issue,
+    previous_issue: Option<&Issue>,
+) -> Option<String> {
+    if current.provenance.scope_digest != baseline.provenance.scope_digest {
+        return Some("scope_changed".into());
+    }
+    if previous_issue.is_some_and(|prev| prev.analysis != issue.analysis) {
+        return Some("analysis_changed".into());
+    }
+    if !current.provenance.analyses.contains_key(&issue.analysis)
+        || !baseline.provenance.analyses.contains_key(&issue.analysis)
+    {
+        return Some("analysis_not_evaluated".into());
+    }
+    let relevant_rules: BTreeSet<&str> = issue
+        .evidence
+        .iter()
+        .chain(previous_issue.into_iter().flat_map(|prev| &prev.evidence))
+        .map(|ev| ev.rule.as_str())
+        .collect();
+    if let Some(reason) = relevant_rules
+        .iter()
+        .find_map(|rule| rule_provenance_unknown(current, baseline, rule))
+    {
+        return Some(reason);
+    }
+    let (Some(now_cov), Some(base_cov)) = (
+        current.coverage.get(&issue.analysis),
+        baseline.coverage.get(&issue.analysis),
+    ) else {
+        return Some("analysis_not_evaluated".into());
+    };
+    let comparable = comparable_analysis_coverage(now_cov, base_cov)
+        && !relevant_rules.is_empty()
+        && relevant_rules.iter().all(|rule| {
+            matches!(
+                (now_cov.rules.get(*rule), base_cov.rules.get(*rule)),
+                (Some(now), Some(before)) if comparable_rule_coverage(now, before)
             )
-            .map(|evidence| evidence.rule.as_str())
-            .collect()
-    }
-
-    fn unknown_reason(&self) -> Option<String> {
-        if self.current.provenance.scope_digest != self.baseline.provenance.scope_digest {
-            return Some("scope_changed".into());
-        }
-        self.analysis_unknown_reason()
-            .or_else(|| self.coverage_unknown_reason())
-            .or_else(|| self.rule_unknown_reason())
-    }
-
-    fn analysis_unknown_reason(&self) -> Option<String> {
-        let (Some(current), Some(baseline)) = (
-            self.current.provenance.analyses.get(&self.issue.analysis),
-            self.baseline.provenance.analyses.get(&self.issue.analysis),
-        ) else {
-            return Some("analysis_not_evaluated".into());
-        };
-        if current.config_digest != baseline.config_digest {
-            return Some("analysis_config_changed".into());
-        }
-        if current.policy_digest != baseline.policy_digest {
-            return Some("analysis_policy_changed".into());
-        }
-        None
-    }
-
-    fn coverage_unknown_reason(&self) -> Option<String> {
-        let (Some(current), Some(baseline)) = (
-            self.current.coverage.get(&self.issue.analysis),
-            self.baseline.coverage.get(&self.issue.analysis),
-        ) else {
-            return Some("analysis_not_evaluated".into());
-        };
-        if !comparable_analysis_coverage(current, baseline) {
-            return Some("coverage_changed".into());
-        }
-        let rules = self.relevant_rules();
-        if !rules.is_empty()
-            && rules.iter().all(|rule| {
-                match (current.rules.get(*rule), baseline.rules.get(*rule)) {
-                    (Some(now), Some(before)) => comparable_rule_coverage(now, before),
-                    _ => false,
-                }
-            })
-        {
-            return None;
-        }
-        Some("coverage_changed".into())
-    }
-
-    fn rule_unknown_reason(&self) -> Option<String> {
-        for rule in self.relevant_rules() {
-            let (Some(current_rule), Some(baseline_rule)) = (
-                self.current.provenance.rules.get(rule),
-                self.baseline.provenance.rules.get(rule),
-            ) else {
-                return Some(format!("rule_not_evaluated:{rule}"));
-            };
-            if current_rule.semantic_version != baseline_rule.semantic_version {
-                return Some(format!("rule_semantics_changed:{rule}"));
-            }
-            if current_rule.evaluation_digest != baseline_rule.evaluation_digest {
-                return Some(format!("rule_evaluation_changed:{rule}"));
-            }
-        }
-        None
-    }
+        });
+    (!comparable).then(|| "coverage_changed".into())
 }
 
-fn comparable_analysis_status_and_limitations(
-    current_status: CoverageStatus,
-    current_limitations: &[CoverageLimitation],
-    baseline_status: CoverageStatus,
-    baseline_limitations: &[CoverageLimitation],
+fn comparable_limitations(
+    current: &[CoverageLimitation],
+    baseline: &[CoverageLimitation],
+    allow_code: impl Fn(&str) -> bool,
 ) -> bool {
-    current_status == baseline_status
-        && match current_status {
-            CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-                current_limitations.is_empty() && baseline_limitations.is_empty()
-            }
-            CoverageStatus::Partial => {
-                only_analysis_level_partial_limitations(current_limitations)
-                    && only_analysis_level_partial_limitations(baseline_limitations)
-                    && same_limitation_counts(current_limitations, baseline_limitations)
-            }
-            CoverageStatus::Unsupported => false,
-        }
+    !current.is_empty()
+        && current.iter().all(|l| allow_code(&l.code))
+        && limitation_counts(current) == limitation_counts(baseline)
 }
 
-fn comparable_status_and_limitations(
-    current_status: CoverageStatus,
-    current_limitations: &[CoverageLimitation],
-    baseline_status: CoverageStatus,
-    baseline_limitations: &[CoverageLimitation],
+fn comparable_receipt(
+    current: (CoverageStatus, &[CoverageLimitation]),
+    baseline: (CoverageStatus, &[CoverageLimitation]),
+    partial_explained: Option<bool>,
+    allow_unsupported: Option<fn(&str) -> bool>,
 ) -> bool {
-    current_status == baseline_status
-        && match current_status {
-            CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-                current_limitations.is_empty() && baseline_limitations.is_empty()
-            }
-            CoverageStatus::Partial => {
-                only_unsupported_language_limitations(current_limitations)
-                    && only_unsupported_language_limitations(baseline_limitations)
-                    && same_limitation_counts(current_limitations, baseline_limitations)
-            }
-            CoverageStatus::Unsupported => false,
+    if current.0 != baseline.0 {
+        return false;
+    }
+    let both_empty = current.1.is_empty() && baseline.1.is_empty();
+    match current.0 {
+        CoverageStatus::Observed => both_empty,
+        CoverageStatus::NotApplicable => {
+            both_empty
+                || comparable_limitations(current.1, baseline.1, |c| c == "policy_not_configured")
         }
-}
-
-fn comparable_capability_coverage(
-    current: &CapabilityReceipt,
-    baseline: &CapabilityReceipt,
-) -> bool {
-    current.status == baseline.status
-        && match current.status {
-            CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-                current.limitations.is_empty() && baseline.limitations.is_empty()
+        CoverageStatus::Partial => match partial_explained {
+            None => comparable_limitations(current.1, baseline.1, |c| c == "unsupported_language"),
+            Some(explained) => {
+                // Rules parsing a failing language record `parse_failure` on their own receipt and
+                // are rejected above; an unchanged failure in an unrelated language does not block
+                // comparison for unaffected rules.
+                (both_empty && explained)
+                    || comparable_limitations(current.1, baseline.1, |c| {
+                        matches!(c, "unsupported_language" | "parse_failure")
+                    })
             }
-            CoverageStatus::Partial => {
-                only_unsupported_language_limitations(&current.limitations)
-                    && only_unsupported_language_limitations(&baseline.limitations)
-                    && same_limitation_counts(&current.limitations, &baseline.limitations)
-            }
-            CoverageStatus::Unsupported => {
-                same_limitation_counts(&current.limitations, &baseline.limitations)
-            }
-        }
+        },
+        CoverageStatus::Unsupported => allow_unsupported.is_some_and(|allow| {
+            both_empty || comparable_limitations(current.1, baseline.1, allow)
+        }),
+    }
 }
 
 fn comparable_language_coverage(current: &LanguageCoverage, baseline: &LanguageCoverage) -> bool {
-    if current.capabilities.len() != baseline.capabilities.len()
-        || !current.capabilities.iter().all(|(capability, now)| {
-            baseline
-                .capabilities
-                .get(capability)
-                .is_some_and(|before| comparable_capability_coverage(now, before))
-        })
-    {
+    let caps_ok = current.capabilities.len() == baseline.capabilities.len()
+        && current.capabilities.iter().all(|(cap, now)| {
+            baseline.capabilities.get(cap).is_some_and(|before| {
+                comparable_receipt(
+                    (now.status, &now.limitations),
+                    (before.status, &before.limitations),
+                    None,
+                    Some(|c| c.starts_with("unsupported_") || c.ends_with("_unsupported")),
+                )
+            })
+        });
+    if !caps_ok {
         return false;
     }
-    let has_static_unsupported_capability = current
+    let has_degraded_cap = current
         .capabilities
         .values()
-        .any(|capability| capability.status == CoverageStatus::Unsupported);
-    current.status == baseline.status
-        && match current.status {
-            CoverageStatus::Observed | CoverageStatus::NotApplicable => {
-                current.limitations.is_empty() && baseline.limitations.is_empty()
-            }
-            CoverageStatus::Partial => {
-                (current.limitations.is_empty()
-                    && baseline.limitations.is_empty()
-                    && has_static_unsupported_capability)
-                    || (only_analysis_level_partial_limitations(&current.limitations)
-                        && only_analysis_level_partial_limitations(&baseline.limitations)
-                        && same_limitation_counts(&current.limitations, &baseline.limitations))
-            }
-            CoverageStatus::Unsupported => {
-                (current.limitations.is_empty() && baseline.limitations.is_empty())
-                    || (only_unsupported_language_limitations(&current.limitations)
-                        && only_unsupported_language_limitations(&baseline.limitations)
-                        && same_limitation_counts(&current.limitations, &baseline.limitations))
-            }
-        }
+        .any(|cap| is_degraded_status(cap.status));
+    comparable_receipt(
+        (current.status, &current.limitations),
+        (baseline.status, &baseline.limitations),
+        Some(has_degraded_cap),
+        Some(|c| c == "unsupported_language"),
+    )
 }
 
 fn comparable_analysis_coverage(current: &AnalysisCoverage, baseline: &AnalysisCoverage) -> bool {
-    if !comparable_analysis_status_and_limitations(
-        current.status,
-        &current.limitations,
-        baseline.status,
-        &baseline.limitations,
+    if !comparable_receipt(
+        (current.status, &current.limitations),
+        (baseline.status, &baseline.limitations),
+        Some(has_degraded_child(current) && has_degraded_child(baseline)),
+        None,
     ) {
         return false;
     }
-    if !baseline.languages.iter().all(|(language, before)| {
-        current
+    baseline
+        .languages
+        .iter()
+        .all(|(lang, before)| match current.languages.get(lang) {
+            Some(now) => comparable_language_coverage(now, before),
+            None => !language_reporting_dropped(current) && !language_is_degraded(before),
+        })
+        && current
             .languages
-            .get(language)
-            .is_some_and(|now| comparable_language_coverage(now, before))
-    }) {
-        return false;
-    }
-    current.languages.iter().all(|(language, now)| {
-        baseline.languages.contains_key(language) || fully_observed_language(now)
-    })
+            .iter()
+            .all(|(lang, now)| baseline.languages.contains_key(lang) || !language_is_degraded(now))
 }
 
 fn comparable_rule_coverage(current: &RuleExecution, baseline: &RuleExecution) -> bool {
     current.enabled_source == baseline.enabled_source
         && current.maturity == baseline.maturity
-        && comparable_status_and_limitations(
-            current.status,
-            &current.limitations,
-            baseline.status,
-            &baseline.limitations,
+        && comparable_receipt(
+            (current.status, &current.limitations),
+            (baseline.status, &baseline.limitations),
+            None,
+            None,
         )
-}
-
-fn only_unsupported_language_limitations(limitations: &[CoverageLimitation]) -> bool {
-    !limitations.is_empty()
-        && limitations
-            .iter()
-            .all(|limitation| limitation.code == "unsupported_language")
-}
-
-// Rules that actually parse a failing language carry `parse_failure` in their own
-// `RuleExecution.limitations` and are rejected by `comparable_rule_coverage`.
-// At the analysis/language aggregate level, an unchanged `parse_failure` in an
-// unrelated language does not invalidate comparison for rules that do not touch it.
-fn only_analysis_level_partial_limitations(limitations: &[CoverageLimitation]) -> bool {
-    !limitations.is_empty()
-        && limitations.iter().all(|limitation| {
-            matches!(
-                limitation.code.as_str(),
-                "unsupported_language" | "parse_failure"
-            )
-        })
-}
-
-fn fully_observed_language(language: &LanguageCoverage) -> bool {
-    language.status == CoverageStatus::Observed
-        && language.limitations.is_empty()
-        && language.capabilities.values().all(|capability| {
-            matches!(
-                capability.status,
-                CoverageStatus::Observed | CoverageStatus::NotApplicable
-            ) && capability.limitations.is_empty()
-        })
 }

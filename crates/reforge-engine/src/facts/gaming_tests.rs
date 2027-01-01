@@ -1,417 +1,436 @@
 use super::*;
 
-#[test]
-fn go_for_if_and_ts_generics_do_not_trigger_line_golf_false_positives() {
-    let root = Path::new(".");
-    let go_src = SourceFile::new(
-        "src/worker.go",
-        r#"
-package worker
-
-func run(items []string) error {
-	for i := 0; i < len(items); i++ {
-		if value, err := loadConfigurationRecordByIdentifier(items[i]); err != nil {
-			return err
-		} else if fallback, err := resolveFallbackConfigurationRecord(items[i]); err != nil {
-			return err
-		} else {
-			_ = value
-			_ = fallback
-		}
-	}
-	switch mode := resolveMode(); mode {
-	default:
-		return nil
-	}
+fn extract_gaming(sources: &[SourceFile]) -> Vec<gaming::GamingFinding> {
+    let parsed = crate::index::parse_source_files(sources).unwrap();
+    extract_workspace_facts(
+        Path::new("."),
+        &parsed,
+        sources,
+        FactExtractionPlan {
+            architecture: false,
+            gaming: true,
+        },
+    )
+    .gaming
 }
 
-func golf() {
-	a := 1; b := 2; c := 3
-	_ = a + b + c
-}
-"#,
-    );
-    let ts_src = SourceFile::new(
-        "src/types.ts",
-        r#"
-export function transform(input: Record<string, Map<string, Array<Promise<Result<FirstItem, SecondItem>>>>>, extra: Partial<Readonly<Record<string, Set<number>>>>): Promise<Map<string, Array<FirstItem>>> {
-  return Promise.resolve(new Map());
-}
-"#,
-    );
-    let tsx_src = SourceFile::new(
-        "src/Table.tsx",
-        r#"
-export function useTable<T extends Record<string, unknown>>(rows: ReadonlyArray<Map<string, Set<Promise<Result<T, Error>>>>>): Record<string, Array<Partial<T>>> {
-  const html = "<div><span><b><i><u><em>long embedded html string that exceeds one hundred sixty characters easily inside a quoted literal without being jsx</em></u></i></b></span></div>";
-  return { html: [] };
-}
-export function BadCompact() {
-  return <section><header><h1>Dashboard Title</h1><nav><a href="/home">Home</a><span>Status</span></nav></header><main><p>Details</p><button>Save Changes</button><span>Footer</span></main></section>;
-}
-"#,
-    );
-    let sources = vec![go_src, ts_src, tsx_src];
-    let facts = extract_workspace_facts(root, &[], &sources);
-    let golf: Vec<_> = facts
-        .gaming
+fn count_of(findings: &[gaming::GamingFinding], path: &str, kind: gaming::GamingKind) -> usize {
+    findings
         .iter()
-        .filter(|g| g.kind == gaming::GamingKind::LineGolf)
-        .collect();
-
-    assert_eq!(
-        golf.iter().filter(|g| g.path == "src/worker.go").count(),
-        1,
-        "only true Go packed statements should fire line_golf, not for/if/switch headers: {golf:#?}"
-    );
-    assert!(
-        golf.iter().all(|g| g.path != "src/types.ts"),
-        "TS nested generics in .ts must not trigger JSX line_golf: {golf:#?}"
-    );
-    assert_eq!(
-        golf.iter().filter(|g| g.path == "src/Table.tsx").count(),
-        1,
-        "only real compressed JSX in .tsx should fire, not generics or quoted HTML strings: {golf:#?}"
-    );
+        .filter(|g| g.path == path && g.kind == kind)
+        .count()
 }
 
-#[test]
-fn rust_silent_swallow_catches_discarded_results_without_flagging_benign_patterns() {
-    let root = Path::new(".");
-    let rust_src = SourceFile::new(
-        "src/swallows.rs",
-        r#"
-struct TempFile { path: String }
-impl Drop for TempFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        close_handle().ok();
-    }
-}
-
-pub fn bad_patterns(res: Result<(), ()>) {
-    let _ = fallible_write();
-    persist_record().ok();
-    match res {
-        Ok(()) => {}
-        Err(_e) => {}
-    }
-    if let Ok(_) = attempt_sync() {}
-}
-
-pub fn benign_patterns(tx: Sender<i32>, map: &mut Map<i32, i32>) -> Result<(), ()> {
-    let _ = tx.send(1);
-    tx.try_send(2).ok();
-    let _ = map.insert(1, 2);
-    let _ = writeln!(buf, "hello");
-    let _ = fallible_write()?;
-    let _ = fallible_write(); // best-effort cache warmup is safe to discard
-    if let Ok(val) = attempt_sync() {
-        consume(val);
-    }
-    Ok(())
-}
-"#,
-    );
-    let facts = extract_workspace_facts(root, &[], &[rust_src]);
-    let swallows: Vec<_> = facts
-        .gaming
+fn kind_path_lines(
+    findings: &[gaming::GamingFinding],
+    kind: gaming::GamingKind,
+) -> Vec<(&str, usize)> {
+    findings
         .iter()
-        .filter(|g| g.kind == gaming::GamingKind::SilentSwallow)
-        .collect();
-
-    assert_eq!(
-        swallows.len(),
-        4,
-        "expected exactly 4 silent swallows (let _ =, .ok();, Err(_e), if let Ok(_)): {swallows:#?}"
-    );
+        .filter(|g| g.kind == kind)
+        .map(|g| (g.path.as_str(), g.line))
+        .collect()
 }
 
-#[test]
-fn waivers_catch_specific_rust_allows_and_honor_java_preceding_and_inline_rationale() {
-    let root = Path::new(".");
-    let rust_src = SourceFile::new(
-        "src/allows.rs",
-        r#"
-#[allow(dead_code)]
-fn unreasoned_dead() {}
-
-#[allow(clippy::too_many_arguments)]
-fn unreasoned_args() {}
-
-#[allow(clippy::cognitive_complexity)]
-fn unreasoned_complex() {}
-
-#[allow(dead_code, reason = "retained for cross-crate serialization schema compatibility")]
-fn reasoned_attr() {}
-
-// Required by external C FFI callback signature stability.
-#[allow(clippy::too_many_arguments)]
-fn reasoned_preceding() {}
-"#,
-    );
-    let java_src = SourceFile::new(
-        "src/Codec.java",
-        r#"
-public class Codec {
-    // Type erasure requires unchecked cast after explicit runtime class check.
-    @SuppressWarnings("unchecked")
-    public Object decodePreceding(Object value) { return value; }
-
-    @SuppressWarnings("unchecked") // runtime token tag guarantees safe cast here
-    public Object decodeInline(Object value) { return value; }
-
-    @SuppressWarnings("all")
-    public Object unreasonedBlanket(Object value) { return value; }
-}
-"#,
-    );
-    let facts = extract_workspace_facts(root, &[], &[rust_src, java_src]);
-    let waivers: Vec<_> = facts
-        .gaming
+fn wrappers_of(findings: &[gaming::GamingFinding]) -> Vec<(&str, &str)> {
+    findings
         .iter()
-        .filter(|g| g.kind == gaming::GamingKind::UnreasonedWaiver)
-        .collect();
-
-    assert_eq!(
-        waivers.iter().filter(|w| w.path == "src/allows.rs").count(),
-        3,
-        "expected 3 unreasoned Rust allows (dead_code, too_many_arguments, cognitive_complexity): {waivers:#?}"
-    );
-    assert_eq!(
-        waivers
-            .iter()
-            .filter(|w| w.path == "src/Codec.java")
-            .count(),
-        1,
-        "Java @SuppressWarnings with preceding or same-line rationale must not be flagged: {waivers:#?}"
-    );
+        .filter(|g| g.kind == gaming::GamingKind::TrivialWrapper)
+        .filter_map(|g| Some((g.path.as_str(), g.symbol.as_deref()?)))
+        .collect()
 }
 
 #[test]
-fn wrappers_allow_clean_helpers_delegation_generics_test_callers_and_catch_java_csharp() {
-    let root = Path::new(".");
-    let clean_rust = SourceFile::new(
-        "src/clean.rs",
-        r#"
-struct Service { inner: Inner }
-impl Service {
-    fn delegate(&self, x: i32) -> i32 {
-        self.inner.process(x)
-    }
-}
-fn parse_config(raw: &str) -> Config {
-    parse_typed::<Config>(raw)
-}
-fn tested_wrapper(x: i32) -> i32 {
-    real_compute(x)
-}
-pub fn run(s: &Service, raw: &str, x: i32) -> i32 {
-    let cfg = parse_config(raw);
-    let a = h1(x) + h2(x) + h3(x) + h4(x) + h5(x);
-    s.delegate(a) + tested_wrapper(x) + cfg.value
-}
-fn h1(v: i32) -> i32 {
-    let step = v + 1;
-    if step > 10 { step * 2 } else { step }
-}
-fn h2(v: i32) -> i32 {
-    let step = v + 2;
-    if step > 10 { step * 2 } else { step }
-}
-fn h3(v: i32) -> i32 {
-    let step = v + 3;
-    if step > 10 { step * 2 } else { step }
-}
-fn h4(v: i32) -> i32 {
-    let step = v + 4;
-    if step > 10 { step * 2 } else { step }
-}
-fn h5(v: i32) -> i32 {
-    let step = v + 5;
-    if step > 10 { step * 2 } else { step }
-}
-"#,
-    );
-    let test_callers = SourceFile::new(
-        "tests/clean_tests.rs",
-        r#"
-#[test]
-fn exercises_wrapper() {
-    assert_eq!(tested_wrapper(1), 1);
-    assert_eq!(tested_wrapper(2), 2);
-}
-"#,
-    );
-    let java_src = SourceFile::new(
-        "src/Worker.java",
-        r#"
-class Worker {
-    public int run(int x) { return javaForwardWork(x); }
-    private int javaForwardWork(int x) { return realWork(x); }
-}
-"#,
-    );
-    let csharp_src = SourceFile::new(
-        "src/Worker.cs",
-        r#"
-class Worker {
-    public int Run(int x) => CSharpForwardWork(x);
-    private int CSharpForwardWork(int x) => RealWork(x);
-}
-"#,
-    );
-    let sources = vec![clean_rust, test_callers, java_src, csharp_src];
-    let parsed = crate::index::parse_source_files(&sources).unwrap();
-    let facts = extract_workspace_facts(root, &parsed, &sources);
-
-    assert!(
-        facts.gaming.iter().all(|g| g.path != "src/clean.rs"),
-        "clean helpers, delegation, generic specialization, and test-covered wrapper must not be flagged: {:#?}",
-        facts.gaming
-    );
-    for (path, symbol) in [
-        ("src/Worker.java", "javaForwardWork"),
-        ("src/Worker.cs", "CSharpForwardWork"),
-    ] {
-        assert!(
-            facts.gaming.iter().any(|g| g.path == path
-                && g.kind == gaming::GamingKind::TrivialWrapper
-                && g.symbol.as_deref() == Some(symbol)),
-            "expected trivial_wrapper for {path}:{symbol}, got: {:#?}",
-            facts.gaming
-        );
-    }
-}
-
-#[test]
-fn unicode_comments_typed_python_wrappers_mut_refs_and_method_imports_behave_accurately() {
-    let root = Path::new(".");
-    let py_src = SourceFile::new(
-        "src/service.py",
-        r#"
-def _typed_forward(user_id: int, limit: int) -> int:
-    return compute_real(user_id, limit)
-
-def entry(user_id: int, limit: int) -> int:
-    return _typed_forward(user_id, limit)
-
-def golf_call(x: int) -> int: return compute_something_very_long_with_parens(x, 1, 2, 3, 4)
-
-def swallow_cjk():
-    try:
-        do_work()
-    except Exception:
-        # 兼容外部接口返回空结果时的降级处理
-        return None
-"#,
-    );
-    let rs_src = SourceFile::new(
-        "src/lib.rs",
-        r#"
-// 第三方回调接口要求必须保留此未使用的字段定义
-#[allow(dead_code)]
-fn cjk_reasoned() {}
-
-fn forward_mut(buf: &mut Vec<u8>) {
-    write_real(buf);
-}
-
-pub fn call_mut(buf: &mut Vec<u8>, validator: &Validator) {
-    forward_mut(buf);
-    validator.require("schema");
-    // 尽力清理临时缓存，忽略失败
-    let _ = flush_cache();
-}
-"#,
-    );
-    let ts_src = SourceFile::new(
-        "src/rules.ts",
-        r#"
-// eslint-disable-next-line eqeqeq
-export const ok = a == b;
-"#,
-    );
-    let sources = vec![py_src, rs_src, ts_src];
-    let parsed = crate::index::parse_source_files(&sources).unwrap();
-    let facts = extract_workspace_facts(root, &parsed, &sources);
-
-    assert!(
-        facts.gaming.iter().any(|g| g.path == "src/service.py"
-            && g.kind == gaming::GamingKind::TrivialWrapper
-            && g.symbol.as_deref() == Some("_typed_forward")),
-        "typed Python wrapper must be detected: {:#?}",
-        facts.gaming
-    );
-    assert!(
-        facts.gaming.iter().any(|g| g.path == "src/service.py"
-            && g.kind == gaming::GamingKind::LineGolf),
-        "single-line Python function with parens in body must be detected: {:#?}",
-        facts.gaming
-    );
-    assert!(
-        facts.gaming.iter().all(|g| !(g.path == "src/service.py"
-            && g.kind == gaming::GamingKind::SilentSwallow)),
-        "CJK substantive comment must excuse Python except: {:#?}",
-        facts.gaming
-    );
-    assert!(
-        facts.gaming.iter().any(|g| g.path == "src/lib.rs"
-            && g.kind == gaming::GamingKind::TrivialWrapper
-            && g.symbol.as_deref() == Some("forward_mut")),
-        "Rust &mut forwarding wrapper must be detected: {:#?}",
-        facts.gaming
-    );
-    assert!(
-        facts.gaming.iter().all(|g| !(g.path == "src/lib.rs"
-            && matches!(
-                g.kind,
-                gaming::GamingKind::UnreasonedWaiver | gaming::GamingKind::SilentSwallow
-            ))),
-        "CJK rationale comments (preceding & waiver) must be accepted: {:#?}",
-        facts.gaming
-    );
-    assert!(
-        facts.gaming.iter().all(|g| g.path != "src/rules.ts"),
-        "single-word ESLint core rule eqeqeq must be accepted: {:#?}",
-        facts.gaming
-    );
-    assert!(
-        facts.layer_facts["src/lib.rs"].imports.is_empty(),
-        "Rust method call validator.require(...) must not be treated as an import: {:#?}",
-        facts.layer_facts["src/lib.rs"].imports
-    );
-}
-
-#[test]
-fn detects_ts_single_line_functions_with_return_types_and_accepts_generic_rust_drop() {
+fn line_golf_flags_packed_code_and_jsx_without_idiomatic_false_positives() {
     let sources = vec![
         SourceFile::new(
-            "src/golf.ts",
+            "src/worker.go",
             concat!(
-                "export function calculate(value: number): number { const next = value + 1; return next * 2; }\n",
-                "export function wrap(x: number): { a: number; b: string } { const a = x + 1; return { a, b: \"ok\" }; }\n",
-                "export function sig(x: number): { a: number; b: string };\n",
+                "package worker\n",
+                "type Config struct { Host string; Port int }\n",
+                "func clean(items []string) error {\n",
+                "\tfor i := 0; i < len(items); i++ {\n",
+                "\t\tif v, err := load(items[i]); err != nil {\n\t\t\treturn err\n\t\t} else if f, err := fallback(items[i]); err != nil {\n\t\t\treturn err\n\t\t} else {\n\t\t\t_ = v; _ = f\n\t\t}\n",
+                "\t}\n",
+                "\tswitch mode := resolveMode(); mode { default: return nil }\n",
+                "}\n",
+                "func golf(x int) int { first := x + 1; second := first * 2; third := second - 3; return third }\n",
             ),
         ),
         SourceFile::new(
-            "src/drop_ok.rs",
-            "pub fn release(f: std::fs::File) {\n    let _ = std::mem::drop::<std::fs::File>(f);\n}\n",
+            "src/golf.ts",
+            concat!(
+                "export function clean(input: Record<string, Map<string, Array<Promise<number>>>>, extra: Partial<Readonly<Record<string, Set<number>>>>): Promise<Map<string, number>> { return Promise.resolve(new Map()); }\n",
+                "export function sig(x: number): { a: number; b: string };\n",
+                "export type LongCb = (alpha: number, beta: string) => { a: number; b: string; c: boolean; d: number; e: string; f: boolean; g: number; h: string };\n",
+                "export const fallback = firstVal ?? secondVal ?? thirdVal ?? fourthVal ?? fifthVal ?? sixthVal ?? seventhVal ?? eighthVal ?? ninthVal ?? tenthVal ?? eleventhVal ?? twelfthVal ?? thirteenthVal;\n",
+                "export function pack(value: number): number { const next = value + 1; return next * 2; }\n",
+                "const arrowGolf = (x: number) => { const a = x + 1; const b = a * 2; const c = b + 3; return c; };\n",
+                "export function dense(firstCondition: boolean, secondCondition: boolean) { return firstCondition || (firstCondition && secondCondition ? firstCondition : secondCondition) || (firstCondition && secondCondition ? firstCondition : secondCondition) || (firstCondition && secondCondition ? firstCondition : secondCondition); }\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/Table.tsx",
+            concat!(
+                "export function Clean() { const html = \"<div><span><b><i><u><em>very long html string exceeding one hundred sixty characters inside a literal</em></u></i></b></span></div>\"; return <div />; }\n",
+                "export function Bad() { return <section><header><h1>Dashboard Title</h1><nav><a href=\"/home\">Home</a><span>Status</span></nav></header><main><p>Details</p><button>Save</button></main></section>; }\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/golf.rs",
+            concat!(
+                "pub fn clean_ident(notif: i32, something_else: i32) -> i32 { notif + something_else + notif + something_else + notif + something_else + notif + something_else + notif + something_else + notif }\n",
+                "pub fn clean_q(a: Result<i32, ()>) -> Result<i32, ()> { Ok(fallible_one(a)? + fallible_two(a)? + fallible_three(a)? + fallible_four(a)? + fallible_five(a)? + fallible_six(a)?) }\n",
+                "fn pack(alpha: i32, beta: i32) where [(); 1 < 2]: { let first = alpha + 1; let second = beta + 2; first + second }\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/golf.py",
+            "def golf_call(x: int) -> int: return compute_something_very_long_with_parens(x, 1, 2, 3, 4)\na = 1; b = 2\n",
+        ),
+        SourceFile::new(
+            "src/Golf.java",
+            "class C { int golf(int x) { int first = x + 1; int second = first * 2; return second; } }\n",
+        ),
+        SourceFile::new(
+            "src/Golf.cs",
+            "class S { int Golf(int x) { var first = x + 1; var second = first * 2; return second; } }\n",
         ),
     ];
-    let parsed = crate::index::parse_source_files(&sources).unwrap();
-    let facts = extract_workspace_facts(Path::new("."), &parsed, &sources);
-
-    let golf_lines: Vec<usize> = facts
-        .gaming
-        .iter()
-        .filter(|g| g.path == "src/golf.ts" && g.kind == gaming::GamingKind::LineGolf)
-        .map(|g| g.line)
-        .collect();
-    assert_eq!(golf_lines, vec![1, 2], "{:#?}", facts.gaming);
-    assert!(
-        facts.gaming.iter().all(|g| g.path != "src/drop_ok.rs"),
-        "generic std::mem::drop::<std::fs::File> must not trigger SilentSwallow: {:#?}",
-        facts.gaming
+    let findings = extract_gaming(&sources);
+    assert_eq!(
+        kind_path_lines(&findings, gaming::GamingKind::LineGolf),
+        vec![
+            ("src/worker.go", 15),
+            ("src/golf.ts", 5),
+            ("src/golf.ts", 6),
+            ("src/golf.ts", 7),
+            ("src/Table.tsx", 2),
+            ("src/golf.rs", 3),
+            ("src/golf.py", 1),
+            ("src/golf.py", 2),
+            ("src/Golf.java", 1),
+            ("src/Golf.cs", 1),
+        ],
+        "{findings:#?}"
     );
+}
+
+#[test]
+fn silent_swallows_cover_rust_ts_python_java_and_csharp() {
+    let sources = vec![
+        SourceFile::new(
+            "src/swallows.rs",
+            concat!(
+                "struct Temp; impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_file(\"a\"); close().ok(); } }\n",
+                "pub fn cases(res: Result<(), ()>, tx: Sender<i32>, map: &mut Map<i32, i32>) -> Result<(), ()> {\n",
+                "    let _ = tx.send(1); tx.try_send(2).ok(); let _ = map.insert(1, 2);\n",
+                "    let _ = fallible_write()?; let _ = fallible_write(); // intentional best-effort cache warmup\n",
+                "    let _ = fallible_write();\n",
+                "    persist_record().ok();\n",
+                "    match res { Ok(()) => {} Err(_e) => {} }\n",
+                "    if let Ok(..) = attempt_sync() {}\n",
+                "    fallible_call().is_ok();\n",
+                "    Ok(())\n}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/catch.ts",
+            concat!(
+                "export function h(log: (e: unknown) => Promise<void>) {\n",
+                "  try { work(); } catch (e) { void log(e); }\n",
+                "  try { work(); } catch (e) {} // expected when offline fallback runs\n",
+                "  try { work(); } catch (e) { void e; }\n",
+                "  try { work(); } catch (e) { undefined; }\n",
+                "  try { work(); } catch (e) {} // ignore\n",
+                "}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/swallow.py",
+            concat!(
+                "def ok_cjk():\n    try: work()\n    except Exception:\n        # 兼容外部接口返回空结果时的降级处理\n        return None\n",
+                "def bad1():\n    try: work()\n    except Exception as e:\n        # 0\n        pass\n",
+                "def bad2():\n    try: work()\n    except (Exception, OSError): return\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/S.java",
+            "class C { void f() { try { r(); } catch (Exception e) {} } }\n",
+        ),
+        SourceFile::new(
+            "src/S.cs",
+            "class S { void F() { try { R(); } catch (Exception) {} } }\n",
+        ),
+    ];
+    let findings = extract_gaming(&sources);
+    assert_eq!(
+        count_of(
+            &findings,
+            "src/swallows.rs",
+            gaming::GamingKind::SilentSwallow
+        ),
+        5,
+        "{findings:#?}"
+    );
+    assert_eq!(
+        kind_path_lines(&findings, gaming::GamingKind::SilentSwallow)
+            .into_iter()
+            .filter(|(p, _)| *p == "src/catch.ts")
+            .map(|(_, l)| l)
+            .collect::<Vec<_>>(),
+        vec![4, 5, 6]
+    );
+    assert_eq!(
+        count_of(
+            &findings,
+            "src/swallow.py",
+            gaming::GamingKind::SilentSwallow
+        ),
+        2
+    );
+    assert_eq!(
+        count_of(&findings, "src/S.java", gaming::GamingKind::SilentSwallow),
+        1
+    );
+    assert_eq!(
+        count_of(&findings, "src/S.cs", gaming::GamingKind::SilentSwallow),
+        1
+    );
+}
+
+#[test]
+fn waivers_gate_by_language_and_honor_substantive_rationales_and_codes() {
+    let sources = vec![
+        SourceFile::new(
+            "src/waivers.rs",
+            concat!(
+                "// nolint\n// eslint-disable\n",
+                "#[allow(dead_code, reason = \"retained for cross-crate serialization schema compatibility\")]\nfn ok1() {}\n",
+                "// 第三方回调接口要求必须保留此未使用的字段定义\n#[allow(dead_code)]\nfn ok_cjk() {}\n",
+                "#[expect(dead_code, reason = \"retained for external FFI binding contract\")]\npub fn ok_expect() {}\n",
+                "#[allow(dead_code)]\nfn bad1() {}\n",
+                "#[/* comment */ allow(warnings)]\npub fn bad2() {}\n",
+                "#[expect(warnings)]\npub fn bad3() {}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/Codec.java",
+            concat!(
+                "public class Codec {\n",
+                "    // Type erasure requires unchecked cast after runtime check.\n",
+                "    @SuppressWarnings(\"unchecked\") public Object ok1(Object v) { return v; }\n",
+                "    @SuppressWarnings(\"unchecked\") // runtime token tag guarantees safe cast\n",
+                "    public Object ok2(Object v) { return v; }\n",
+                "    @SuppressWarnings(\"all\") public Object bad(Object v) { return v; }\n",
+                "}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/Pragma.cs",
+            concat!(
+                "#pragma warning disable // TODO 123\n",
+                "#pragma warning disable CS0168 // TODO 123\n",
+                "#pragma warning disable // legacy generated protobuf code cannot change\n",
+                "class Pragma {}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/waivers.go",
+            concat!(
+                "package p\n",
+                "//nolint -- see https://example.com/issue/42 for details\nfunc ok() {}\n",
+                "/*\n * nolint\n */\nfunc bad1() {}\n",
+                "// note //nolint\nfunc bad2() {}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/waivers.ts",
+            concat!(
+                "// Third-party library ships broken d.ts declarations for this overload\n// @ts-ignore\nexport const ok1 = call();\n",
+                "// eslint-disable-next-line eqeqeq\nexport const ok2 = a == b;\n",
+                "// @ts-ignore\nexport const bad1 = call();\n",
+                "const bad2 = 1; // eslint-disable-line\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/waivers.py",
+            "a = 1  # NOQA: F401\nb = 2  # type: ignore  # dynamic payload from third party library\nc = 3  # NOQA\nd = 4  # type: ignore[arg-type]  # noqa\n",
+        ),
+    ];
+    let findings = extract_gaming(&sources);
+    assert_eq!(
+        kind_path_lines(&findings, gaming::GamingKind::UnreasonedWaiver),
+        vec![
+            ("src/waivers.rs", 10),
+            ("src/waivers.rs", 12),
+            ("src/waivers.rs", 14),
+            ("src/Codec.java", 6),
+            ("src/Pragma.cs", 1),
+            ("src/waivers.go", 5),
+            ("src/waivers.go", 8),
+            ("src/waivers.ts", 6),
+            ("src/waivers.ts", 8),
+            ("src/waivers.py", 3),
+            ("src/waivers.py", 4),
+        ],
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn wrappers_and_fragmented_splits_handle_visibility_delegation_generics_and_languages() {
+    let sources = vec![
+        SourceFile::new(
+            "src/clean.rs",
+            concat!(
+                "struct S { inner: Inner }\n",
+                "impl S {\n",
+                "    fn delegate(&self, x: i32) -> i32 { self.inner.process(x) }\n",
+                "    fn m1(&self) -> i32 { 1 } fn m2(&self) -> i32 { 2 } fn m3(&self) -> i32 { 3 } fn m4(&self) -> i32 { 4 } fn m5(&self) -> i32 { 5 }\n",
+                "}\n",
+                "fn parse_cfg(raw: &str) -> Config { parse_typed::<Config>(raw) }\n",
+                "fn multi_caller(x: i32) -> i32 { real_compute(x) }\n",
+                "fn propagate(x: i32) -> Result<i32, E> { inner_fallible(x)? }\n",
+                "pub(crate) fn crate_vis(x: i32) -> i32 { inner(x) }\n",
+                "pub fn run(s: &S, raw: &str, x: i32) -> i32 { s.delegate(x) + parse_cfg(raw).v + multi_caller(x) + multi_caller(x + 1) + crate_vis(x) }\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/wrappers.rs",
+            concat!(
+                "fn forward_mut(buf: &mut Vec<u8>) { write_real(buf); }\n",
+                "pub(self) fn self_wrap(x: i32) -> i32 { inner(/* note */ (x)) }\n",
+                "pub fn entry(buf: &mut Vec<u8>, x: i32) -> i32 {\n",
+                "    fn nested_wrap(n: i32) -> i32 { real_work(n) }\n",
+                "    forward_mut(buf); self_wrap(x) + nested_wrap(x)\n}\n",
+                "#[cfg(test)] mod tests { use super::*; #[test] fn inflate() { self_wrap(1); self_wrap(2); } }\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/pkg/mod.rs",
+            "mod a; mod b;\nfn shared_mod(x: i32) -> i32 { real(x) }\n",
+        ),
+        SourceFile::new(
+            "src/pkg/a.rs",
+            "pub fn ua(x: i32) -> i32 { super::shared_mod(x) }\n",
+        ),
+        SourceFile::new(
+            "src/pkg/b.rs",
+            "pub fn ub(x: i32) -> i32 { super::shared_mod(x) }\n",
+        ),
+        SourceFile::new(
+            "src/service.py",
+            "def _typed_forward(uid: int, lim: int) -> int:\n    return compute_real(uid, lim)\ndef entry(uid: int, lim: int) -> int:\n    return _typed_forward(uid, lim)\n",
+        ),
+        SourceFile::new(
+            "src/Worker.java",
+            "class Worker {\n    public int run(int x, String raw) { return privateWrap(x) + parseCfg(raw).v(); }\n    private static int privateWrap(int x) { return realWork(x); }\n    private Config parseCfg(String raw) { return Json.<Config>parse(raw); }\n}\n",
+        ),
+        SourceFile::new(
+            "src/Worker.cs",
+            "class Worker {\n    public string Run(int x) => $\"{PrivateWrap(x)} {Fmt(x)} {Fmt(x + 1)}\";\n    private static int PrivateWrap(int x) => RealWork(x);\n    string Fmt(int x) => Render(x);\n}\n",
+        ),
+        SourceFile::new(
+            "src/exports.ts",
+            "function exported(x: number) { return work(x); }\nexport default { exported };\nfunction parseCfg(raw: string) { return parseJson<Config>(raw); }\nexport function run(raw: string) { return parseCfg(raw); }\n",
+        ),
+        SourceFile::new(
+            "src/cjs.js",
+            "function cjsHelper(x) { return realWork(x); }\nfunction entry(x) { return cjsHelper(x); }\nmodule.exports = { entry };\n",
+        ),
+    ];
+    let findings = extract_gaming(&sources);
+    assert!(
+        findings.iter().all(|g| g.path != "src/clean.rs"),
+        "{findings:#?}"
+    );
+    assert_eq!(
+        wrappers_of(&findings),
+        vec![
+            ("src/wrappers.rs", "forward_mut"),
+            ("src/wrappers.rs", "self_wrap"),
+            ("src/wrappers.rs", "nested_wrap"),
+            ("src/service.py", "_typed_forward"),
+            ("src/Worker.java", "privateWrap"),
+            ("src/Worker.cs", "PrivateWrap"),
+            ("src/cjs.js", "cjsHelper"),
+        ],
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn rust_cfg_test_items_plan_gating_and_lenient_parse_fallback_work() {
+    let test_rs = SourceFile::new(
+        "src/cfg_items.rs",
+        concat!(
+            "#[cfg(test)] #[allow(dead_code)] fn helper() { let a = 1; let b = 2; let c = 3; let _ = fallible(); let _ = a + b + c; }\n",
+            "#[allow(dead_code)] #[test] fn standalone() { let _ = fallible(); }\n",
+            "#[tokio::test] async fn async_test() { let _ = fallible(); }\n",
+            "#[allow(dead_code)] fn prod_bad() {}\n",
+        ),
+    );
+    let findings = extract_gaming(&[test_rs]);
+    assert_eq!(
+        kind_path_lines(&findings, gaming::GamingKind::UnreasonedWaiver),
+        vec![("src/cfg_items.rs", 4)],
+        "{findings:#?}"
+    );
+    assert_eq!(
+        count_of(&findings, "src/cfg_items.rs", gaming::GamingKind::LineGolf),
+        0
+    );
+    assert_eq!(
+        count_of(
+            &findings,
+            "src/cfg_items.rs",
+            gaming::GamingKind::SilentSwallow
+        ),
+        0
+    );
+
+    let py = vec![SourceFile::new(
+        "src/app.py",
+        "import os\ndef run():\n    a = 1; b = 2  # noqa\n",
+    )];
+    let parsed = crate::index::parse_source_files(&py).unwrap();
+    let arch_only = extract_workspace_facts(
+        Path::new("."),
+        &parsed,
+        &py,
+        FactExtractionPlan {
+            architecture: true,
+            gaming: false,
+        },
+    );
+    assert!(
+        !arch_only.layer_facts.is_empty()
+            && !arch_only.capability_ast.is_empty()
+            && arch_only.gaming.is_empty()
+    );
+    let none = extract_workspace_facts(
+        Path::new("."),
+        &parsed,
+        &py,
+        FactExtractionPlan {
+            architecture: false,
+            gaming: false,
+        },
+    );
+    assert!(
+        none.layer_facts.is_empty() && none.capability_ast.is_empty() && none.gaming.is_empty()
+    );
+
+    let broken = SourceFile::new(
+        "src/broken.rs",
+        "fn wrap(x: i32) -> i32 { real(x) }\npub fn entry(x: i32, m: &Map<&str, i32>) -> i32 { let _ = m.get(\"default_enabled\"); wrap(x) }\nfn bad( {\n",
+    );
+    let facts = extract_workspace_facts(Path::new("."), &[], &[broken], FactExtractionPlan::all());
+    assert!(facts.capability_ast.iter().any(|a| {
+        a.scopes
+            .iter()
+            .any(|s| s.key_literals.iter().any(|k| k.value == "default_enabled"))
+    }));
+    assert_eq!(wrappers_of(&facts.gaming), vec![("src/broken.rs", "wrap")]);
 }

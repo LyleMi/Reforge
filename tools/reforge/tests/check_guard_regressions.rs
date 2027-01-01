@@ -71,7 +71,6 @@ disable = [
 ]
 [codebase]
 preset = "balanced"
-churn = "off"
 [architecture.ratchets]
 forbid-new-cli-flags = true
 "#,
@@ -94,7 +93,6 @@ enable = [
 disable = []
 [codebase]
 preset = "balanced"
-churn = "off"
 max-file-lines = 300
 max-function-lines = 60
 [architecture.ratchets]
@@ -127,7 +125,6 @@ disable = [
 ]
 [codebase]
 preset = "relaxed"
-churn = "off"
 [architecture.ratchets]
 forbid-new-cli-flags = false
 "#,
@@ -172,8 +169,6 @@ fn check_explicit_files_mode_avoids_preexisting_false_positives_in_git_and_non_g
     let cfg = r#"version = 2
 [rules]
 enable = ["reforge.codebase.large_file"]
-[codebase]
-churn = "off"
 [architecture.ratchets]
 forbid-new-cli-flags = true
 [[suppressions]]
@@ -302,7 +297,6 @@ enable = [
   "reforge.codebase.redefined_name",
 ]
 [codebase]
-churn = "off"
 max-function-lines = 3
 max-function-complexity = 1
 [[suppressions]]
@@ -334,12 +328,12 @@ reason = "intentional test suppression"
         .unwrap();
     assert!(base_out.status.success());
 
-    // 1. Clean tree with mismatched config provenance must fail closed even when diff is empty.
+    // 1. Clean tree with mismatched active-rule config provenance must fail closed even when diff is empty.
     let (mismatch_out, mismatch_json) = ws.check_json(&[
         "--baseline",
         baseline,
         "--set",
-        "codebase.max-file-lines=123",
+        "codebase.max-function-lines=123",
     ]);
     assert!(
         !mismatch_out.status.success(),
@@ -349,11 +343,11 @@ reason = "intentional test suppression"
         mismatch_json["unknown_baseline"]
             .as_array()
             .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|entry| entry["reason"] == "analysis_config_changed")
+                items.iter().any(|entry| {
+                    entry["reason"] == "rule_evaluation_changed:reforge.codebase.long_function"
+                })
             }),
-        "expected analysis_config_changed on empty diff: {mismatch_json}"
+        "expected rule_evaluation_changed:reforge.codebase.long_function on empty diff: {mismatch_json}"
     );
 
     // 2. Clean tree with wrong producer baseline must fail validation.
@@ -434,8 +428,6 @@ fn check_ignore_path_appends_to_config_ignore_paths_and_emits_canonical_families
 ignore-paths = ["vendor/**", "tests/vendor/**"]
 [rules]
 enable = ["reforge.codebase.large_file"]
-[codebase]
-churn = "off"
 [architecture.ratchets]
 forbid-new-cli-flags = true
 "#,

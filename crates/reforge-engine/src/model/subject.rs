@@ -79,7 +79,6 @@ pub enum ObservationSource {
     Files,
     Functions,
     Types,
-    FunctionPairs,
     DependencyNodes,
 }
 
@@ -91,7 +90,6 @@ impl ObservationSource {
             Self::Files => "files",
             Self::Functions => "functions",
             Self::Types => "types",
-            Self::FunctionPairs => "function_pairs",
             Self::DependencyNodes => "dependency_nodes",
         }
     }
@@ -103,7 +101,6 @@ impl ObservationSource {
             Self::Files => "files_scanned",
             Self::Functions => "functions_analyzed",
             Self::Types => "types_analyzed",
-            Self::FunctionPairs => "function_pairs_compared",
             Self::DependencyNodes => "dependency_nodes_analyzed",
         }
     }
@@ -115,7 +112,6 @@ impl ObservationSource {
             Self::Files => "file",
             Self::Functions => "function",
             Self::Types => "type",
-            Self::FunctionPairs => "function_pair",
             Self::DependencyNodes => "dependency_node",
         }
     }

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -9,18 +10,84 @@ pub const DEFAULT_MAX_FUNCTION_COMPLEXITY: usize = 35;
 pub const DEFAULT_MAX_NESTING_DEPTH: usize = 7;
 pub const DEFAULT_MAX_TYPE_LINES: usize = 600;
 pub const DEFAULT_MAX_TYPE_MEMBERS: usize = 75;
-pub const DEFAULT_CHURN_WINDOW_DAYS: usize = 180;
-pub const DEFAULT_CHURN_MAX_COMMIT_LINES: usize = 2_000;
 
-/// Canonical public TOML keys for the 6 preset-governed integer codebase thresholds.
-pub const CODEBASE_INT_THRESHOLD_KEYS: [&str; 6] = [
-    "codebase.max-file-lines",
-    "codebase.max-function-lines",
-    "codebase.max-function-complexity",
-    "codebase.max-nesting-depth",
-    "codebase.max-type-lines",
-    "codebase.max-type-members",
-];
+/// Canonical descriptor for the 6 preset-governed integer codebase thresholds.
+/// Single source of truth across config parsing, presets, diffs, and provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ThresholdField {
+    FileLines,
+    FunctionLines,
+    FunctionComplexity,
+    NestingDepth,
+    TypeLines,
+    TypeMembers,
+}
+
+impl ThresholdField {
+    pub const ALL: [Self; 6] = [
+        Self::FileLines,
+        Self::FunctionLines,
+        Self::FunctionComplexity,
+        Self::NestingDepth,
+        Self::TypeLines,
+        Self::TypeMembers,
+    ];
+
+    pub const fn toml_key(self) -> &'static str {
+        match self {
+            Self::FileLines => "codebase.max-file-lines",
+            Self::FunctionLines => "codebase.max-function-lines",
+            Self::FunctionComplexity => "codebase.max-function-complexity",
+            Self::NestingDepth => "codebase.max-nesting-depth",
+            Self::TypeLines => "codebase.max-type-lines",
+            Self::TypeMembers => "codebase.max-type-members",
+        }
+    }
+
+    pub const fn short_key(self) -> &'static str {
+        match self {
+            Self::FileLines => "max-file-lines",
+            Self::FunctionLines => "max-function-lines",
+            Self::FunctionComplexity => "max-function-complexity",
+            Self::NestingDepth => "max-nesting-depth",
+            Self::TypeLines => "max-type-lines",
+            Self::TypeMembers => "max-type-members",
+        }
+    }
+
+    pub const fn provenance_key(self) -> &'static str {
+        match self {
+            Self::FileLines => "max_file_lines",
+            Self::FunctionLines => "max_function_lines",
+            Self::FunctionComplexity => "max_function_complexity",
+            Self::NestingDepth => "max_nesting_depth",
+            Self::TypeLines => "max_type_lines",
+            Self::TypeMembers => "max_type_members",
+        }
+    }
+
+    pub const fn get(self, settings: &ThresholdSettings) -> usize {
+        match self {
+            Self::FileLines => settings.max_file_lines,
+            Self::FunctionLines => settings.max_function_lines,
+            Self::FunctionComplexity => settings.max_function_complexity,
+            Self::NestingDepth => settings.max_nesting_depth,
+            Self::TypeLines => settings.max_type_lines,
+            Self::TypeMembers => settings.max_type_members,
+        }
+    }
+
+    pub fn set(self, settings: &mut ThresholdSettings, value: usize) {
+        match self {
+            Self::FileLines => settings.max_file_lines = value,
+            Self::FunctionLines => settings.max_function_lines = value,
+            Self::FunctionComplexity => settings.max_function_complexity = value,
+            Self::NestingDepth => settings.max_nesting_depth = value,
+            Self::TypeLines => settings.max_type_lines = value,
+            Self::TypeMembers => settings.max_type_members = value,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThresholdSettings {
@@ -60,27 +127,15 @@ impl ThresholdSettings {
         max_type_members: 100,
     };
 
-    pub const fn integer_values(&self) -> [usize; 6] {
-        [
-            self.max_file_lines,
-            self.max_function_lines,
-            self.max_function_complexity,
-            self.max_nesting_depth,
-            self.max_type_lines,
-            self.max_type_members,
-        ]
-    }
-
-    pub const fn integer_entries(&self) -> [(&'static str, i64); 6] {
-        let values = self.integer_values();
-        [
-            (CODEBASE_INT_THRESHOLD_KEYS[0], values[0] as i64),
-            (CODEBASE_INT_THRESHOLD_KEYS[1], values[1] as i64),
-            (CODEBASE_INT_THRESHOLD_KEYS[2], values[2] as i64),
-            (CODEBASE_INT_THRESHOLD_KEYS[3], values[3] as i64),
-            (CODEBASE_INT_THRESHOLD_KEYS[4], values[4] as i64),
-            (CODEBASE_INT_THRESHOLD_KEYS[5], values[5] as i64),
-        ]
+    pub const fn integer_entries(&self) -> [(&'static str, i64); ThresholdField::ALL.len()] {
+        let mut entries = [("", 0i64); ThresholdField::ALL.len()];
+        let mut index = 0;
+        while index < ThresholdField::ALL.len() {
+            let field = ThresholdField::ALL[index];
+            entries[index] = (field.toml_key(), field.get(self) as i64);
+            index += 1;
+        }
+        entries
     }
 }
 
@@ -119,16 +174,22 @@ impl ThresholdPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChurnMode {
-    Auto,
-    On,
-    Off,
+impl FromStr for ThresholdPreset {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "strict" => Ok(Self::Strict),
+            "balanced" => Ok(Self::Balanced),
+            "relaxed" => Ok(Self::Relaxed),
+            _ => Err("codebase.preset must be one of strict, balanced, relaxed"),
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ScanFilterArgs {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ScopeConfig {
     /// Include hidden files and directories.
     pub include_hidden: bool,
 
@@ -156,16 +217,7 @@ pub struct EffectiveConfig {
     /// Minimum line count for whole-source copy findings.
     pub min_duplicate_file_lines: usize,
 
-    pub filters: ScanFilterArgs,
-
-    /// Git churn collection mode.
-    pub churn: Option<ChurnMode>,
-
-    /// Number of days of git history to include in churn metrics.
-    pub churn_window_days: Option<usize>,
-
-    /// Skip commits whose numstat added+deleted line count exceeds this value.
-    pub churn_max_commit_lines: Option<usize>,
+    pub filters: ScopeConfig,
 
     /// Zero volatile runtime measurements for reproducible serialized reports.
     pub reproducible: bool,
@@ -178,10 +230,7 @@ impl EffectiveConfig {
             path,
             thresholds: ThresholdSettings::BALANCED,
             min_duplicate_file_lines: DEFAULT_MIN_DUPLICATE_FILE_LINES,
-            filters: ScanFilterArgs::default(),
-            churn: None,
-            churn_window_days: None,
-            churn_max_commit_lines: None,
+            filters: ScopeConfig::default(),
             reproducible: false,
         }
     }

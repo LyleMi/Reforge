@@ -4,9 +4,8 @@
 use tree_sitter::Node;
 
 use super::{
-    ARROW_FUNCTION, BODY_FIELD, CallableBinding, CallableNode, FUNCTION_DECLARATION,
-    FUNCTION_DEFINITION, FUNCTION_ITEM, GENERATOR_FUNCTION_DECLARATION, IDENTIFIER_KIND,
-    METHOD_DECLARATION, METHOD_DEFINITION, NAME_FIELD, PARAMETERS_FIELD, PROPERTY_IDENTIFIER_KIND,
+    ARROW_FUNCTION, BODY_FIELD, CallableNode, FUNCTION_DECLARATION, GENERATOR_FUNCTION_DECLARATION,
+    IDENTIFIER_KIND, METHOD_DEFINITION, NAME_FIELD, PARAMETERS_FIELD, PROPERTY_IDENTIFIER_KIND,
     child_by_kind, count_named_descendants, node_name_text,
 };
 
@@ -18,17 +17,17 @@ fn declared_callable<'tree>(
 ) -> Option<CallableNode<'tree>> {
     Some(CallableNode {
         name: Some(node_name_text(node, source)?),
-        binding: CallableBinding::Declared,
         parameters,
         body,
     })
 }
 
-pub(crate) fn extract_rust_callable<'tree>(
+pub(crate) fn extract_declared_callable<'tree>(
     node: Node<'tree>,
     source: &str,
+    callable_kinds: &[&str],
 ) -> Option<CallableNode<'tree>> {
-    if node.kind() != FUNCTION_ITEM {
+    if !callable_kinds.contains(&node.kind()) {
         return None;
     }
     declared_callable(
@@ -39,7 +38,7 @@ pub(crate) fn extract_rust_callable<'tree>(
     )
 }
 
-pub(crate) fn is_js_ts_callable_kind(kind: &str) -> bool {
+fn is_js_ts_callable_kind(kind: &str) -> bool {
     matches!(
         kind,
         FUNCTION_DECLARATION
@@ -47,58 +46,44 @@ pub(crate) fn is_js_ts_callable_kind(kind: &str) -> bool {
             | METHOD_DEFINITION
             | ARROW_FUNCTION
             | "function_expression"
+            | "generator_function"
     )
 }
 
 pub(crate) fn extract_js_ts_callable<'tree>(
     node: Node<'tree>,
     source: &str,
+    callable_kinds: &[&str],
 ) -> Option<CallableNode<'tree>> {
     let kind = node.kind();
-    if !is_js_ts_callable_kind(kind) {
+    if !callable_kinds.contains(&kind) {
         return None;
     }
     let body = node.child_by_field_name(BODY_FIELD)?;
-    let parameters = node.child_by_field_name(PARAMETERS_FIELD);
+    let parameters = node
+        .child_by_field_name(PARAMETERS_FIELD)
+        .or_else(|| node.child_by_field_name("parameter"));
 
-    if !matches!(kind, ARROW_FUNCTION | "function_expression") {
-        let explicit = node_name_text(node, source);
-        let binding = if explicit.is_some() {
-            CallableBinding::Declared
-        } else {
-            CallableBinding::Anonymous
-        };
+    if !matches!(
+        kind,
+        ARROW_FUNCTION | "function_expression" | "generator_function"
+    ) {
         return Some(CallableNode {
-            name: explicit,
-            binding,
+            name: node_name_text(node, source),
             parameters,
             body,
         });
     }
 
-    if let Some(explicit) = node_name_text(node, source) {
-        return Some(CallableNode {
-            name: Some(explicit),
-            binding: CallableBinding::Declared,
-            parameters,
-            body,
-        });
-    }
-
-    let (name, binding) =
-        js_expression_binding(node, source).unwrap_or((None, CallableBinding::Anonymous));
+    let name = node_name_text(node, source).or_else(|| js_expression_name(node, source));
     Some(CallableNode {
         name,
-        binding,
         parameters,
         body,
     })
 }
 
-fn js_expression_binding(
-    node: Node<'_>,
-    source: &str,
-) -> Option<(Option<String>, CallableBinding)> {
+fn js_expression_name(node: Node<'_>, source: &str) -> Option<String> {
     let parent = node.parent()?;
     if parent.child_by_field_name("value")?.id() != node.id() {
         return None;
@@ -106,97 +91,26 @@ fn js_expression_binding(
     match parent.kind() {
         "variable_declarator" => {
             let name = parent.child_by_field_name(NAME_FIELD)?;
-            let text = (name.kind() == IDENTIFIER_KIND)
+            (name.kind() == IDENTIFIER_KIND)
                 .then(|| name.utf8_text(source.as_bytes()).ok().map(str::to_string))
-                .flatten()?;
-            Some((Some(text), CallableBinding::Variable))
+                .flatten()
         }
-        "public_field_definition" | "field_definition" => {
-            let text = parent
-                .child_by_field_name(NAME_FIELD)?
-                .utf8_text(source.as_bytes())
-                .ok()?
-                .to_string();
-            Some((Some(text), CallableBinding::MemberExpression))
-        }
+        "public_field_definition" | "field_definition" => parent
+            .child_by_field_name(NAME_FIELD)?
+            .utf8_text(source.as_bytes())
+            .ok()
+            .map(str::to_string),
         "pair" => {
             let key = parent.child_by_field_name("key")?;
-            let text = matches!(key.kind(), PROPERTY_IDENTIFIER_KIND | IDENTIFIER_KIND)
+            matches!(key.kind(), PROPERTY_IDENTIFIER_KIND | IDENTIFIER_KIND)
                 .then(|| key.utf8_text(source.as_bytes()).ok().map(str::to_string))
-                .flatten()?;
-            Some((Some(text), CallableBinding::MemberExpression))
+                .flatten()
         }
         _ => None,
     }
 }
 
-pub(crate) fn extract_python_callable<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<CallableNode<'tree>> {
-    if node.kind() != FUNCTION_DEFINITION {
-        return None;
-    }
-    declared_callable(
-        node,
-        source,
-        node.child_by_field_name(PARAMETERS_FIELD),
-        node.child_by_field_name(BODY_FIELD)?,
-    )
-}
-
-pub(crate) fn extract_go_callable<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<CallableNode<'tree>> {
-    if !matches!(node.kind(), FUNCTION_DECLARATION | METHOD_DECLARATION) {
-        return None;
-    }
-    declared_callable(
-        node,
-        source,
-        node.child_by_field_name(PARAMETERS_FIELD),
-        node.child_by_field_name(BODY_FIELD)?,
-    )
-}
-
-pub(crate) fn extract_java_callable<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<CallableNode<'tree>> {
-    if !matches!(
-        node.kind(),
-        METHOD_DECLARATION | "constructor_declaration" | "compact_constructor_declaration"
-    ) {
-        return None;
-    }
-    declared_callable(
-        node,
-        source,
-        node.child_by_field_name(PARAMETERS_FIELD),
-        node.child_by_field_name(BODY_FIELD)?,
-    )
-}
-
-pub(crate) fn extract_csharp_callable<'tree>(
-    node: Node<'tree>,
-    source: &str,
-) -> Option<CallableNode<'tree>> {
-    if !matches!(
-        node.kind(),
-        METHOD_DECLARATION | "constructor_declaration" | "local_function_statement"
-    ) {
-        return None;
-    }
-    declared_callable(
-        node,
-        source,
-        node.child_by_field_name(PARAMETERS_FIELD),
-        node.child_by_field_name(BODY_FIELD)?,
-    )
-}
-
-pub(crate) fn lean_callable_body(node: Node<'_>) -> Option<Node<'_>> {
+fn lean_callable_body(node: Node<'_>) -> Option<Node<'_>> {
     let mut cursor = node.walk();
     node.children_by_field_name(BODY_FIELD, &mut cursor)
         .find(|child| child.is_named())
@@ -263,6 +177,21 @@ pub(crate) fn count_go_imports(root: Node<'_>, _source: &str) -> usize {
     for child in root.children(&mut cursor) {
         if child.kind() == "import_declaration" {
             count += count_named_descendants(child, "import_spec").max(1);
+        }
+    }
+    count
+}
+
+pub(crate) fn count_csharp_imports(scope: Node<'_>, _source: &str) -> usize {
+    let mut count = 0;
+    let mut cursor = scope.walk();
+    for child in scope.named_children(&mut cursor) {
+        match child.kind() {
+            "using_directive" => count += 1,
+            "namespace_declaration" | "file_scoped_namespace_declaration" | "declaration_list" => {
+                count += count_csharp_imports(child, _source);
+            }
+            _ => {}
         }
     }
     count

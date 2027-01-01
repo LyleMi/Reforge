@@ -1,18 +1,20 @@
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
-/// Compiled once per traversal. Matching directories prunes their entire subtree.
-pub(crate) struct IgnorePaths(GlobSet);
+/// Compiled once per traversal and cheaply cloneable via `Arc`.
+/// Matching a directory prunes its entire subtree.
+#[derive(Clone)]
+pub(crate) struct IgnorePaths(Arc<GlobSet>);
 
 impl IgnorePaths {
     pub(crate) fn new(patterns: &[String]) -> Result<Self> {
         let mut builder = GlobSetBuilder::new();
         for (index, original) in patterns.iter().enumerate() {
-            let normalized = original.replace('\\', "/");
-            let pattern = normalized.trim_matches('/');
-            let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+            let normalized = crate::pathing::normalize_glob_pattern(original);
+            let pattern = normalized.as_str();
             // Preserve the previous behavior for empty exclusions.
             if pattern.is_empty() {
                 continue;
@@ -30,16 +32,17 @@ impl IgnorePaths {
                 builder.add(glob);
             }
         }
-        Ok(Self(
+        Ok(Self(Arc::new(
             builder.build().context("failed to compile ignore paths")?,
-        ))
+        )))
     }
 
     pub(crate) fn matches(&self, path: &Path, root: &Path) -> bool {
         if self.0.is_empty() {
             return false;
         }
-        let relative = path.strip_prefix(root).unwrap_or(path);
+        let stripped = crate::pathing::strip_root_prefix(path, root);
+        let relative = stripped.as_deref().unwrap_or(path);
         // Checking ancestors preserves literal directory-prefix exclusions and
         // makes direct file scans obey the same semantics as directory traversal.
         relative
@@ -63,6 +66,7 @@ mod tests {
             "{cases,audits}/**".into(),
             "windows\\cache".into(),
             "./local".into(),
+            "././vendor\\out/".into(),
         ])
         .unwrap();
         let root = Path::new("/repo");
@@ -77,6 +81,7 @@ mod tests {
             "audits/a.py",
             "windows/cache/a.py",
             "local/a.py",
+            "vendor/out/a.rs",
         ] {
             assert!(ignores.matches(&root.join(path), root), "{path}");
         }
@@ -116,7 +121,7 @@ mod tests {
         std::fs::write(root.join("main.py"), "pass\n").unwrap();
         let mut args = crate::execution::EffectiveConfig::defaults_for_path(root.clone());
         args.filters.ignore_paths = vec!["cases/**".into()];
-        let empty_overrides = std::collections::BTreeMap::new();
+        let empty_overrides = super::super::SourceOverrides::default();
         let plan = super::super::collect_source_scan_plan(&root, &args, &empty_overrides).unwrap();
         assert_eq!(plan.source_files, vec![root.join("main.py")]);
         assert_eq!(plan.directories_scanned, 1);
@@ -128,5 +133,16 @@ mod tests {
                 .is_empty()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn matches_windows_case_variant_and_verbatim_paths_under_root() {
+        let ignores = IgnorePaths::new(&["vendor/**".into()]).unwrap();
+        assert!(ignores.matches(
+            Path::new(r"\\?\C:\Repo\vendor\dep.rs"),
+            Path::new(r"c:\repo")
+        ));
+        assert!(ignores.matches(Path::new(r"C:\REPO\vendor\dep.rs"), Path::new(r"c:\repo")));
+        assert!(!ignores.matches(Path::new(r"C:\REPO\src\main.rs"), Path::new(r"c:\repo")));
     }
 }

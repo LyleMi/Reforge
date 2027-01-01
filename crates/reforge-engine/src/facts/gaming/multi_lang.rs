@@ -14,35 +14,11 @@ const MIN_PACKED_JSX_LINE_CHARS: usize = 160;
 const MIN_PACKED_JSX_TAGS: usize = 5;
 const MIN_TWO_STMT_GOLF_CHARS: usize = 60;
 
-pub(super) const VACUOUS_EXCUSE_WORDS: &[&str] = &[
-    "fix", "ignore", "ignored", "ok", "okay", "tmp", "temp", "todo", "hack", "lint", "wip", "noop",
-    "pass", "suppress", "silence", "bypass", "disabled", "skip",
-];
-
-pub(super) fn is_substantive_comment(comment_text: &str) -> bool {
-    let cleaned = comment_text.trim_matches(|ch: char| {
-        ch.is_whitespace() || matches!(ch, '#' | '/' | '*' | '-' | ':' | ';' | '!' | '.')
-    });
-    if cleaned.chars().filter(|ch| !ch.is_ascii() && ch.is_alphanumeric()).count() >= 4 {
-        return true;
-    }
-    let words: Vec<&str> = cleaned
-        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .filter(|word| !word.is_empty())
-        .collect();
-    if words.is_empty() {
-        return false;
-    }
-    if words.len() == 1 && is_vacuous_word(words[0]) {
-        return false;
-    }
-    words.iter().any(|word| !is_vacuous_word(word))
-}
-
-pub(super) fn is_vacuous_word(word: &str) -> bool {
-    VACUOUS_EXCUSE_WORDS
-        .iter()
-        .any(|vacuous| word.eq_ignore_ascii_case(vacuous))
+#[derive(Default)]
+struct LineGolfAstFacts {
+    jsx_counts: BTreeMap<usize, usize>,
+    go_header_braces: BTreeMap<usize, usize>,
+    single_line_fn_bodies: BTreeMap<usize, Vec<(usize, usize)>>,
 }
 
 pub(super) fn extract_code_line_golf(
@@ -51,343 +27,297 @@ pub(super) fn extract_code_line_golf(
     out: &mut Vec<GamingFinding>,
 ) {
     let is_go = parsed.family == LanguageFamily::Go;
-    let jsx_counts = if is_jsx_path(ctx.path) {
-        collect_jsx_tags_per_line(parsed.tree.root_node())
-    } else {
-        BTreeMap::new()
-    };
+    let is_jsx = std::path::Path::new(ctx.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("tsx") || e.eq_ignore_ascii_case("jsx"));
+    let collect_fns = matches!(
+        parsed.family,
+        LanguageFamily::Rust
+            | LanguageFamily::JavaScriptTypeScript
+            | LanguageFamily::Go
+            | LanguageFamily::Java
+            | LanguageFamily::CSharp
+    );
+    let mut facts = LineGolfAstFacts::default();
+    if is_jsx || is_go || collect_fns {
+        walk_line_golf_ast(
+            parsed.tree.root_node(),
+            is_jsx,
+            is_go,
+            collect_fns,
+            &mut facts,
+        );
+    }
 
     for (index, code_line) in ctx.code_lines.iter().enumerate() {
         let code_trimmed = code_line.trim();
         if code_trimmed.is_empty() {
             continue;
         }
-        let raw_trimmed = ctx.lines.get(index).map_or("", |line| line.trim());
-        let jsx_tags = jsx_counts.get(&index).copied().unwrap_or(0);
-        if let Some(msg) = detect_packed_statements(is_go, code_trimmed)
-            .or_else(|| detect_packed_single_line_function(code_trimmed))
+        let raw_trimmed = ctx.lines.get(index).map_or("", |l| l.trim());
+        let jsx_tags = facts.jsx_counts.get(&index).copied().unwrap_or(0);
+        let go_brace = facts.go_header_braces.get(&index).copied();
+        let fn_bodies = facts.single_line_fn_bodies.get(&index).map(Vec::as_slice);
+        if let Some(msg) = detect_packed_statements(is_go, code_line, code_trimmed, go_brace)
+            .or_else(|| detect_packed_single_line_fn(code_line, code_trimmed, fn_bodies))
             .or_else(|| detect_packed_jsx(raw_trimmed, jsx_tags))
-            .or_else(|| detect_dense_wide_code(code_trimmed))
+            .or_else(|| detect_dense_wide_code(code_trimmed, parsed.family))
         {
             push_gaming(out, GamingKind::LineGolf, ctx.path, index + 1, msg);
         }
     }
 }
 
-fn collect_jsx_tags_per_line(root: Node<'_>) -> BTreeMap<usize, usize> {
-    let mut counts = BTreeMap::new();
-    walk_jsx_tags(root, &mut counts);
-    counts
-}
-
-fn walk_jsx_tags(node: Node<'_>, counts: &mut BTreeMap<usize, usize>) {
-    if matches!(
-        node.kind(),
-        "jsx_opening_element" | "jsx_self_closing_element"
-    ) {
-        *counts.entry(node.start_position().row).or_insert(0) += 1;
+fn walk_line_golf_ast(
+    node: Node<'_>,
+    is_jsx: bool,
+    is_go: bool,
+    collect_fns: bool,
+    facts: &mut LineGolfAstFacts,
+) {
+    let kind = node.kind();
+    if is_jsx && matches!(kind, "jsx_opening_element" | "jsx_self_closing_element") {
+        *facts
+            .jsx_counts
+            .entry(node.start_position().row)
+            .or_insert(0) += 1;
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_jsx_tags(child, counts);
+    if is_go {
+        let row = node.start_position().row;
+        let col = match kind {
+            "if_statement" => node.child_by_field_name("consequence"),
+            "for_statement" => node.child_by_field_name("body"),
+            "expression_switch_statement" | "type_switch_statement" => {
+                let mut c = node.walk();
+                node.children(&mut c)
+                    .find(|ch| !ch.is_named() && ch.kind() == "{")
+            }
+            _ => None,
+        }
+        .filter(|b| b.start_position().row == row)
+        .map(|b| b.start_position().column);
+        if let Some(col) = col {
+            facts.go_header_braces.entry(row).or_insert(col);
+        }
+    }
+    if collect_fns {
+        let body = match kind {
+            "function_item"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "func_literal" => node.child_by_field_name("body"),
+            "arrow_function" | "function_expression" => node
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "statement_block"),
+            _ => None,
+        };
+        if let Some(b) = body
+            && b.end_position().row == b.start_position().row
+        {
+            facts
+                .single_line_fn_bodies
+                .entry(b.start_position().row)
+                .or_default()
+                .push((b.start_position().column, b.end_position().column));
+        }
+    }
+    let mut c = node.walk();
+    for ch in node.named_children(&mut c) {
+        walk_line_golf_ast(ch, is_jsx, is_go, collect_fns, facts);
     }
 }
 
 fn detect_packed_jsx(raw_trimmed: &str, jsx_tags: usize) -> Option<String> {
-    if raw_trimmed.len() < MIN_PACKED_JSX_LINE_CHARS
-        || jsx_tags < MIN_PACKED_JSX_TAGS
-        || is_type_declaration_line(raw_trimmed)
-    {
-        return None;
-    }
-    Some(format!(
-        "compressed single-line JSX packs {jsx_tags} tags onto a {}-character line",
-        raw_trimmed.len()
-    ))
-}
-
-fn is_jsx_path(path: &str) -> bool {
-    std::path::Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tsx") || ext.eq_ignore_ascii_case("jsx"))
-}
-
-fn detect_dense_wide_code(code_trimmed: &str) -> Option<String> {
-    let compact_len = non_whitespace_len(code_trimmed);
-    let dense = compact_len >= MAX_COMPACT_CODE_CHARS
-        && count_control_markers(code_trimmed) >= MIN_DENSE_CONTROL_MARKERS;
-    dense.then(|| {
-        format!("single code line packs {compact_len} non-string code characters with dense control flow")
+    let char_len = raw_trimmed.chars().count();
+    (char_len >= MIN_PACKED_JSX_LINE_CHARS
+        && jsx_tags >= MIN_PACKED_JSX_TAGS
+        && !is_type_decl_line(raw_trimmed))
+    .then(|| {
+        format!("compressed single-line JSX packs {jsx_tags} tags onto a {char_len}-character line")
     })
 }
 
-fn non_whitespace_len(code: &str) -> usize {
+fn detect_dense_wide_code(code: &str, family: LanguageFamily) -> Option<String> {
+    if is_type_decl_line(code) {
+        return None;
+    }
+    let compact_len = non_ws_len(code);
+    (compact_len >= MAX_COMPACT_CODE_CHARS
+        && count_control_markers(code, family) >= MIN_DENSE_CONTROL_MARKERS)
+    .then(|| format!("single code line packs {compact_len} non-string code characters with dense control flow"))
+}
+
+fn non_ws_len(code: &str) -> usize {
     code.chars().filter(|ch| !ch.is_whitespace()).count()
 }
 
-fn count_control_markers(code: &str) -> usize {
-    let mut total = 0;
-    for token in ["=>", "&&", "||", ";", "return ", "if ", "else "] {
-        total += code.matches(token).count();
-    }
+fn count_control_markers(code: &str, family: LanguageFamily) -> usize {
     let bytes = code.as_bytes();
+    let mut total: usize = ["=>", "&&", "||", ";"]
+        .iter()
+        .map(|tok| code.matches(tok).count())
+        .sum();
+    for kw in ["return", "if", "else"] {
+        total += code
+            .match_indices(kw)
+            .filter(|&(i, _)| {
+                let before_ok = i == 0 || {
+                    let b = bytes[i - 1];
+                    !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+                };
+                let after = i + kw.len();
+                let after_ok = after >= bytes.len()
+                    || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+                before_ok && after_ok
+            })
+            .count();
+    }
+    if matches!(
+        family,
+        LanguageFamily::Rust | LanguageFamily::Go | LanguageFamily::Python
+    ) {
+        return total;
+    }
     for (idx, &byte) in bytes.iter().enumerate() {
         if byte != b'?' {
             continue;
         }
         let next = bytes.get(idx + 1).copied();
         let prev = idx.checked_sub(1).and_then(|i| bytes.get(i).copied());
-        // Skip optional chaining (`?.`), TS optional params (`?:`), Java wildcards (`<?>`),
-        // and Rust `?` propagation followed by `.`/`;`/`,`/`)`/`]`.
-        let is_non_ternary = matches!(next, Some(b'.' | b':' | b';' | b',' | b')' | b']' | b'>'))
-            && !matches!(prev, Some(b' '));
-        if !is_non_ternary {
+        if next == Some(b'?') || prev == Some(b'?') {
+            continue;
+        }
+        let non_ternary = matches!(next, Some(b'.' | b':' | b';' | b',' | b')' | b']' | b'>'))
+            && prev != Some(b' ');
+        if !non_ternary {
             total += 1;
         }
     }
     total
 }
 
-fn detect_packed_statements(is_go: bool, code: &str) -> Option<String> {
-    if is_type_declaration_line(code) {
+fn detect_packed_statements(
+    is_go: bool,
+    raw_line: &str,
+    code: &str,
+    go_brace_col: Option<usize>,
+) -> Option<String> {
+    if is_type_decl_line(code) {
         return None;
     }
     let count = if is_go {
-        count_go_top_level_statements(code)
+        count_go_statements(raw_line, code, go_brace_col)
     } else {
-        count_top_level_statements(code)
+        scan_top_level(code).1
     };
-    let compact_len = non_whitespace_len(code);
-    if count >= 3 || (count == 2 && compact_len >= MIN_TWO_STMT_GOLF_CHARS) {
-        return Some(format!(
-            "line packs {count} semicolon-separated statements onto one line"
-        ));
-    }
-    None
+    (count >= 3 || (count == 2 && non_ws_len(code) >= MIN_TWO_STMT_GOLF_CHARS))
+        .then(|| format!("line packs {count} semicolon-separated statements onto one line"))
 }
 
-/// Go `for init; cond; post {`, `if init; cond {`, and `switch init; expr {`
-/// headers use unparenthesized semicolons before `{`. Ignore those idiomatic
-/// header semicolons while still flagging packed statements outside or inside `{}`.
-fn count_go_top_level_statements(code: &str) -> usize {
-    let trimmed = code.trim();
-    let header_body = trimmed
+fn count_go_statements(raw_line: &str, code: &str, go_brace_col: Option<usize>) -> usize {
+    let body = code
+        .trim()
         .strip_prefix("} else ")
-        .or_else(|| trimmed.strip_prefix("else "))
-        .unwrap_or(trimmed)
+        .or_else(|| code.trim().strip_prefix("else "))
+        .unwrap_or(code.trim())
         .trim_start();
-
-    let header_semis_allowed = if header_body.starts_with("for ") {
-        2usize
-    } else if header_body.starts_with("if ") || header_body.starts_with("switch ") {
-        1usize
+    let allowed_semis = if body.starts_with("for ") {
+        2
+    } else if body.starts_with("if ") || body.starts_with("switch ") {
+        1
     } else {
-        return count_top_level_statements(code);
+        return scan_top_level(code).1;
     };
-
-    let Some(open_brace) = find_top_level_open_brace(header_body) else {
+    let Some(col) = go_brace_col.filter(|&c| {
+        c < raw_line.len() && raw_line.is_char_boundary(c) && raw_line.as_bytes()[c] == b'{'
+    }) else {
         return 1;
     };
-    let header = &header_body[..open_brace];
-    let header_semis = count_top_level_semicolons(header);
-    if header_semis > header_semis_allowed {
-        return count_top_level_statements(code);
+    if scan_top_level(&raw_line[..col]).0 > allowed_semis {
+        return scan_top_level(code).1;
     }
-    let after_brace = header_body[open_brace + 1..].trim();
-    if after_brace.is_empty() {
-        return 1;
-    }
-    let inner = after_brace.strip_suffix('}').unwrap_or(after_brace).trim();
+    let inner = raw_line[col + 1..].trim();
+    let inner = inner.strip_suffix('}').unwrap_or(inner).trim();
     if inner.is_empty() {
-        return 1;
+        1
+    } else {
+        scan_top_level(inner).1
     }
-    count_top_level_statements(inner)
 }
 
-fn find_top_level_open_brace(code: &str) -> Option<usize> {
-    let mut paren_depth: usize = 0;
-    let mut bracket_depth: usize = 0;
-    for (idx, ch) in code.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' if paren_depth == 0 && bracket_depth == 0 => return Some(idx),
-            _ => {}
+fn detect_packed_single_line_fn(
+    raw_line: &str,
+    code_trimmed: &str,
+    bodies: Option<&[(usize, usize)]>,
+) -> Option<String> {
+    if non_ws_len(code_trimmed) < MIN_TWO_STMT_GOLF_CHARS {
+        return None;
+    }
+    for &(start, end) in bodies? {
+        if start < end
+            && end <= raw_line.len()
+            && raw_line.is_char_boundary(start)
+            && raw_line.is_char_boundary(end)
+        {
+            let inner = raw_line[start..end]
+                .trim()
+                .strip_prefix('{')
+                .and_then(|r| r.strip_suffix('}'))
+                .map_or("", str::trim);
+            let stmts = scan_top_level(inner).1;
+            if stmts >= 2 {
+                return Some(format!(
+                    "single-line function packs {stmts} statements into one line"
+                ));
+            }
         }
     }
     None
 }
 
-fn count_top_level_semicolons(code: &str) -> usize {
-    let mut paren_depth: usize = 0;
-    let mut bracket_depth: usize = 0;
-    let mut count = 0;
-    for ch in code.chars() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            ';' if paren_depth == 0 && bracket_depth == 0 => count += 1,
-            _ => {}
-        }
-    }
-    count
-}
-
-fn detect_packed_single_line_function(code: &str) -> Option<String> {
-    let looks_like_fn = code.starts_with("fn ")
-        || code.starts_with("async fn ")
-        || code.starts_with("pub fn ")
-        || code.starts_with("pub async fn ")
-        || code.starts_with("pub(crate) fn ")
-        || code.starts_with("pub(super) fn ")
-        || code.starts_with("function ")
-        || code.starts_with("export function ")
-        || code.starts_with("async function ")
-        || code.starts_with("export async function ");
-    if !looks_like_fn || non_whitespace_len(code) < MIN_TWO_STMT_GOLF_CHARS {
-        return None;
-    }
-    let body = extract_braced_function_body(code)?;
-    let statements = count_top_level_statements(body);
-    if statements >= 2 {
-        return Some(format!(
-            "single-line function packs {statements} statements into one line"
-        ));
-    }
-    None
-}
-
-fn extract_braced_function_body(code: &str) -> Option<&str> {
-    let fn_kw_offset = code
-        .find("fn ")
-        .or_else(|| code.find("function "))
-        .unwrap_or(0);
-    let after_kw = &code[fn_kw_offset..];
-    let open_paren = after_kw.find('(')?;
-    let mut depth = 0usize;
-    let mut close_paren = None;
-    for (idx, ch) in after_kw[open_paren..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    close_paren = Some(open_paren + idx);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let tail = &after_kw[close_paren? + 1..];
-    let (body_start, body_end) = find_body_brace_span(tail)?;
-    Some(tail[body_start + 1..body_end].trim())
-}
-
-fn find_body_brace_span(tail: &str) -> Option<(usize, usize)> {
-    let bytes = tail.as_bytes();
-    let mut blocks = Vec::new();
-    let mut idx = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut angle_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut current_open = None;
-
-    while idx < bytes.len() {
-        let rest = &bytes[idx..];
-        if brace_depth == 0 && (rest.starts_with(b"->") || rest.starts_with(b"=>")) {
-            idx += 2;
-            continue;
-        }
-        match bytes[idx] {
-            b'{' => {
-                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 && angle_depth == 0 {
-                    current_open = Some(idx);
-                }
-                brace_depth += 1;
-            }
-            b'}' if brace_depth > 0 => {
-                brace_depth -= 1;
-                if brace_depth == 0
-                    && let Some(open) = current_open.take()
-                {
-                    blocks.push((open, idx));
-                }
-            }
-            b'(' if brace_depth == 0 => paren_depth += 1,
-            b')' if brace_depth == 0 => paren_depth = paren_depth.saturating_sub(1),
-            b'[' if brace_depth == 0 => bracket_depth += 1,
-            b']' if brace_depth == 0 => bracket_depth = bracket_depth.saturating_sub(1),
-            b'<' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => angle_depth += 1,
-            b'>' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
-                angle_depth = angle_depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-
-    let &(open, close) = blocks.last()?;
-    if blocks.len() == 1
-        && tail.trim_start().starts_with(':')
-        && tail[..open].trim() == ":"
-        && matches!(tail[close + 1..].trim(), "" | ";")
-    {
-        return None;
-    }
-    Some((open, close))
-}
-
-fn is_type_declaration_line(code: &str) -> bool {
+fn is_type_decl_line(code: &str) -> bool {
     code.starts_with("type ")
         || code.starts_with("export type ")
         || code.starts_with("interface ")
         || code.starts_with("export interface ")
-        || code.starts_with('|')
+        || (code.starts_with('|') && !code.starts_with("||"))
 }
 
-fn count_top_level_statements(code: &str) -> usize {
-    let mut paren_depth: usize = 0;
-    let mut bracket_depth: usize = 0;
-    let mut brace_depth: usize = 0;
-    let mut count = 0;
-    let mut current = String::new();
-
+/// Returns `(top_level_semicolons, top_level_statements)`.
+fn scan_top_level(code: &str) -> (usize, usize) {
+    let (mut paren, mut bracket, mut brace) = (0usize, 0usize, 0usize);
+    let (mut semis, mut stmts, mut has_exec) = (0usize, 0usize, false);
     for ch in code.chars() {
         match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            ';' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                if is_executable_segment(&current) {
-                    count += 1;
+            '(' => {
+                paren += 1;
+                has_exec = true;
+            }
+            ')' => paren = paren.saturating_sub(1),
+            '[' => {
+                bracket += 1;
+                has_exec = true;
+            }
+            ']' => bracket = bracket.saturating_sub(1),
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            ';' if paren == 0 && bracket == 0 && brace == 0 => {
+                semis += 1;
+                if has_exec {
+                    stmts += 1;
+                    has_exec = false;
                 }
-                current.clear();
-                continue;
+            }
+            _ if !ch.is_whitespace() && !matches!(ch, '{' | '}' | ')' | ']' | ',' | ';') => {
+                has_exec = true;
             }
             _ => {}
         }
-        current.push(ch);
     }
-    if is_executable_segment(&current) {
-        count += 1;
-    }
-    count
-}
-
-fn is_executable_segment(segment: &str) -> bool {
-    let trimmed = segment.trim();
-    !trimmed.is_empty()
-        && !trimmed
-            .chars()
-            .all(|ch| matches!(ch, '{' | '}' | ')' | ']' | ',' | ';'))
+    (semis, stmts + usize::from(has_exec))
 }

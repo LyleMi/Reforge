@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use super::{
     DetectedEvidence, MetricId, ObservationSource, ParseFailure, Rule, SourceFailure, SubjectKind,
 };
-use crate::execution::ChurnMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,7 +12,6 @@ pub struct RunSummary {
     pub scanned_files: usize,
     pub detected_evidence_count: usize,
     pub duration_ms: u128,
-    pub churn: ChurnSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -21,27 +19,6 @@ pub struct RunStats {
     pub source_files_discovered: usize,
     pub source_files_analyzed: usize,
     pub directories_scanned: usize,
-    pub function_candidates: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChurnSummary {
-    pub mode: ChurnMode,
-    pub enabled: bool,
-    pub status: String,
-    pub reason: Option<String>,
-    pub window_days: usize,
-    pub max_commit_lines: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ChurnFileMetric {
-    pub commits_touched: usize,
-    pub lines_added: usize,
-    pub lines_deleted: usize,
-    pub authors_count: usize,
-    pub recent_weighted_churn: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +28,6 @@ pub struct FileRawMetric {
     pub imports: usize,
     pub public_items: usize,
     pub is_test: bool,
-    pub churn: ChurnFileMetric,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,21 +145,7 @@ pub struct RuleSpec {
     pub config_binding: RuleConfigBinding,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleMaturity {
-    Preview,
-    Stable,
-}
-
-impl RuleMaturity {
-    pub(crate) const fn to_schema(self) -> reforge_schema::RuleMaturity {
-        match self {
-            Self::Stable => reforge_schema::RuleMaturity::Stable,
-            Self::Preview => reforge_schema::RuleMaturity::Preview,
-        }
-    }
-}
+pub use reforge_schema::RuleMaturity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

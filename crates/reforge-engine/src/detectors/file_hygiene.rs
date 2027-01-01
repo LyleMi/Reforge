@@ -17,21 +17,18 @@ pub(crate) fn scan_file_hygiene(
     for source in sources {
         let line_count = source.source.lines().count();
         if line_count > max_file_lines {
-            detections.push(DetectedEvidence::from(
-                DetectedEvidenceInput::new(
-                    Rule::LargeFile,
-                    &source.display_path,
-                    Some(1),
-                    format!("file has {line_count} lines; consider splitting responsibilities"),
-                    vec![DetectedMeasurement::threshold(
-                        MetricId::FileLoc,
-                        line_count,
-                        max_file_lines,
-                        "lines",
-                    )],
-                )
-                .with_file_subject(),
-            ));
+            detections.push(DetectedEvidence::from(DetectedEvidenceInput::file(
+                Rule::LargeFile,
+                &source.display_path,
+                Some(1),
+                format!("file has {line_count} lines; consider splitting responsibilities"),
+                vec![DetectedMeasurement::threshold(
+                    MetricId::FileLoc,
+                    line_count,
+                    max_file_lines,
+                    "lines",
+                )],
+            )));
         }
     }
     detections

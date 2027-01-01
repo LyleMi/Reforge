@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 use anyhow::Result;
-use reforge_schema::{BaselineEntry, BaselineState, Report};
+use reforge_schema::{BaselineEntry, BaselineState, Measurement, Report, ThresholdComparison};
+
+use crate::sorted_evidence;
 
 pub(super) fn write_human(mut writer: impl Write, report: &Report) -> Result<()> {
     writeln!(
@@ -75,28 +77,30 @@ fn write_human_issue(
     baseline: Option<&BaselineEntry>,
 ) -> Result<()> {
     writeln!(writer, "\n{}  {}", issue.id, issue.title)?;
-    writeln!(writer, "  kind: {:?}", issue.kind)?;
+    writeln!(writer, "  kind: {}", issue.kind)?;
     if let Some(entry) = baseline {
         writeln!(writer, "  baseline: {}", format_baseline_entry(entry))?;
     }
     writeln!(writer, "  family: {}", issue.family)?;
     writeln!(writer, "  subject: {}", issue.subject.display_name())?;
     writeln!(writer, "  guidance: {}", issue.guidance)?;
-    for evidence in &issue.evidence {
+    for evidence in sorted_evidence(issue) {
         writeln!(writer, "  - {}: {}", evidence.rule, evidence.message)?;
         if !evidence.locations.is_empty() {
-            let locations = evidence
-                .locations
-                .iter()
+            let mut ordered_locations = evidence.locations.iter().collect::<Vec<_>>();
+            ordered_locations.sort();
+            let locations = ordered_locations
+                .into_iter()
                 .map(reforge_schema::Location::display)
                 .collect::<Vec<_>>()
                 .join(", ");
             writeln!(writer, "    locations: {locations}")?;
         }
         if !evidence.measurements.is_empty() {
-            let measurements = evidence
-                .measurements
-                .iter()
+            let mut ordered = evidence.measurements.iter().collect::<Vec<_>>();
+            ordered.sort_by(|left, right| left.cmp_canonical(right));
+            let measurements = ordered
+                .into_iter()
                 .map(format_measurement)
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -118,26 +122,18 @@ fn write_human_baseline_summary(writer: &mut impl Write, report: &Report) -> Res
     let Some(comparison) = &report.baseline_comparison else {
         return Ok(());
     };
-    let present = report
-        .issues
-        .iter()
-        .map(|issue| issue.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let absent = comparison
-        .issues
-        .iter()
-        .filter(|(id, entry)| {
-            !present.contains(id.as_str()) && entry.state == BaselineState::Absent
-        })
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>();
-    let missing_unknown = comparison
-        .issues
-        .iter()
-        .filter(|(id, entry)| {
-            !present.contains(id.as_str()) && entry.state == BaselineState::Unknown
-        })
-        .collect::<Vec<_>>();
+    let present: BTreeSet<&str> = report.issues.iter().map(|i| i.id.as_str()).collect();
+    let (mut absent, mut missing_unknown) = (Vec::new(), Vec::new());
+    for (id, entry) in &comparison.issues {
+        if present.contains(id.as_str()) {
+            continue;
+        }
+        match entry.state {
+            BaselineState::Absent => absent.push(id.as_str()),
+            BaselineState::Unknown => missing_unknown.push((id.as_str(), entry)),
+            _ => {}
+        }
+    }
     if absent.is_empty() && missing_unknown.is_empty() {
         return Ok(());
     }
@@ -174,21 +170,29 @@ fn write_human_suppressions(writer: &mut impl Write, report: &Report) -> Result<
             "  unused config suppressions ({}):",
             report.suppression.unused_config_suppressions.len()
         )?;
-        for unused in &report.suppression.unused_config_suppressions {
-            writeln!(writer, "    - {unused}")?;
+        let mut unused = report
+            .suppression
+            .unused_config_suppressions
+            .iter()
+            .collect::<Vec<_>>();
+        unused.sort();
+        for entry in unused {
+            writeln!(writer, "    - {entry}")?;
         }
     }
     Ok(())
 }
 
-fn format_measurement(measurement: &reforge_schema::Measurement) -> String {
+fn format_measurement(measurement: &Measurement) -> String {
     let value = format_number(measurement.value);
     match measurement.threshold {
         Some(threshold) => {
             let formatted = format_number(threshold);
             let limit = match measurement.comparison {
-                Some(reforge_schema::ThresholdComparison::Lt) => format!("< {formatted}"),
-                _ => formatted,
+                Some(ThresholdComparison::Gt) => format!("> {formatted}"),
+                Some(ThresholdComparison::Gte) => format!(">= {formatted}"),
+                Some(ThresholdComparison::Lt) => format!("< {formatted}"),
+                None => formatted,
             };
             format!(
                 "{}={value} {} (threshold: {limit})",
@@ -215,21 +219,21 @@ fn write_human_coverage(
 ) -> Result<()> {
     writeln!(
         writer,
-        "  {}: {:?} ({})",
+        "  {}: {} ({} files)",
         analysis, coverage.status, coverage.scanned_files
     )?;
     write_human_limitations(writer, "    ", &coverage.limitations)?;
     for (language, receipt) in &coverage.languages {
         writeln!(
             writer,
-            "    language {language}: {:?} ({} files, {} functions)",
+            "    language {language}: {} ({} files, {} functions)",
             receipt.status, receipt.files, receipt.functions
         )?;
         write_human_limitations(writer, "      ", &receipt.limitations)?;
         for (capability, capability_receipt) in &receipt.capabilities {
             writeln!(
                 writer,
-                "      capability {capability}: {:?}",
+                "      capability {capability}: {}",
                 capability_receipt.status
             )?;
             write_human_limitations(writer, "        ", &capability_receipt.limitations)?;
@@ -266,10 +270,12 @@ fn write_human_rule(
 ) -> Result<()> {
     writeln!(
         writer,
-        "    rule {rule}: maturity={} source={:?} status={:?}",
+        "    rule {rule}: maturity={} source={} status={}",
         execution.maturity, execution.enabled_source, execution.status
     )?;
-    for observation in &execution.observations {
+    let mut observations = execution.observations.iter().collect::<Vec<_>>();
+    observations.sort_by_key(|obs| (obs.name.as_str(), obs.count, obs.unit.as_str()));
+    for observation in observations {
         writeln!(
             writer,
             "      {}: {} {}",
@@ -284,7 +290,9 @@ fn write_human_limitations(
     indent: &str,
     limitations: &[reforge_schema::CoverageLimitation],
 ) -> Result<()> {
-    for limitation in limitations {
+    let mut ordered = limitations.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|lim| (lim.code.as_str(), lim.count, lim.message.as_str()));
+    for limitation in ordered {
         writeln!(
             writer,
             "{indent}{} ({}): {}",

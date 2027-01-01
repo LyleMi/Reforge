@@ -7,14 +7,14 @@ fn check_blocks_reforge_toml_tampering_unless_explicitly_allowed() {
     let ws = TestWorkspace::git_repo("config-tamper");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\n  \"reforge.codebase.large_file\",\n  \"reforge.codebase.long_function\",\n]\n[codebase]\nchurn = \"off\"\nmax-file-lines = 600\n",
+        "version = 2\n[rules]\nenable = [\n  \"reforge.codebase.large_file\",\n  \"reforge.codebase.long_function\",\n]\n[codebase]\nmax-file-lines = 600\n",
     );
     ws.write("app.py", "def ok():\n    return 1\n");
     ws.commit_all("baseline config");
 
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\n  \"reforge.codebase.large_file\",\n]\ndisable = [\n  \"reforge.codebase.complex_function\",\n]\n[codebase]\nchurn = \"off\"\nmax-file-lines = 1200\n[[suppressions]]\nrule = \"reforge.codebase.large_file\"\npath = \"app.py\"\nreason = \"silence\"\n",
+        "version = 2\n[rules]\nenable = [\n  \"reforge.codebase.large_file\",\n]\ndisable = [\n  \"reforge.codebase.complex_function\",\n]\n[codebase]\nmax-file-lines = 1200\n[[suppressions]]\nrule = \"reforge.codebase.large_file\"\npath = \"app.py\"\nreason = \"silence\"\n",
     );
 
     let (blocked, parsed) = ws.check_json(&[]);

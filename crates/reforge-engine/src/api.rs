@@ -12,16 +12,15 @@ use crate::scan::NoopProgress;
 mod config;
 use config::owner_selected;
 pub use config::{
-    Analysis, ChurnMode, Config, ConfigRelaxation, EffectiveRules, SurfaceRatchets,
-    ThresholdSettings, diff_config_relaxations,
+    Analysis, Config, ConfigRelaxation, LayeredConfig, LayeredConfigOptions, ScopeOverrides,
+    SurfaceRatchets, ThresholdSettings, diff_config_relaxations,
 };
 
 mod presets;
 pub use presets::{
     ANTI_GAMING_RULE, ARCHITECTURE_CONTRACT_RULE, COMPLEX_FUNCTION_RULE, DEPENDENCY_CYCLE_RULE,
-    EXTRA_CROSS_FILE_RULES, FILE_GROWTH_RULES, LONG_FUNCTION_RULE, PresetDefaults,
-    SHARED_REUSE_RULES, SYMBOL_BODY_RULES, ignored_relative_paths, is_test_path, preset_defaults,
-    profile_rules,
+    EXTRA_CROSS_FILE_RULES, FILE_GROWTH_RULES, LONG_FUNCTION_RULE, SHARED_REUSE_RULES,
+    SYMBOL_BODY_RULES, is_test_path, profile_rules,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +52,28 @@ pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     crate::pathing::strip_verbatim_prefix(path)
 }
 
+/// Lexically normalize `.` and `..` path components for deterministic lookup keys
+/// without touching the filesystem.
+pub fn normalize_lookup_path(path: &Path) -> PathBuf {
+    crate::pathing::normalize_lookup_path(path)
+}
+
+/// Canonicalize a scan root path and strip any Windows verbatim prefix.
+pub fn resolve_scan_root(path: &Path) -> Result<PathBuf> {
+    crate::pathing::resolve_scan_root(path)
+}
+
+/// Strip `root` from `path` lexically while enforcing path boundaries, Windows
+/// case-insensitivity, verbatim-prefix normalization, and rejecting `..` escapes.
+pub fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    crate::pathing::strip_root_prefix(path, root)
+}
+
+/// Decode raw source bytes using the engine's canonical UTF-8 / UTF-8-BOM / UTF-16-LE / UTF-16-BE decoder.
+pub fn decode_source_bytes(bytes: &[u8]) -> Option<String> {
+    crate::scan::decode_source_bytes(bytes).ok()
+}
+
 pub mod syntax;
 
 mod report;
@@ -73,7 +94,7 @@ pub fn analyze(options: &AnalyzeOptions) -> Result<Report> {
 
 pub fn analyze_with_overrides(
     options: &AnalyzeOptions,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+    source_overrides: &BTreeMap<PathBuf, Option<Vec<u8>>>,
 ) -> Result<Report> {
     let root = crate::pathing::resolve_scan_root(&options.root)?;
     let resolved = options
@@ -83,7 +104,6 @@ pub fn analyze_with_overrides(
     let scan_plan = crate::scan::ExecutionPlan {
         codebase: options.config.enabled.contains(&Analysis::Codebase),
         collect_raw_metrics: options.metrics_output.is_some(),
-        parse_all_codebase: false,
         selected_rules: std::array::from_fn(|index| {
             let spec = crate::manifest::rule_spec(crate::model::Rule::ALL[index]);
             options
@@ -96,6 +116,7 @@ pub fn analyze_with_overrides(
         &mut progress,
         scan_plan,
         source_overrides,
+        Some(&options.root),
     )?;
     if let Some(path) = &options.diagnostics_output {
         write_debug_output(

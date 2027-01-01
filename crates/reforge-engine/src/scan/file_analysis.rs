@@ -6,8 +6,8 @@ use tree_sitter::Node;
 use crate::index::{ParsedSourceFile, SourceFile, is_test_path, parse_source_file};
 use crate::lang::{LanguageSpec, language_name_for_path, spec_for_path};
 use crate::model::{
-    ChurnFileMetric, FileRawMetric, FunctionRawMetric, ParseFailure, ParseFailureReason,
-    SourceFailure, TypeRawMetric,
+    FileRawMetric, FunctionRawMetric, ParseFailure, ParseFailureReason, SourceFailure,
+    TypeRawMetric,
 };
 
 use super::ExecutionPlan;
@@ -63,7 +63,6 @@ pub(super) fn analyze_loaded_source_file(
         imports: 0,
         public_items: 0,
         is_test,
-        churn: ChurnFileMetric::default(),
     };
 
     // Always extract function/type outline identically regardless of `--metrics-output`.
@@ -98,7 +97,7 @@ fn extract_lightweight_outline(
         functions: Vec::new(),
         types: Vec::new(),
     };
-    collector.visit(parsed.tree.root_node());
+    collector.visit(parsed.tree.root_node(), false);
     (collector.functions, collector.types)
 }
 
@@ -113,7 +112,9 @@ struct OutlineCollector<'a> {
 }
 
 impl OutlineCollector<'_> {
-    fn visit(&mut self, node: Node<'_>) {
+    fn visit(&mut self, node: Node<'_>, in_inline_test: bool) {
+        let in_inline_test = in_inline_test || self.spec.is_inline_test_item(node, self.source);
+        let is_test = self.is_test || in_inline_test;
         if let Some(callable) = self.spec.extract_callable(node, self.source) {
             let start = node.start_position().row;
             let end = node.end_position().row;
@@ -125,7 +126,7 @@ impl OutlineCollector<'_> {
                 complexity: 0,
                 nesting_depth: 0,
                 parameter_count: 0,
-                is_test: self.is_test,
+                is_test,
             });
         }
         if self.include_types
@@ -139,12 +140,12 @@ impl OutlineCollector<'_> {
                 line: start + 1,
                 loc: end.saturating_sub(start) + 1,
                 member_count: 0,
-                is_test: self.is_test,
+                is_test,
             });
         }
         let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.visit(child);
+        for child in node.named_children(&mut cursor) {
+            self.visit(child, in_inline_test);
         }
     }
 }
@@ -161,7 +162,6 @@ mod tests {
         let plan = ExecutionPlan {
             codebase: true,
             collect_raw_metrics: false,
-            parse_all_codebase: false,
             selected_rules: selected,
         };
         assert!(!plan.should_parse_path(Path::new("src/app.rs")));
@@ -176,5 +176,71 @@ mod tests {
             }
             _ => panic!("expected analyzed outcome"),
         }
+    }
+
+    #[test]
+    fn tags_inline_rust_test_items_as_is_test_while_preserving_production_symbols() {
+        let mut selected = [false; Rule::ALL.len()];
+        selected[Rule::LongFunction as usize] = true;
+        let plan = ExecutionPlan {
+            codebase: true,
+            collect_raw_metrics: false,
+            selected_rules: selected,
+        };
+        let source = SourceFile::new(
+            "src/lib.rs",
+            r#"
+pub struct ProdStruct {
+    pub x: i32,
+}
+
+pub fn prod_fn() {}
+
+#[test]
+fn standalone_test() {}
+
+#[cfg(test)]
+mod tests {
+    struct TestHelperStruct {
+        y: i32,
+    }
+
+    fn helper_in_mod() {}
+
+    #[test]
+    fn test_in_mod() {}
+}
+"#,
+        );
+        let outcome = analyze_loaded_source_file(source, plan).unwrap();
+        let ScannedFileOutcome::Analyzed(analyzed) = outcome else {
+            panic!("expected analyzed outcome");
+        };
+        assert!(!analyzed.file_metric.is_test);
+
+        let fn_flags: Vec<(&str, bool)> = analyzed
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f.is_test))
+            .collect();
+        assert_eq!(
+            fn_flags,
+            vec![
+                ("prod_fn", false),
+                ("standalone_test", true),
+                ("helper_in_mod", true),
+                ("test_in_mod", true),
+            ]
+        );
+
+        let type_flags: Vec<(&str, bool)> = analyzed
+            .types
+            .iter()
+            .map(|t| (t.name.as_str(), t.is_test))
+            .collect();
+        assert_eq!(
+            type_flags,
+            vec![("ProdStruct", false), ("TestHelperStruct", true)]
+        );
     }
 }

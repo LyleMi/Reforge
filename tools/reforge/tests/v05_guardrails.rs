@@ -7,7 +7,7 @@ fn deleted_reforge_toml_is_blocked_across_working_tree_staged_diff_and_files_mod
     let ws = TestWorkspace::git_repo("deleted-config");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.large_file\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.large_file\"]\n",
     );
     ws.write("src/app.py", "def ok():\n    return 1\n");
     ws.commit_all("baseline with config");
@@ -94,8 +94,6 @@ fn in_place_contract_gutting_files_mode_and_pure_rename_onto_config_are_blocked(
     let strong_cfg = r#"version = 2
 [rules]
 enable = ["reforge.codebase.architecture_contract"]
-[codebase]
-churn = "off"
 
 [[architecture.layers]]
 name = "core-no-web"
@@ -106,8 +104,6 @@ exempt = []
     let gutted_cfg = r#"version = 2
 [rules]
 enable = ["reforge.codebase.architecture_contract"]
-[codebase]
-churn = "off"
 
 [[architecture.layers]]
 name = "core-no-web"
@@ -287,7 +283,6 @@ fn non_loc_symbol_finding_deep_inside_function_body_is_not_dropped() {
 [rules]
 enable = ["reforge.codebase.complex_function"]
 [codebase]
-churn = "off"
 max-function-complexity = 3
 "#,
     );
@@ -347,7 +342,7 @@ fn exit_codes_distinguish_findings_one_from_config_io_usage_two() {
     let ws = TestWorkspace::git_repo("exit-codes");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
     );
     ws.write("src/ok.py", "def ok():\n    return 1\n");
     ws.commit_all("clean");
@@ -429,7 +424,7 @@ fn catches_subdir_config_tampering_new_weakening_config_test_rename_and_staged_d
     let ws = TestWorkspace::git_repo("subdir-rename-staged");
     ws.write(
         "packages/app/reforge.toml",
-        "version = 2\n[rules]\nprofile = \"starter\"\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nprofile = \"starter\"\n",
     );
     ws.write(
         "tests/test_core.py",
@@ -440,7 +435,7 @@ fn catches_subdir_config_tampering_new_weakening_config_test_rename_and_staged_d
 
     ws.write(
         "packages/app/reforge.toml",
-        "version = 2\n[rules]\nprofile = \"starter\"\ndisable = [\"reforge.codebase.large_file\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nprofile = \"starter\"\ndisable = [\"reforge.codebase.large_file\"]\n",
     );
     std::fs::create_dir_all(ws.join("notes")).unwrap();
     ws.git(&["mv", "tests/test_core.py", "notes/core.py"]);
@@ -533,7 +528,7 @@ fn check_single_file_staged_engine_parity_and_enforced_analyze_gate_contracts() 
     let ws_single = TestWorkspace::git_repo("single-file-check");
     ws_single.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.complex_function\"]\n[codebase]\nchurn = \"off\"\nmax-function-complexity = 2\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.complex_function\"]\n[codebase]\nmax-function-complexity = 2\n",
     );
     ws_single.write(
         "src/app.py",
@@ -588,7 +583,7 @@ fn check_single_file_staged_engine_parity_and_enforced_analyze_gate_contracts() 
     let ws_staged = TestWorkspace::git_repo("staged-engine-parity");
     ws_staged.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
     );
     ws_staged.write("src/app.py", "def ok():\n    return 1\n");
     ws_staged.commit_all("clean baseline");
@@ -634,7 +629,7 @@ fn check_single_file_staged_engine_parity_and_enforced_analyze_gate_contracts() 
     let ws_gate = TestWorkspace::git_repo("enforced-gate-contracts");
     ws_gate.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenforce = [\"reforge.codebase.complex_function\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenforce = [\"reforge.codebase.complex_function\"]\n",
     );
     ws_gate.write("src/ok.py", "def ok():\n    return 1\n");
     let baseline = ws_gate.join("baseline.json");

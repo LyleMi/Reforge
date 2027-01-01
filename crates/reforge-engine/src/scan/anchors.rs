@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::index::{ParsedSourceFile, SourceFile};
-use crate::model::{DetectedEvidence, DetectedSubject, RawMetrics, serialized_rule};
+use crate::lang::LanguageSpec;
+use crate::model::{DetectedEvidence, DetectedSubject, RawMetrics};
 
 pub(super) fn assign_stable_anchors(
     detections: &mut [DetectedEvidence],
@@ -27,7 +28,12 @@ pub(super) fn assign_stable_anchors(
 
     let source_by_path = sources
         .iter()
-        .map(|source| (normalize_anchor_path(&source.display_path), source.source.as_ref()))
+        .map(|source| {
+            (
+                normalize_anchor_path(&source.display_path),
+                source.source.as_ref(),
+            )
+        })
         .filter(|(path, _)| relevant_paths.contains(path))
         .collect::<BTreeMap<_, _>>();
     let qualified_symbols = qualified_symbol_index(parsed_sources, &relevant_paths);
@@ -75,7 +81,7 @@ pub(super) fn assign_stable_anchors(
 fn detection_anchor(detection: &DetectedEvidence, lookups: &mut AnchorLookups<'_>) -> String {
     match &detection.subject {
         DetectedSubject::Repository => {
-            format!("repository:{}", serialized_rule(detection.kind))
+            format!("repository:{}", detection.kind.as_str())
         }
         DetectedSubject::Directory => {
             format!("directory:{}", normalize_anchor_path(&detection.path))
@@ -107,12 +113,9 @@ fn direct_symbol_anchor(
     let qualified = detection
         .line
         .and_then(|line| {
-            lookups.qualified_symbols.get(&symbol_key(
-                declaration_kind,
-                &norm_path,
-                line,
-                name,
-            ))
+            lookups
+                .qualified_symbols
+                .get(&symbol_key(declaration_kind, &norm_path, line, name))
         })
         .cloned()
         .unwrap_or_else(|| normalize_whitespace(name));
@@ -187,9 +190,7 @@ struct AnchorLookups<'a> {
 
 type SymbolIndex<'a> = BTreeMap<String, Vec<SymbolMetric<'a>>>;
 
-fn index_symbols<'a>(
-    metrics: impl Iterator<Item = (String, SymbolMetric<'a>)>,
-) -> SymbolIndex<'a> {
+fn index_symbols<'a>(metrics: impl Iterator<Item = (String, SymbolMetric<'a>)>) -> SymbolIndex<'a> {
     let mut files = BTreeMap::<String, Vec<_>>::new();
     for (path, metric) in metrics {
         files.entry(path).or_default().push(metric);
@@ -243,22 +244,31 @@ fn symbol_anchor<'a>(
 }
 
 fn group_anchor(detection: &DetectedEvidence, lookups: &AnchorLookups<'_>) -> String {
-    let mut members = std::iter::once((detection.path.as_str(), detection.line))
-        .chain(
-            detection
-                .related_locations
-                .iter()
-                .map(|location| (location.path.as_str(), Some(location.line))),
-        )
-        .map(|(path, line)| location_anchor(path, line, lookups))
-        .collect::<Vec<_>>();
+    let mut members = if !detection.related_locations.is_empty()
+        && detection
+            .related_locations
+            .iter()
+            .all(|location| location.entity_key.is_some())
+    {
+        detection
+            .related_locations
+            .iter()
+            .filter_map(|location| location.entity_key.clone())
+            .collect::<Vec<_>>()
+    } else {
+        std::iter::once((detection.path.as_str(), detection.line))
+            .chain(
+                detection
+                    .related_locations
+                    .iter()
+                    .map(|location| (location.path.as_str(), Some(location.line))),
+            )
+            .map(|(path, line)| location_anchor(path, line, lookups))
+            .collect::<Vec<_>>()
+    };
     members.sort();
     members.dedup();
-    format!(
-        "group:{}:{}",
-        serialized_rule(detection.kind),
-        members.join("|")
-    )
+    format!("group:{}:{}", detection.kind.as_str(), members.join("|"))
 }
 
 fn location_anchor(path: &str, line: Option<usize>, lookups: &AnchorLookups<'_>) -> String {
@@ -296,22 +306,31 @@ fn text_anchor(path: &str, line: Option<usize>, sources: &BTreeMap<String, &str>
         return format!("text:{norm_path}:unavailable");
     };
     let line_index = line.unwrap_or(1).saturating_sub(1);
-    let normalized_lines = source
-        .lines()
-        .take(line_index + 1)
-        .map(normalize_whitespace)
-        .collect::<Vec<_>>();
-    let content = normalized_lines
-        .get(line_index)
-        .filter(|value| !value.is_empty())
-        .cloned()
-        .unwrap_or_else(|| "empty".into());
-    let ordinal = normalized_lines
-        .iter()
-        .take(line_index + 1)
-        .filter(|candidate| **candidate == content)
-        .count();
-    format!("text:{norm_path}:{content}#{ordinal}")
+    let target = source.lines().nth(line_index).map(normalize_whitespace);
+    match target.as_deref() {
+        None => format!("text-eof:{norm_path}#{line_index}"),
+        Some("") => {
+            let ordinal = source
+                .lines()
+                .take(line_index + 1)
+                .filter(|candidate| candidate.trim().is_empty())
+                .count();
+            format!("text-blank:{norm_path}#{ordinal}")
+        }
+        Some(content) => {
+            let ordinal = source
+                .lines()
+                .take(line_index + 1)
+                .filter(|candidate| normalized_whitespace_eq(candidate, content))
+                .count();
+            format!("text:{norm_path}:{content}#{ordinal}")
+        }
+    }
+}
+
+fn normalized_whitespace_eq(raw: &str, normalized_target: &str) -> bool {
+    raw.split_whitespace()
+        .eq(normalized_target.split_whitespace())
 }
 
 fn normalize_whitespace(text: &str) -> String {
@@ -342,6 +361,7 @@ fn qualified_symbol_index(
         }
         collect_qualified_symbols(
             parsed.tree.root_node(),
+            parsed.family.spec(),
             parsed.file.source.as_ref(),
             &parsed.file.display_path,
             &mut index,
@@ -352,93 +372,38 @@ fn qualified_symbol_index(
 
 fn collect_qualified_symbols(
     node: tree_sitter::Node<'_>,
+    spec: &'static LanguageSpec,
     source: &str,
     path: &str,
     index: &mut BTreeMap<String, String>,
 ) {
-    if let Some(scope) = symbol_scope(node.kind())
-        && let Some(name) = node
-            .child_by_field_name("name")
-            .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-    {
+    let symbol = if let Some(callable) = spec.extract_callable(node, source) {
+        callable.name.map(|name| ("function", name))
+    } else {
+        spec.extract_type_name(node, source)
+            .map(|name| ("type", name))
+    };
+
+    if let Some((scope, name)) = symbol {
         let mut segments = Vec::new();
         let mut parent = node.parent();
         while let Some(container) = parent {
-            if is_symbol_container(container.kind()) {
-                if container.kind() == "impl_item"
-                    && let Some(ty) = container
-                        .child_by_field_name("type")
-                        .and_then(|node| node.utf8_text(source.as_bytes()).ok())
-                {
-                    let ty = normalize_whitespace(ty);
-                    if let Some(tr) = container
-                        .child_by_field_name("trait")
-                        .and_then(|node| node.utf8_text(source.as_bytes()).ok())
-                    {
-                        segments.push(format!("{}::{ty}", normalize_whitespace(tr)));
-                    } else {
-                        segments.push(ty);
-                    }
-                } else if let Some(segment) = container
-                    .child_by_field_name("name")
-                    .or_else(|| container.child_by_field_name("type"))
-                    .and_then(|name| name.utf8_text(source.as_bytes()).ok())
-                {
-                    segments.push(normalize_whitespace(segment));
-                }
+            if let Some(segment) = spec.extract_container_name(container, source) {
+                segments.push(normalize_whitespace(&segment));
             }
             parent = container.parent();
         }
         segments.reverse();
-        segments.push(normalize_whitespace(name));
+        segments.push(normalize_whitespace(&name));
         index.insert(
-            symbol_key(scope, path, node.start_position().row + 1, name),
+            symbol_key(scope, path, node.start_position().row + 1, &name),
             segments.join("::"),
         );
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        collect_qualified_symbols(child, source, path, index);
+        collect_qualified_symbols(child, spec, source, path, index);
     }
-}
-
-fn symbol_scope(kind: &str) -> Option<&'static str> {
-    if matches!(
-        kind,
-        "function_item"
-            | "function_declaration"
-            | "function_definition"
-            | "method_definition"
-            | "method_declaration"
-            | "constructor_declaration"
-            | "local_function_statement"
-            | "singleton_method"
-            | "method"
-            | "function_statement"
-    ) {
-        Some("function")
-    } else if kind.contains("class")
-        || kind.contains("struct")
-        || kind.contains("interface")
-        || kind.contains("enum")
-        || kind.contains("trait")
-        || kind == "type_declaration"
-    {
-        Some("type")
-    } else {
-        None
-    }
-}
-
-fn is_symbol_container(kind: &str) -> bool {
-    kind.contains("class")
-        || kind.contains("struct")
-        || kind.contains("interface")
-        || kind.contains("trait")
-        || kind.contains("namespace")
-        || kind.contains("module")
-        || kind.contains("object")
-        || kind == "impl_item"
 }
 
 fn symbol_key(scope: &str, path: &str, line: usize, name: &str) -> String {
@@ -453,4 +418,85 @@ fn normalize_anchor_path(path: &str) -> String {
     crate::pathing::normalize_path_text(path)
         .trim_start_matches("./")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::parse_source_file;
+
+    #[test]
+    fn builds_qualified_symbol_and_text_anchors() {
+        let cases = [
+            (
+                "src/lib.rs",
+                "struct Foo { x: i32 }\nfn make() -> Foo { Foo { x: { fn inner() {} 1 } } }\nimpl Foo { fn method(&self) {} }\n",
+            ),
+            (
+                "src/app.ts",
+                "class Service {\n  run() { return { handler: () => 1 }; }\n}\n",
+            ),
+            (
+                "src/Main.lean",
+                "structure Point where\n  x : Nat\ndef add (a b : Nat) : Nat := a + b\n",
+            ),
+            (
+                "src/Service.cs",
+                "namespace Core.App { public class Worker { public void Run() {} } }\n",
+            ),
+        ];
+        let parsed: Vec<_> = cases
+            .iter()
+            .map(|(p, s)| parse_source_file(SourceFile::new(p, s)).unwrap().unwrap())
+            .collect();
+        let relevant: BTreeSet<String> = cases.iter().map(|(p, _)| (*p).to_string()).collect();
+        let index = qualified_symbol_index(&parsed, &relevant);
+        for (scope, path, line, name, expected) in [
+            ("function", "src/lib.rs", 2, "inner", "inner"),
+            ("function", "src/lib.rs", 3, "method", "Foo::method"),
+            ("function", "src/app.ts", 2, "handler", "Service::handler"),
+            ("type", "src/Main.lean", 1, "Point", "Point"),
+            ("function", "src/Main.lean", 3, "add", "add"),
+            (
+                "function",
+                "src/Service.cs",
+                1,
+                "Run",
+                "Core.App::Worker::Run",
+            ),
+        ] {
+            assert_eq!(
+                index
+                    .get(&symbol_key(scope, path, line, name))
+                    .map(String::as_str),
+                Some(expected)
+            );
+        }
+        assert!(!index.contains_key(&symbol_key("type", "src/lib.rs", 2, "Foo")));
+
+        let sources = BTreeMap::from([(
+            "src/a.rs".to_string(),
+            "let  x = 1;\n\n   let x   =   1;\nempty\n\n",
+        )]);
+        assert_eq!(
+            text_anchor("src/a.rs", Some(1), &sources),
+            "text:src/a.rs:let x = 1;#1"
+        );
+        assert_eq!(
+            text_anchor("src/a.rs", Some(3), &sources),
+            "text:src/a.rs:let x = 1;#2"
+        );
+        assert_eq!(
+            text_anchor("src/a.rs", Some(2), &sources),
+            "text-blank:src/a.rs#1"
+        );
+        assert_eq!(
+            text_anchor("src/a.rs", Some(4), &sources),
+            "text:src/a.rs:empty#1"
+        );
+        assert_eq!(
+            text_anchor("src/a.rs", Some(5), &sources),
+            "text-blank:src/a.rs#2"
+        );
+    }
 }

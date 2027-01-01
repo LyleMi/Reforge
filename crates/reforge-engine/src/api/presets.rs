@@ -3,35 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::execution::ThresholdSettings;
 use crate::model::Rule;
-
-/// Canonical preset threshold values exported directly from `ThresholdSettings`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PresetDefaults {
-    pub integers: &'static [(&'static str, i64)],
-}
-
-const STRICT_INT_THRESHOLDS: [(&str, i64); 6] = ThresholdSettings::STRICT.integer_entries();
-const BALANCED_INT_THRESHOLDS: [(&str, i64); 6] = ThresholdSettings::BALANCED.integer_entries();
-const RELAXED_INT_THRESHOLDS: [(&str, i64); 6] = ThresholdSettings::RELAXED.integer_entries();
-
-/// Return canonical threshold defaults for a named codebase preset
-/// (`"strict"`, `"balanced"`, or `"relaxed"`).
-pub fn preset_defaults(preset: &str) -> Option<PresetDefaults> {
-    match preset {
-        "strict" => Some(PresetDefaults {
-            integers: &STRICT_INT_THRESHOLDS,
-        }),
-        "balanced" => Some(PresetDefaults {
-            integers: &BALANCED_INT_THRESHOLDS,
-        }),
-        "relaxed" => Some(PresetDefaults {
-            integers: &RELAXED_INT_THRESHOLDS,
-        }),
-        _ => None,
-    }
-}
 
 /// Unified pure path-based test-file classifier (zero filesystem probing).
 pub fn is_test_path(path: &Path) -> bool {
@@ -104,7 +76,10 @@ pub fn profile_rules(profile: &str) -> Option<Vec<String>> {
     }
 }
 
-pub fn ignored_relative_paths(patterns: &[String], paths: &[String]) -> Result<BTreeSet<String>> {
+pub(super) fn ignored_relative_paths(
+    patterns: &[String],
+    paths: &[String],
+) -> Result<BTreeSet<String>> {
     if patterns.is_empty() {
         return Ok(BTreeSet::new());
     }
@@ -112,7 +87,10 @@ pub fn ignored_relative_paths(patterns: &[String], paths: &[String]) -> Result<B
     let root = Path::new("");
     Ok(paths
         .iter()
-        .filter(|path| ignores.matches(Path::new(path.as_str()), root))
+        .filter(|path| {
+            let normalized = crate::pathing::normalize_control_path(path);
+            ignores.matches(Path::new(&normalized), root)
+        })
         .cloned()
         .collect())
 }

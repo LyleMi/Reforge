@@ -15,21 +15,52 @@ pub struct EntityRef {
 
 impl EntityRef {
     pub fn new(key: impl Into<String>, path: impl Into<String>, symbol: Option<String>) -> Self {
-        Self {
+        let mut entity = Self {
             key: key.into(),
-            path: canonical_path(&path.into()),
-            symbol: symbol.filter(|value| !value.is_empty()),
-        }
+            path: path.into(),
+            symbol,
+        };
+        entity.canonicalize();
+        entity
+    }
+
+    fn canonicalize(&mut self) {
+        canonicalize_path_and_symbol(&mut self.path, &mut self.symbol);
     }
 
     pub(crate) fn identity(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.key,
-            canonical_path(&self.path),
-            self.symbol.as_deref().unwrap_or_default()
-        )
+        let mut out = String::new();
+        encode_identity_part(&mut out, &self.key);
+        encode_identity_part(&mut out, &canonical_path(&self.path));
+        encode_identity_part(
+            &mut out,
+            self.symbol
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_default(),
+        );
+        out
     }
+}
+
+fn canonicalize_path_and_symbol(path: &mut String, symbol: &mut Option<String>) {
+    *path = canonical_path(path);
+    if symbol
+        .as_deref()
+        .is_some_and(|value| value.trim().is_empty())
+    {
+        *symbol = None;
+    }
+}
+
+pub(crate) fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
+}
+
+fn encode_identity_part(out: &mut String, part: &str) {
+    use std::fmt::Write as _;
+
+    let _ = write!(out, "{}:{part};", part.len());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -47,17 +78,11 @@ impl Subject {
         match &mut self {
             Self::Repository => {}
             Self::Directory { entity } | Self::File { entity } | Self::Symbol { entity } => {
-                entity.path = canonical_path(&entity.path);
-                if entity.symbol.as_deref() == Some("") {
-                    entity.symbol = None;
-                }
+                entity.canonicalize();
             }
             Self::Group { members } => {
                 for member in &mut *members {
-                    member.path = canonical_path(&member.path);
-                    if member.symbol.as_deref() == Some("") {
-                        member.symbol = None;
-                    }
+                    member.canonicalize();
                 }
                 members.sort();
                 members.dedup();
@@ -75,14 +100,13 @@ impl Subject {
             Self::Group { members } => {
                 let ordered = members
                     .iter()
-                    .map(|m| (m.key.as_str(), canonical_path(&m.path), m.symbol.as_deref()))
+                    .map(EntityRef::identity)
                     .collect::<BTreeSet<_>>();
-                let joined = ordered
-                    .into_iter()
-                    .map(|(key, path, sym)| format!("{key}:{path}:{}", sym.unwrap_or_default()))
-                    .collect::<Vec<_>>()
-                    .join("|");
-                format!("group:{joined}")
+                let mut out = String::from("group:");
+                for member in ordered {
+                    encode_identity_part(&mut out, &member);
+                }
+                out
             }
         }
     }
@@ -115,6 +139,10 @@ pub struct Location {
 }
 
 impl Location {
+    fn canonicalize(&mut self) {
+        canonicalize_path_and_symbol(&mut self.path, &mut self.symbol);
+    }
+
     pub fn display(&self) -> String {
         let base = match self.line {
             Some(line) => format!("{}:{line}", self.path),
@@ -163,6 +191,22 @@ pub struct Measurement {
     pub unit: String,
 }
 
+impl Measurement {
+    pub fn cmp_canonical(&self, other: &Self) -> std::cmp::Ordering {
+        self.name
+            .cmp(&other.name)
+            .then_with(|| self.unit.cmp(&other.unit))
+            .then_with(|| normalize_zero(self.value).total_cmp(&normalize_zero(other.value)))
+            .then_with(|| match (self.threshold, other.threshold) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (Some(a), Some(b)) => normalize_zero(a).total_cmp(&normalize_zero(b)),
+            })
+            .then_with(|| self.comparison.cmp(&other.comparison))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evidence {
@@ -185,6 +229,10 @@ impl Evidence {
             measurements: Vec::new(),
             locations: Vec::new(),
         }
+    }
+
+    pub fn is_canonically_equivalent(&self, other: &Self) -> bool {
+        crate::fingerprint::evidence_digest(self) == crate::fingerprint::evidence_digest(other)
     }
 }
 
@@ -247,6 +295,11 @@ impl Issue {
             mut evidence,
         } = input;
         let subject = subject.canonicalized();
+        for item in &mut evidence {
+            for location in &mut item.locations {
+                location.canonicalize();
+            }
+        }
         evidence.sort_by(|left, right| left.id.cmp(&right.id));
         let mut issue = Self {
             id: issue_id(&family, &subject),

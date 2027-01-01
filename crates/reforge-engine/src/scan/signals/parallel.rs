@@ -1,12 +1,14 @@
 use anyhow::Result;
 
-use crate::detectors::{
-    dependency_graph::DependencyGraphScan, scan_parsed_dependency_graph_report,
-};
+use crate::detectors::dependency_graph::DependencyGraphScan;
+use crate::detectors::structure::StructureScanOutput;
 use crate::model::{DetectedEvidence, Rule};
 
-use super::super::{ExecutionPlan, WorkspaceIndex};
-use super::{ScanSignalContext, build_structure_options};
+use super::super::ExecutionPlan;
+use super::{
+    ScanSignalContext, execute_agent_signals_stage, execute_dep_graph_stage,
+    execute_duplicate_files_stage, execute_file_hygiene_stage, execute_structure_stage,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct StageSelection {
@@ -37,71 +39,42 @@ impl StageSelection {
     }
 }
 
-struct ParallelStageResults {
-    file_hygiene: Option<Vec<DetectedEvidence>>,
-    structure: Option<Result<Vec<DetectedEvidence>>>,
-    duplicate_files: Option<Vec<DetectedEvidence>>,
-    dep_graph: Option<DependencyGraphScan>,
-    agent_signals: Option<Vec<DetectedEvidence>>,
+pub(super) struct StageOutputs {
+    pub(super) file_hygiene: Option<Vec<DetectedEvidence>>,
+    pub(super) structure: Option<Result<StructureScanOutput>>,
+    pub(super) duplicate_files: Option<Vec<DetectedEvidence>>,
+    pub(super) dep_graph: Option<DependencyGraphScan>,
+    pub(super) agent_signals: Option<Vec<DetectedEvidence>>,
 }
 
 pub(super) fn run_parallel_stages(
     ctx: &mut ScanSignalContext<'_>,
     stages: StageSelection,
-) -> Result<()> {
+) -> StageOutputs {
     ctx.progress.report(&format!(
         "Analyzing selected signals across {} files",
         ctx.scan.codebase_sources.len()
     ));
-    let results = execute_scoped_stages(ctx, stages);
-    merge_parallel_results(ctx.scan, results)
-}
-
-fn join_stage<T>(handle: Option<std::thread::ScopedJoinHandle<'_, T>>, name: &str) -> Option<T> {
-    handle.map(|h| {
-        h.join()
-            .unwrap_or_else(|_| panic!("{name} detector worker panicked"))
-    })
-}
-
-fn execute_scoped_stages(
-    ctx: &ScanSignalContext<'_>,
-    stages: StageSelection,
-) -> ParallelStageResults {
-    let (root, args, architecture, plan) = (ctx.root, ctx.args, ctx.architecture, ctx.plan);
-    let parsed = &ctx.scan.parsed_sources;
-    let sources = &ctx.scan.codebase_sources;
+    let inputs = ctx.stage_inputs();
 
     std::thread::scope(|scope| {
-        let h_file_hygiene = stages.file_hygiene.then(|| {
-            let max_file_lines = args.thresholds.max_file_lines;
-            scope.spawn(move || {
-                crate::detectors::file_hygiene::scan_file_hygiene(sources, max_file_lines, |rule| {
-                    plan.wants(rule)
-                })
-            })
-        });
-        let h_structure = stages.structure.then(|| {
-            let options = build_structure_options(args);
-            scope
-                .spawn(move || crate::detectors::structure::scan_parsed_structure(parsed, &options))
-        });
-        let h_dup = stages.duplicate_files.then(|| {
-            let min_lines = args.min_duplicate_file_lines;
-            scope.spawn(move || crate::detectors::duplicate_files::scan(sources, min_lines))
-        });
-        let h_dep_graph = stages.dep_graph.then(|| {
-            scope.spawn(move || scan_parsed_dependency_graph_report(sources, parsed, root))
-        });
-        let h_agent = stages.agent_signals.then(|| {
-            scope.spawn(move || {
-                let facts = crate::facts::extract_workspace_facts(root, parsed, sources);
-                crate::detectors::agent_signals::scan_agent_signals(&facts, architecture, |rule| {
-                    plan.wants(rule)
-                })
-            })
-        });
-        ParallelStageResults {
+        let h_file_hygiene = stages
+            .file_hygiene
+            .then(|| scope.spawn(move || execute_file_hygiene_stage(inputs)));
+        let h_structure = stages
+            .structure
+            .then(|| scope.spawn(move || execute_structure_stage(inputs)));
+        let h_dup = stages
+            .duplicate_files
+            .then(|| scope.spawn(move || execute_duplicate_files_stage(inputs)));
+        let h_dep_graph = stages
+            .dep_graph
+            .then(|| scope.spawn(move || execute_dep_graph_stage(inputs)));
+        let h_agent = stages
+            .agent_signals
+            .then(|| scope.spawn(move || execute_agent_signals_stage(inputs)));
+
+        StageOutputs {
             file_hygiene: join_stage(h_file_hygiene, "file_hygiene"),
             structure: join_stage(h_structure, "structure"),
             duplicate_files: join_stage(h_dup, "duplicate_files"),
@@ -111,24 +84,9 @@ fn execute_scoped_stages(
     })
 }
 
-fn merge_parallel_results(scan: &mut WorkspaceIndex, results: ParallelStageResults) -> Result<()> {
-    if let Some(detections) = results.file_hygiene {
-        scan.detections.extend(detections);
-    }
-    if let Some(detections) = results.structure {
-        scan.detections.extend(detections?);
-    }
-    if let Some(detections) = results.duplicate_files {
-        scan.detections.extend(detections);
-    }
-    if let Some(dependency_scan) = results.dep_graph {
-        scan.unresolved_dependency_edges = dependency_scan.unresolved_edges;
-        scan.unresolved_dependency_edges_by_file = dependency_scan.unresolved_by_file;
-        scan.dependency_graph = dependency_scan.snapshot;
-        scan.detections.extend(dependency_scan.detections);
-    }
-    if let Some(detections) = results.agent_signals {
-        scan.detections.extend(detections);
-    }
-    Ok(())
+fn join_stage<T>(handle: Option<std::thread::ScopedJoinHandle<'_, T>>, name: &str) -> Option<T> {
+    handle.map(|h| {
+        h.join()
+            .unwrap_or_else(|_| panic!("{name} detector worker panicked"))
+    })
 }

@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
-use crate::lang::{IDENTIFIER_KIND, decode_ast_string_literal};
+use crate::lang::{
+    IDENTIFIER_KIND, decode_ast_string_literal, is_comment_node_kind, push_named_children,
+};
 use crate::pathing::normalize_lookup_path;
 
 pub(super) fn identifier_like(value: &str) -> bool {
@@ -25,11 +27,23 @@ pub(super) fn javascript_import_specifiers(tree: &Tree, source: &str) -> Vec<Str
                     specifiers.push(spec);
                 }
             }
+            "import_require_clause" => {
+                let src = node.child_by_field_name("source").or_else(|| {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor)
+                        .find(|child| child.kind() == "string")
+                });
+                if let Some(src) = src
+                    && let Some(spec) = decode_ast_string_literal(src, source)
+                {
+                    specifiers.push(spec);
+                }
+            }
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function")
                     && is_js_import_or_require(func, source)
                     && let Some(args) = node.child_by_field_name("arguments")
-                    && let Some(first_arg) = args.named_child(0)
+                    && let Some(first_arg) = first_non_comment_named_child(args)
                     && first_arg.kind() == "string"
                     && let Some(spec) = decode_ast_string_literal(first_arg, source)
                 {
@@ -38,11 +52,15 @@ pub(super) fn javascript_import_specifiers(tree: &Tree, source: &str) -> Vec<Str
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.named_children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev());
+        push_named_children(node, &mut stack);
     }
     specifiers
+}
+
+fn first_non_comment_named_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|child| !is_comment_node_kind(child.kind()))
 }
 
 fn is_js_import_or_require(func: Node<'_>, source: &str) -> bool {
@@ -94,9 +112,7 @@ pub(super) fn python_import_statements(tree: &Tree, source: &str) -> Vec<PythonI
             }
             _ => {}
         }
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.named_children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev());
+        push_named_children(node, &mut stack);
     }
     imports
 }
@@ -178,19 +194,27 @@ pub(super) fn python_local_search_roots(
         }
     };
 
-    let mut dir = normalize_lookup_path(base_dir);
+    let normalized_base = normalize_lookup_path(base_dir);
+    let base_is_package = index.contains_key(&normalized_base.join("__init__.py"));
+    let mut dir = normalized_base.clone();
+    let mut outermost_pkg_root = None;
     while index.contains_key(&dir.join("__init__.py")) {
         if let Some(parent) = dir.parent() {
             let parent_buf = parent.to_path_buf();
-            push_unique(parent_buf.clone());
+            outermost_pkg_root = Some(parent_buf.clone());
             dir = parent_buf;
         } else {
             break;
         }
     }
+    if let Some(pkg_root) = outermost_pkg_root {
+        push_unique(pkg_root);
+    }
     push_unique(root.to_path_buf());
     push_unique(root.join("src"));
-    push_unique(base_dir.to_path_buf());
+    if !base_is_package {
+        push_unique(normalized_base);
+    }
     roots
 }
 

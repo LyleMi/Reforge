@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use globset::Glob;
+use globset::GlobBuilder;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) struct ArchitectureConfig {
     pub(crate) layers: Vec<LayerRuleConfig>,
     pub(crate) capabilities: Vec<CapabilityRuleConfig>,
-    pub(crate) ratchets: SurfaceRatchetConfig,
+    pub(crate) ratchets: SurfaceRatchets,
 }
 
 impl ArchitectureConfig {
@@ -72,12 +72,18 @@ pub(crate) enum CapabilityAstPatternConfig {
     },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-pub(crate) struct SurfaceRatchetConfig {
-    pub(crate) forbid_new_cli_flags: bool,
-    pub(crate) forbid_new_env_vars: bool,
-    pub(crate) forbid_new_compat_branches: bool,
+pub struct SurfaceRatchets {
+    pub forbid_new_cli_flags: bool,
+    pub forbid_new_env_vars: bool,
+    pub forbid_new_compat_branches: bool,
+}
+
+impl SurfaceRatchets {
+    pub const fn any_enabled(self) -> bool {
+        self.forbid_new_cli_flags || self.forbid_new_env_vars || self.forbid_new_compat_branches
+    }
 }
 
 pub(super) fn validate_architecture_config(config: &ArchitectureConfig) -> Result<()> {
@@ -236,7 +242,14 @@ fn validate_capability_ast_pattern(
 
 fn validate_globs(patterns: &[String], field: &str) -> Result<()> {
     for pattern in patterns {
-        if let Err(error) = Glob::new(pattern) {
+        let normalized = crate::pathing::normalize_glob_pattern(pattern);
+        if normalized.is_empty() {
+            bail!("invalid empty glob `{pattern}` in {field}");
+        }
+        if let Err(error) = GlobBuilder::new(&normalized)
+            .backslash_escape(false)
+            .build()
+        {
             bail!("invalid glob `{pattern}` in {field}: {error}");
         }
     }
@@ -321,5 +334,36 @@ forbid-ast-patterns = [
                 .to_string()
                 .contains("min-keys")
         );
+    }
+
+    #[test]
+    fn rejects_empty_after_normalization_globs_and_accepts_normalized_variants() {
+        for bad in ["", "/", "./", r"\", "././"] {
+            let cfg: ArchitectureConfig = toml::from_str(&format!(
+                r#"
+[[layers]]
+name = "empty-glob"
+from = [{bad:?}]
+forbid-import = ["crate::cli"]
+"#
+            ))
+            .unwrap();
+            let err = validate_architecture_config(&cfg).unwrap_err().to_string();
+            assert!(
+                err.contains("invalid empty glob"),
+                "expected empty-glob rejection for {bad:?}, got: {err}"
+            );
+        }
+
+        let valid: ArchitectureConfig = toml::from_str(
+            r#"
+[[layers]]
+name = "normalized-glob"
+from = ["./src\\core/**/"]
+forbid-import = ["crate::cli"]
+"#,
+        )
+        .unwrap();
+        validate_architecture_config(&valid).unwrap();
     }
 }

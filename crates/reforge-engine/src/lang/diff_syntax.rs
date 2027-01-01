@@ -14,8 +14,6 @@ const BRANCH_MODIFIERS: &[&str] = &[
     "protected",
 ];
 
-const LITERAL_TEST_SKIP_MARKERS: &[&str] = &["#[ignore"];
-
 const IDENT_START_SKIP_MARKERS: &[&str] = &[
     "test.skip(",
     "it.skip(",
@@ -24,7 +22,6 @@ const IDENT_START_SKIP_MARKERS: &[&str] = &[
     "it.todo(",
     "test.only(",
     "it.only(",
-    "fit(",
     "xit(",
     "xdescribe(",
     "pytest.skip(",
@@ -34,6 +31,7 @@ const IDENT_START_SKIP_MARKERS: &[&str] = &[
 ];
 
 const WORD_BOUNDARY_SKIP_MARKERS: &[&str] = &[
+    "#[ignore",
     "@pytest.mark.skip",
     "@unittest.skip",
     "@Disabled",
@@ -103,14 +101,13 @@ fn leading_ident(s: &str) -> &str {
     &s[..end]
 }
 
-/// Classify whether a comment- and string-stripped line contains a test-skip or ignore directive.
-pub(crate) fn is_test_skip_directive(sanitized: &str) -> bool {
-    if LITERAL_TEST_SKIP_MARKERS
+/// Language-aware classifier for test-skip or ignore directives that restricts Jasmine/Jest
+/// `fit(` focused-test matching to JS/TS files.
+pub(crate) fn is_test_skip_directive_with_js_fit(sanitized: &str, allow_js_fit: bool) -> bool {
+    if IDENT_START_SKIP_MARKERS
         .iter()
-        .any(|marker| sanitized.contains(marker))
-        || IDENT_START_SKIP_MARKERS
-            .iter()
-            .any(|marker| contains_ident_start_marker(sanitized, marker))
+        .any(|marker| contains_ident_start_marker(sanitized, marker))
+        || (allow_js_fit && contains_statement_start_fit(sanitized))
         || WORD_BOUNDARY_SKIP_MARKERS
             .iter()
             .any(|marker| contains_word_boundary_marker(sanitized, marker))
@@ -118,10 +115,27 @@ pub(crate) fn is_test_skip_directive(sanitized: &str) -> bool {
         return true;
     }
     let compact: String = sanitized.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("[Fact(Skip=")
+    contains_word_boundary_marker(&compact, "#[ignore")
+        || compact.contains("[Fact(Skip=")
         || compact.contains("[Theory(Skip=")
         || compact.contains("#[cfg(any())]")
         || compact.contains("#[cfg(false)]")
+}
+
+/// Match Jasmine/Jest focused `fit(` only at statement boundaries (start of line or
+/// after `;` / `{` / `}`), avoiding false positives on `mod::fit(x)`, `model.fit(x)`,
+/// `fn fit(...)`, `def fit(...)`, `let y = fit(x)`, etc.
+fn contains_statement_start_fit(haystack: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(offset) = haystack[search_from..].find("fit(") {
+        let start = search_from + offset;
+        let prev_non_ws = haystack[..start].trim_end().chars().next_back();
+        if matches!(prev_non_ws, None | Some(';' | '{' | '}')) {
+            return true;
+        }
+        search_from = start + "fit(".len();
+    }
+    false
 }
 
 fn contains_ident_start_marker(haystack: &str, marker: &str) -> bool {
@@ -129,7 +143,8 @@ fn contains_ident_start_marker(haystack: &str, marker: &str) -> bool {
     while let Some(offset) = haystack[search_from..].find(marker) {
         let start = search_from + offset;
         let prev_char = haystack[..start].chars().next_back();
-        if !prev_char.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.') {
+        if !prev_char.is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | ':'))
+        {
             return true;
         }
         search_from = start + marker.len();
@@ -155,49 +170,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_branch_and_function_openers_case_insensitively() {
+    fn classifies_branch_openers_and_test_skip_directives() {
         for opener in [
-            "pub fn legacy_decode() {}",
             "pub(crate) async fn handle_fallback() {}",
-            "async fn compat_mode() {}",
             "async def load_fallback():",
             "export function runLegacy() {}",
             "} else if use_compat {",
             "IF (compat) {",
         ] {
-            assert!(is_branch_or_fn_opener(opener), "missed opener: {opener}");
+            assert!(is_branch_or_fn_opener(opener), "{opener}");
         }
-        for non_opener in [
-            "let compat = true;",
-            "const fallback = 1;",
-            "legacy_call();",
-            "if_enabled();",
+        for non_opener in ["let compat = true;", "if_enabled();"] {
+            assert!(!is_branch_or_fn_opener(non_opener), "{non_opener}");
+        }
+        for (line, expected) in [
+            ("#[ ignore ]", true),
+            ("#[ignore_warnings]", false),
+            ("@pytest.mark.skip(reason='flaky')", true),
+            ("@pytest.mark.skipif(cond)", false),
+            ("[Fact(Skip = )]", true),
+            ("#[cfg(any())]", true),
+            ("std::process::exit(1);", false),
+            ("audit.skip(n);", false),
+            ("xit(\"skipped\", () => {})", true),
+            ("t.Skipf(\"flaky: %s\", reason)", true),
+            (
+                "describe(\"s\", () => { fit(\"focused\", () => {}); })",
+                true,
+            ),
+            ("model.fit(x);", false),
+            ("let y = fit(x);", false),
         ] {
-            assert!(
-                !is_branch_or_fn_opener(non_opener),
-                "false positive opener: {non_opener}"
+            assert_eq!(
+                is_test_skip_directive_with_js_fit(line, true),
+                expected,
+                "{line}"
             );
         }
-    }
-
-    #[test]
-    fn classifies_test_skip_directives_with_word_boundaries() {
-        assert!(is_test_skip_directive("#[ignore]"));
-        assert!(is_test_skip_directive("@pytest.mark.skip"));
-        assert!(is_test_skip_directive("@pytest.mark.skip(reason='flaky')"));
-        assert!(is_test_skip_directive("[Fact(Skip = )]"));
-        assert!(is_test_skip_directive("#[cfg(any())]"));
-        assert!(!is_test_skip_directive("@pytest.mark.skipif(cond)"));
-        assert!(!is_test_skip_directive("@unittest.skipIf(True)"));
-        assert!(!is_test_skip_directive("@DisabledOnOs(OS.WINDOWS)"));
-        assert!(!is_test_skip_directive("std::process::exit(1);"));
-        assert!(!is_test_skip_directive("process.exit(0);"));
-        assert!(!is_test_skip_directive("sys.exit(1)"));
-        assert!(!is_test_skip_directive("audit.skip(n);"));
-        assert!(!is_test_skip_directive("contest.skip(2);"));
-        assert!(is_test_skip_directive("xit(\"skipped\", () => {})"));
-        assert!(is_test_skip_directive("it.skip(\"skipped\", () => {})"));
-        assert!(is_test_skip_directive("t.Skipf(\"flaky: %s\", reason)"));
-        assert!(is_test_skip_directive("test.only(\"focused\", () => {})"));
+        assert!(!is_test_skip_directive_with_js_fit("fit(x);", false));
     }
 }

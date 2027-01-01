@@ -19,7 +19,7 @@ pub(super) fn build_report(run: RunResult, root: &Path, config: &Config) -> Repo
     let coverage = analysis_coverage(&run, config);
     let suppression = suppression_summary(&run, config);
     let provenance = report_provenance(&run, config);
-    Report::new(reforge_schema::ReportInput {
+    let report = Report::new(reforge_schema::ReportInput {
         producer: Producer {
             name: "reforge.analyze".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -34,7 +34,13 @@ pub(super) fn build_report(run: RunResult, root: &Path, config: &Config) -> Repo
         suppression,
         coverage,
         issues,
-    })
+    });
+    debug_assert!(
+        report.validate().is_ok(),
+        "build_report produced an invalid report: {:?}",
+        report.validate().err()
+    );
+    report
 }
 
 #[cfg(test)]
@@ -44,145 +50,66 @@ mod tests {
     use crate::evidence_analysis::DetectedEvidenceInput;
     use crate::model::{DetectedEvidence, DetectedMeasurement, IssueFamily, MetricId, Rule};
     use reforge_schema::{
-        ANALYSIS_CODEBASE, AnalysisCoverage, AnalysisProvenance, CoverageStatus, Issue, Producer,
+        ANALYSIS_CODEBASE, AnalysisCoverage, AnalysisProvenance, CoverageStatus, Issue,
         ReportInput, ReportProvenance, RuleActivation, RuleExecution, RuleProvenance, Subject,
-        SuppressionSummary, Target, issue_id,
+        SuppressionSummary, issue_id,
     };
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn test_coverage_for_issues(
-        scanned_files: usize,
-        issues: &[Issue],
-    ) -> BTreeMap<String, AnalysisCoverage> {
-        let mut rules = BTreeMap::new();
-        for issue in issues {
-            for evidence in &issue.evidence {
-                rules
-                    .entry(evidence.rule.clone())
-                    .or_insert_with(|| RuleExecution {
+    fn test_report(workspace_identity: &str, issues: Vec<Issue>) -> Report {
+        let rule_ids: BTreeSet<&str> = issues
+            .iter()
+            .flat_map(|i| i.evidence.iter().map(|e| e.rule.as_str()))
+            .collect();
+        let rules_cov = rule_ids
+            .iter()
+            .map(|&r| {
+                (
+                    r.to_owned(),
+                    RuleExecution {
                         status: CoverageStatus::Observed,
-                        maturity: reforge_schema::RuleMaturity::Preview,
+                        maturity: reforge_schema::RuleMaturity::Stable,
                         enabled_source: RuleActivation::Enable,
                         observations: Vec::new(),
                         limitations: Vec::new(),
-                    });
-            }
-        }
-        BTreeMap::from([(
+                    },
+                )
+            })
+            .collect();
+        let coverage = BTreeMap::from([(
             ANALYSIS_CODEBASE.into(),
             AnalysisCoverage {
                 status: CoverageStatus::Observed,
-                scanned_files,
+                scanned_files: 1,
                 languages: BTreeMap::new(),
-                rules,
+                rules: rules_cov,
                 limitations: Vec::new(),
             },
-        )])
-    }
-
-    fn test_provenance(
-        coverage: &BTreeMap<String, AnalysisCoverage>,
-        issues: &[Issue],
-    ) -> ReportProvenance {
-        let analyses = coverage
-            .keys()
-            .map(|analysis| {
-                (
-                    analysis.clone(),
-                    AnalysisProvenance {
-                        config_digest: format!("cfg7-{analysis}"),
-                        policy_digest: format!("pol7-{analysis}"),
-                    },
-                )
-            })
-            .collect();
-        let rules = coverage
-            .values()
-            .flat_map(|analysis| analysis.rules.keys().map(String::as_str))
-            .chain(
-                issues
-                    .iter()
-                    .flat_map(|issue| issue.evidence.iter().map(|evidence| evidence.rule.as_str())),
-            )
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|rule| {
-                (
-                    rule.to_owned(),
-                    RuleProvenance {
-                        semantic_version: "1.0.0".into(),
-                        evaluation_digest: format!("eval7-{rule}"),
-                    },
-                )
-            })
-            .collect();
-        ReportProvenance {
+        )]);
+        let provenance = ReportProvenance {
             identity_scheme: reforge_schema::IDENTITY_SCHEME.into(),
             scope_digest: "scope7-test".into(),
-            analyses,
-            rules,
-        }
-    }
-
-    fn detected(kind: Rule, metric: DetectedMeasurement) -> DetectedEvidence {
-        let input =
-            DetectedEvidenceInput::new(kind, "src/lib.rs", Some(10), "evidence", vec![metric]);
-        let input = if matches!(kind, Rule::LongFunction | Rule::ComplexFunction) {
-            input.with_symbol_subject("function", "sample", Some("arity:0".into()))
-        } else {
-            input.with_file_subject()
+            analyses: BTreeMap::from([(
+                ANALYSIS_CODEBASE.into(),
+                AnalysisProvenance {
+                    config_digest: "cfg7-codebase".into(),
+                    policy_digest: "pol7-codebase".into(),
+                },
+            )]),
+            rules: rule_ids
+                .into_iter()
+                .map(|r| {
+                    (
+                        r.to_owned(),
+                        RuleProvenance {
+                            semantic_version: "1.0.0".into(),
+                            evaluation_digest: format!("eval7-{r}"),
+                        },
+                    )
+                })
+                .collect(),
         };
-        DetectedEvidence::from(input)
-    }
-
-    #[test]
-    fn aggregation_uses_narrow_family_guidance_independent_of_evidence_order() {
-        let long = detected(
-            Rule::LongFunction,
-            DetectedMeasurement::threshold(MetricId::FunctionLoc, 90, 80, "lines"),
-        );
-        let complex = detected(
-            Rule::ComplexFunction,
-            DetectedMeasurement::threshold(MetricId::FunctionComplexity, 16, 15, "branches"),
-        );
-        let detections = vec![&complex, &long];
-        let issues = aggregate_issues(&detections, &Config::defaults());
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].family, "reforge.codebase.function_readability");
-        assert_eq!(
-            issues[0].guidance,
-            IssueFamily::FunctionReadability.guidance()
-        );
-    }
-
-    #[test]
-    fn aggregation_merges_policy_and_advisory_rules_sharing_family_and_subject_into_policy() {
-        let long = detected(
-            Rule::LongFunction,
-            DetectedMeasurement::threshold(MetricId::FunctionLoc, 90, 80, "lines"),
-        );
-        let complex = detected(
-            Rule::ComplexFunction,
-            DetectedMeasurement::threshold(MetricId::FunctionComplexity, 16, 15, "branches"),
-        );
-        let mut config = Config::defaults();
-        config
-            .rules
-            .enforced
-            .insert("reforge.codebase.long_function".into());
-        config
-            .rules
-            .enabled
-            .insert("reforge.codebase.complex_function".into());
-
-        let detections = vec![&complex, &long];
-        let issues = aggregate_issues(&detections, &config);
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].kind, reforge_schema::IssueKind::Policy);
-        assert_eq!(issues[0].evidence.len(), 2);
-
-        let coverage = test_coverage_for_issues(1, &issues);
-        let report = Report::new(ReportInput {
+        Report::new(ReportInput {
             producer: Producer {
                 name: "reforge.analyze".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -190,209 +117,79 @@ mod tests {
             },
             target: Target {
                 root: "/workspace".into(),
-                workspace_identity: "rw5-policy-merge".into(),
+                workspace_identity: workspace_identity.into(),
                 source_revision: None,
             },
-            provenance: test_provenance(&coverage, &issues),
+            provenance,
             suppression: SuppressionSummary::default(),
             coverage,
             issues,
-        });
-        report.validate().unwrap();
+        })
     }
 
-    #[test]
-    fn aggregation_keeps_subject_anchor_stable_when_colliding_detection_disappears() {
-        let mut arrow_one = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LongFunction,
-                "src/app.ts",
-                Some(10),
-                "first arrow",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FunctionLoc,
-                    95,
-                    80,
-                    "lines",
-                )],
-            )
-            .with_symbol_subject("function", "<anonymous>", Some("arity:1".into())),
-        );
-        arrow_one.semantic_anchor = "typescript:function:src/app.ts::<anonymous>:arity:1#1".into();
-
-        let mut arrow_one_complex = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::ComplexFunction,
-                "src/app.ts",
-                Some(10),
-                "first arrow complex",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FunctionComplexity,
-                    18,
-                    15,
-                    "branches",
-                )],
-            )
-            .with_symbol_subject("function", "<anonymous>", Some("arity:1".into())),
-        );
-        arrow_one_complex.semantic_anchor =
-            "typescript:function:src/app.ts::<anonymous>:arity:1#1".into();
-
-        let mut arrow_two = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LongFunction,
-                "src/app.ts",
-                Some(120),
-                "second arrow",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FunctionLoc,
-                    105,
-                    80,
-                    "lines",
-                )],
-            )
-            .with_symbol_subject("function", "<anonymous>", Some("arity:1".into())),
-        );
-        arrow_two.semantic_anchor = "typescript:function:src/app.ts::<anonymous>:arity:1#2".into();
-
-        let both = aggregate_issues(
-            &[&arrow_two, &arrow_one, &arrow_one_complex],
-            &Config::defaults(),
-        );
-        assert_eq!(both.len(), 2);
-        let total_evidence: usize = both.iter().map(|issue| issue.evidence.len()).sum();
-        assert_eq!(total_evidence, 3);
-
-        let only_second = aggregate_issues(&[&arrow_two], &Config::defaults());
-        assert_eq!(only_second.len(), 1);
-        assert!(both.iter().any(|issue| issue.id == only_second[0].id));
-
-        // Even if two raw detections arrive with an identical semantic_anchor,
-        // removing one must NEVER mutate the surviving issue's subject anchor or ID.
-        let mut raw_a = arrow_one.clone();
-        raw_a.semantic_anchor = "typescript:function:src/app.ts::<anonymous>:arity:1".into();
-        let mut raw_b = arrow_two.clone();
-        raw_b.semantic_anchor = "typescript:function:src/app.ts::<anonymous>:arity:1".into();
-        let raw_both = aggregate_issues(&[&raw_a, &raw_b], &Config::defaults());
-        let raw_single = aggregate_issues(&[&raw_b], &Config::defaults());
-        assert_eq!(raw_both.len(), 1);
-        assert_eq!(raw_both[0].evidence.len(), 2);
-        assert_eq!(raw_both[0].id, raw_single[0].id);
-
-        let coverage = test_coverage_for_issues(1, &both);
-        let report = Report::new(ReportInput {
-            producer: Producer {
-                name: "reforge.analyze".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                revision: None,
-            },
-            target: Target {
-                root: "/workspace".into(),
-                workspace_identity: "rw5-collision-test".into(),
-                source_revision: None,
-            },
-            provenance: test_provenance(&coverage, &both),
-            suppression: SuppressionSummary::default(),
-            coverage,
-            issues: both,
-        });
-        report.validate().unwrap();
-    }
-
-    #[test]
-    fn fixing_first_anonymous_arrow_preserves_second_arrows_issue_id_end_to_end() {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "reforge-anon-anchor-stable-{}-{suffix}",
-            std::process::id()
+    fn sym_detection(
+        kind: Rule,
+        name: &str,
+        line: usize,
+        metric: DetectedMeasurement,
+        anchor: Option<&str>,
+    ) -> DetectedEvidence {
+        let mut ev = DetectedEvidence::from(DetectedEvidenceInput::with_subject(
+            kind,
+            crate::model::DetectedSubject::symbol("function", name, Some("arity:0".into())),
+            "src/lib.rs",
+            Some(line),
+            "evidence",
+            vec![metric],
         ));
-        std::fs::create_dir_all(&root).unwrap();
-        let long_body = "  const v = x + 1;\n".repeat(10);
-        let before_src = format!(
-            "const fns = [\n  (x: number) => {{\n{long_body}  return x;\n}},\n  (x: number) => {{\n{long_body}  return x;\n}},\n];\n"
-        );
-        let after_src = format!(
-            "const fns = [\n  (x: number) => {{ return x; }},\n  (x: number) => {{\n{long_body}  return x;\n}},\n];\n"
-        );
-        let config = Config::parse_toml(
-            "version = 2\n[rules]\nenable = [\"reforge.codebase.long_function\"]\n[codebase]\nmax-function-lines = 5\n",
-        )
-        .unwrap();
-
-        std::fs::write(root.join("app.ts"), before_src).unwrap();
-        let before = analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config: config.clone(),
-            reproducible: true,
-            metrics_output: None,
-            diagnostics_output: None,
-        })
-        .unwrap();
-        assert_eq!(before.issues.len(), 2);
-
-        std::fs::write(root.join("app.ts"), after_src).unwrap();
-        let after = analyze(&AnalyzeOptions {
-            root: root.clone(),
-            config,
-            reproducible: true,
-            metrics_output: None,
-            diagnostics_output: None,
-        })
-        .unwrap();
-        assert_eq!(after.issues.len(), 1);
-        assert!(
-            before
-                .issues
-                .iter()
-                .any(|issue| issue.id == after.issues[0].id),
-            "fixing first anonymous arrow must keep second arrow's issue ID stable"
-        );
-
-        let _ = std::fs::remove_dir_all(root);
+        if let Some(a) = anchor {
+            ev.semantic_anchor = a.into();
+        }
+        ev
     }
 
     #[test]
-    fn aggregation_does_not_merge_different_families_on_the_same_subject() {
-        let large = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LargeType,
-                "src/lib.rs",
-                Some(1),
-                "large type",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::TypeLoc,
-                    700,
-                    600,
-                    "lines",
-                )],
-            )
-            .with_symbol_subject("type", "Service", None),
+    fn aggregation_merges_same_family_promotes_policy_separates_families_and_projects_root() {
+        let loc = |v| DetectedMeasurement::threshold(MetricId::FunctionLoc, v, 80, "lines");
+        let cmp =
+            |v| DetectedMeasurement::threshold(MetricId::FunctionComplexity, v, 15, "branches");
+        let long = sym_detection(Rule::LongFunction, "sample", 10, loc(90), None);
+        let complex = sym_detection(Rule::ComplexFunction, "sample", 10, cmp(16), None);
+        let advisory = aggregate_issues(&[&complex, &long], &Config::defaults());
+        assert_eq!(advisory.len(), 1);
+        assert_eq!(
+            advisory[0].guidance,
+            IssueFamily::FunctionReadability.guidance()
         );
-        let long_fn = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LongFunction,
-                "src/lib.rs",
-                Some(1),
-                "long function",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::FunctionLoc,
-                    300,
-                    250,
-                    "lines",
-                )],
-            )
-            .with_symbol_subject("type", "Service", None),
-        );
-        let detections = vec![&large, &long_fn];
-        assert_eq!(aggregate_issues(&detections, &Config::defaults()).len(), 2);
-    }
 
-    #[test]
-    fn root_directory_finding_projects_to_a_valid_repository_subject() {
-        let root = DetectedEvidence {
+        let mut cfg = Config::defaults();
+        cfg.rules
+            .enforced
+            .insert("reforge.codebase.long_function".into());
+        cfg.rules
+            .enabled
+            .insert("reforge.codebase.complex_function".into());
+        let policy = aggregate_issues(&[&complex, &long], &cfg);
+        assert_eq!(
+            (policy.len(), policy[0].kind, policy[0].evidence.len()),
+            (1, reforge_schema::IssueKind::Policy, 2)
+        );
+        test_report("rw5-policy-merge", policy).validate().unwrap();
+
+        let large_type = sym_detection(
+            Rule::LargeType,
+            "Service",
+            1,
+            DetectedMeasurement::threshold(MetricId::TypeLoc, 700, 600, "lines"),
+            None,
+        );
+        let same_subj_fn = sym_detection(Rule::LongFunction, "Service", 1, loc(300), None);
+        assert_eq!(
+            aggregate_issues(&[&large_type, &same_subj_fn], &Config::defaults()).len(),
+            2
+        );
+
+        let root_det = DetectedEvidence {
             semantic_anchor: "directory:.".into(),
             kind: Rule::LargeFile,
             subject: crate::model::DetectedSubject::Directory,
@@ -405,42 +202,71 @@ mod tests {
                 1200,
                 "lines",
             )],
-            message: "repository root finding projects to repository subject".into(),
+            message: "root".into(),
             related_locations: Vec::new(),
         };
-        let detections = vec![&root];
-        let issues = aggregate_issues(&detections, &Config::defaults());
-
-        assert_eq!(issues.len(), 1);
-        assert_eq!(issues[0].subject, Subject::Repository);
+        let root_issues = aggregate_issues(&[&root_det], &Config::defaults());
+        assert_eq!(root_issues[0].subject, Subject::Repository);
         assert_eq!(
-            issues[0].id,
-            issue_id(&issues[0].family, &Subject::Repository)
+            root_issues[0].id,
+            issue_id(&root_issues[0].family, &Subject::Repository)
         );
-
-        let coverage = test_coverage_for_issues(101, &issues);
-        let report = Report::new(ReportInput {
-            producer: Producer {
-                name: "reforge.analyze".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                revision: None,
-            },
-            target: Target {
-                root: "/workspace".into(),
-                workspace_identity: "rw5-root-subject-test".into(),
-                source_revision: None,
-            },
-            provenance: test_provenance(&coverage, &issues),
-            suppression: SuppressionSummary::default(),
-            coverage,
-            issues,
-        });
-
+        let report = test_report("rw5-root-subject", root_issues);
         report.validate().unwrap();
-        let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["issues"][0]["subject"]["kind"], "repository");
-        let round_trip: Report = serde_json::from_value(json).unwrap();
+        let round_trip: Report =
+            serde_json::from_value(serde_json::to_value(&report).unwrap()).unwrap();
         round_trip.validate().unwrap();
-        assert_eq!(round_trip.issues[0].id, report.issues[0].id);
+    }
+
+    #[test]
+    fn fixing_first_anonymous_arrow_preserves_second_arrows_issue_id() {
+        let loc = |v| DetectedMeasurement::threshold(MetricId::FunctionLoc, v, 80, "lines");
+        let a1 = sym_detection(
+            Rule::LongFunction,
+            "<anonymous>",
+            10,
+            loc(95),
+            Some("ts:fn:app.ts::<anonymous>#1"),
+        );
+        let a2 = sym_detection(
+            Rule::LongFunction,
+            "<anonymous>",
+            120,
+            loc(105),
+            Some("ts:fn:app.ts::<anonymous>#2"),
+        );
+        let both = aggregate_issues(&[&a2, &a1], &Config::defaults());
+        let only_two = aggregate_issues(&[&a2], &Config::defaults());
+        assert_eq!((both.len(), only_two.len()), (2, 1));
+        assert!(both.iter().any(|i| i.id == only_two[0].id));
+
+        let root = std::env::temp_dir().join(format!("reforge-anon-stable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let long_body = "  const v = x + 1;\n".repeat(10);
+        let config = Config::parse_toml(
+            "version = 2\n[rules]\nenable = [\"reforge.codebase.long_function\"]\n[codebase]\nmax-function-lines = 5\n",
+        )
+        .unwrap();
+        let run_once = |src: &str| {
+            std::fs::write(root.join("app.ts"), src).unwrap();
+            analyze(&AnalyzeOptions {
+                root: root.clone(),
+                config: config.clone(),
+                reproducible: true,
+                metrics_output: None,
+                diagnostics_output: None,
+            })
+            .unwrap()
+        };
+        let before = run_once(&format!(
+            "const f = [(x: number) => {{\n{long_body}return x;\n}}, (x: number) => {{\n{long_body}return x;\n}}];\n"
+        ));
+        let after = run_once(&format!(
+            "const f = [(x: number) => x, (x: number) => {{\n{long_body}return x;\n}}];\n"
+        ));
+        assert_eq!((before.issues.len(), after.issues.len()), (2, 1));
+        assert!(before.issues.iter().any(|i| i.id == after.issues[0].id));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -96,9 +96,10 @@ pub(crate) fn collect_comment_nodes(tree: &Tree) -> Vec<Node<'_>> {
             nodes.push(node);
             continue;
         }
+        let start = stack.len();
         let mut cursor = node.walk();
-        let children: Vec<_> = node.children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev());
+        stack.extend(node.children(&mut cursor));
+        stack[start..].reverse();
     }
     nodes
 }
@@ -133,7 +134,7 @@ pub(crate) fn comment_body(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn clean_block_comment_line(line: &str, is_c_block: bool) -> String {
+pub(crate) fn clean_block_comment_line(line: &str, is_c_block: bool) -> String {
     let trimmed = line.trim();
     let stripped = if is_c_block {
         let without_open = trimmed.strip_prefix("/*").unwrap_or(trimmed).trim_start();
@@ -201,12 +202,98 @@ pub(crate) fn strip_comments_and_strings_in_tree(tree: &Tree, source: &str) -> S
 
 fn collect_comment_and_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>>) {
     let kind = node.kind();
-    if is_comment_node_kind(kind) || is_string_literal_kind(kind) || is_char_literal_kind(kind) {
+    if is_comment_node_kind(kind) || (node.is_named() && is_char_literal_kind(kind)) {
         out.push(node.byte_range());
+        return;
+    }
+    if node.is_named() && is_string_literal_kind(kind) {
+        collect_interpolated_string_ranges(node, out);
         return;
     }
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         collect_comment_and_string_ranges(child, out);
+    }
+}
+
+/// Collect blankable ranges inside a string literal in a single post-order pass.
+/// Returns `true` when the subtree contained at least one interpolation node.
+fn collect_interpolated_string_ranges(node: Node<'_>, out: &mut Vec<Range<usize>>) -> bool {
+    let saved_len = out.len();
+    let mut has_interpolation = false;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if super::specs::is_any_interpolation_node_kind(child.kind()) {
+            has_interpolation = true;
+            collect_comment_and_string_ranges(child, out);
+        } else if child.named_child_count() > 0 {
+            has_interpolation |= collect_interpolated_string_ranges(child, out);
+        } else {
+            out.push(child.byte_range());
+        }
+    }
+    if !has_interpolation {
+        out.truncate(saved_len);
+        out.push(node.byte_range());
+    }
+    has_interpolation
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_and_strip(language: tree_sitter::Language, source: &str) -> String {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        strip_comments_and_strings_in_tree(&tree, source)
+    }
+
+    #[test]
+    fn preserves_executable_code_inside_interpolated_strings_while_blanking_literal_text() {
+        let ts = "const s = `prefix ${test.skip(\"a\", () => {})} suffix`;\nconst plain = `test.skip(\"b\")`;\n";
+        let ts_stripped = parse_and_strip(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), ts);
+        assert_eq!(ts_stripped.len(), ts.len());
+        assert!(ts_stripped.contains("test.skip("), "{ts_stripped}");
+        assert!(!ts_stripped.contains("prefix"), "{ts_stripped}");
+        assert!(!ts_stripped.contains("suffix"), "{ts_stripped}");
+        assert!(!ts_stripped.contains("\"a\""), "{ts_stripped}");
+        assert!(!ts_stripped.contains("\"b\""), "{ts_stripped}");
+        assert_eq!(
+            ts_stripped.matches("test.skip(").count(),
+            1,
+            "{ts_stripped}"
+        );
+
+        let py = "x = f\"prefix {pytest.skip('reason')} suffix\"\ny = f\"pytest.skip('plain')\"\n";
+        let py_stripped = parse_and_strip(tree_sitter_python::LANGUAGE.into(), py);
+        assert_eq!(py_stripped.len(), py.len());
+        assert!(py_stripped.contains("pytest.skip("), "{py_stripped}");
+        assert!(!py_stripped.contains("prefix"), "{py_stripped}");
+        assert!(!py_stripped.contains("reason"), "{py_stripped}");
+        assert_eq!(
+            py_stripped.matches("pytest.skip(").count(),
+            1,
+            "{py_stripped}"
+        );
+
+        let cs = "class T { string S() => $\"prefix {Run(\"inner\")} suffix\"; }\n";
+        let cs_stripped = parse_and_strip(tree_sitter_c_sharp::LANGUAGE.into(), cs);
+        assert_eq!(cs_stripped.len(), cs.len());
+        assert!(cs_stripped.contains("Run("), "{cs_stripped}");
+        assert!(!cs_stripped.contains("prefix"), "{cs_stripped}");
+        assert!(!cs_stripped.contains("inner"), "{cs_stripped}");
+
+        let nested_ts = "const s = `outer ${`inner ${call(\"secret\")}`}`;\n";
+        let nested_stripped = parse_and_strip(
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            nested_ts,
+        );
+        assert_eq!(nested_stripped.len(), nested_ts.len());
+        assert!(nested_stripped.contains("call("), "{nested_stripped}");
+        assert!(!nested_stripped.contains("outer"), "{nested_stripped}");
+        assert!(!nested_stripped.contains("inner"), "{nested_stripped}");
+        assert!(!nested_stripped.contains("secret"), "{nested_stripped}");
     }
 }

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::config::{ArchitectureConfig, LayerRuleConfig};
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::facts::{FileLayerFacts, WorkspaceFacts};
-use crate::model::{DetectedEvidence, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, DetectedSubject, RelatedLocation, Rule};
 
 mod capabilities;
 mod imports;
@@ -70,6 +70,52 @@ impl MatchTarget {
             Self::Call => "calling",
         }
     }
+
+    pub(super) fn emit_violations<'a>(
+        self,
+        rel_path: &str,
+        rule_name: &str,
+        items: impl Iterator<Item = (usize, &'a str)>,
+        forbidden_list: &[String],
+        capability_owners: Option<&[String]>,
+        out: &mut Vec<DetectedEvidence>,
+    ) {
+        if forbidden_list.is_empty() {
+            return;
+        }
+        let key_prefix = match capability_owners {
+            Some(_) => format!("capability:{}", self.key_segment()),
+            None => self.key_segment().to_string(),
+        };
+        let owners_joined = capability_owners.map(|owners| owners.join(", "));
+        let mut ordinals = BTreeMap::<&str, usize>::new();
+        for (line_no, observed) in items {
+            for forbidden in forbidden_list {
+                if !self.matches(observed, forbidden) {
+                    continue;
+                }
+                let ord = next_ordinal(&mut ordinals, forbidden.as_str());
+                let message = match &owners_joined {
+                    Some(owners) => format!(
+                        "architecture capability `{rule_name}` forbids {} `{forbidden}` in {rel_path} outside [{owners}]",
+                        self.verb()
+                    ),
+                    None => format!(
+                        "architecture layer `{rule_name}` forbids {} `{forbidden}` in {rel_path}",
+                        self.verb()
+                    ),
+                };
+                out.push(contract_detection(
+                    rel_path,
+                    line_no,
+                    rule_name,
+                    format_ordinal_key(&key_prefix, forbidden, ord),
+                    message,
+                    Vec::new(),
+                ));
+            }
+        }
+    }
 }
 
 fn check_file_layer_violations(
@@ -83,27 +129,14 @@ fn check_file_layer_violations(
         MatchTarget::Import => &rule.forbid_import,
         MatchTarget::Call => &rule.forbid_call,
     };
-    let mut ordinals = BTreeMap::<&str, usize>::new();
-    for (line_no, observed) in items {
-        for forbidden in forbidden_list {
-            if !target.matches(observed, forbidden) {
-                continue;
-            }
-            let ord = next_ordinal(&mut ordinals, forbidden.as_str());
-            out.push(contract_detection(
-                rel_path,
-                *line_no,
-                &rule.name,
-                format_ordinal_key(target.key_segment(), forbidden, ord),
-                format!(
-                    "architecture layer `{}` forbids {} `{forbidden}` in {rel_path}",
-                    rule.name,
-                    target.verb()
-                ),
-                Vec::new(),
-            ));
-        }
-    }
+    target.emit_violations(
+        rel_path,
+        &rule.name,
+        items.iter().map(|(line, text)| (*line, text.as_str())),
+        forbidden_list,
+        None,
+        out,
+    );
 }
 
 pub(super) fn next_ordinal<K: Ord>(ordinals: &mut BTreeMap<K, usize>, key: K) -> usize {
@@ -137,26 +170,57 @@ pub(super) fn contract_detection(
         });
     }
     DetectedEvidence::from(
-        DetectedEvidenceInput::new(
+        DetectedEvidenceInput::with_subject(
             Rule::ArchitectureContract,
+            DetectedSubject::symbol("contract", rule_name, Some(discriminator)),
             path,
             Some(line),
             message,
             Vec::new(),
         )
-        .with_related_locations(related)
-        .with_symbol_subject("contract", rule_name, Some(discriminator)),
+        .with_related_locations(related),
     )
 }
 
-pub(super) fn compile_globs(patterns: &[String]) -> Option<GlobSet> {
-    if patterns.is_empty() {
-        return None;
-    }
+pub(super) enum CompiledScopeGlobs {
+    Unscoped,
+    Matched(GlobSet),
+    Invalid,
+}
+
+pub(super) fn compile_scope_globs(patterns: &[String]) -> CompiledScopeGlobs {
     let mut builder = GlobSetBuilder::new();
+    let mut non_empty = 0usize;
+    let mut added = 0usize;
     for pattern in patterns {
-        let glob = Glob::new(pattern).ok()?;
-        builder.add(glob);
+        let normalized = crate::pathing::normalize_glob_pattern(pattern);
+        if normalized.is_empty() {
+            continue;
+        }
+        non_empty += 1;
+        if let Ok(glob) = GlobBuilder::new(&normalized)
+            .backslash_escape(false)
+            .build()
+        {
+            builder.add(glob);
+            added += 1;
+        }
     }
-    builder.build().ok()
+    if non_empty == 0 {
+        return CompiledScopeGlobs::Unscoped;
+    }
+    if added == 0 {
+        return CompiledScopeGlobs::Invalid;
+    }
+    match builder.build() {
+        Ok(set) => CompiledScopeGlobs::Matched(set),
+        Err(_) => CompiledScopeGlobs::Invalid,
+    }
+}
+
+pub(super) fn compile_globs(patterns: &[String]) -> Option<GlobSet> {
+    match compile_scope_globs(patterns) {
+        CompiledScopeGlobs::Matched(set) => Some(set),
+        CompiledScopeGlobs::Unscoped | CompiledScopeGlobs::Invalid => None,
+    }
 }

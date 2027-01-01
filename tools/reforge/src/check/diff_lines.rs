@@ -17,20 +17,15 @@ pub(super) fn group_contiguous_added(lines: &[(usize, String)]) -> Vec<(usize, S
     groups
 }
 
-/// Sanitize added diff lines via `strip_source` (e.g. stripping comments or comments+strings).
-///
-/// When the full target revision `source` is available, strips the entire source once so
-/// multi-line comment/string context across hunks is preserved. Otherwise strips each contiguous
-/// added chunk.
-pub(super) fn sanitize_added_lines(
-    source: Option<&str>,
+/// Extract added diff lines from a pre-stripped full source buffer when available, or sanitize
+/// each contiguous added chunk with `strip_chunk` otherwise.
+pub(super) fn extract_sanitized_added_lines(
+    stripped_source: Option<&str>,
     rel_path: &str,
     added_lines: &[(usize, String)],
-    strip_source: impl Fn(&Path, &str) -> String,
+    strip_chunk: impl Fn(&Path, &str) -> String,
 ) -> Vec<(usize, String)> {
-    let path = Path::new(rel_path);
-    if let Some(source) = source {
-        let stripped = strip_source(path, source);
+    if let Some(stripped) = stripped_source {
         let lines: Vec<&str> = stripped.split('\n').collect();
         return added_lines
             .iter()
@@ -42,9 +37,10 @@ pub(super) fn sanitize_added_lines(
             .collect();
     }
 
+    let path = Path::new(rel_path);
     let mut out = Vec::with_capacity(added_lines.len());
     for (start_line, chunk) in group_contiguous_added(added_lines) {
-        let stripped = strip_source(path, &chunk);
+        let stripped = strip_chunk(path, &chunk);
         for (offset, line) in stripped.split('\n').enumerate() {
             out.push((start_line + offset, line.to_string()));
         }

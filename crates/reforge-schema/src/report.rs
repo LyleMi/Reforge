@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineState, Issue, REPORT_SCHEMA_VERSION,
-    ReportProvenance, check_schema_version, comparison_entry, coverage_is_downgraded,
-    validate_baseline_comparison, validate_coverage, validate_issues, validate_namespace,
-    validate_provenance, validate_suppression,
+    ReportProvenance, baseline_comparability_unknowns, check_schema_version, comparison_entry,
+    coverage_is_downgraded, validate_baseline_comparison, validate_coverage, validate_issues,
+    validate_producer_and_target, validate_provenance, validate_suppression,
 };
 #[cfg(test)]
 use crate::{AnalysisProvenance, RuleProvenance, stable_id};
@@ -115,7 +115,7 @@ impl Report {
 
     pub fn validate(&self) -> Result<()> {
         check_schema_version(u64::from(self.schema_version))?;
-        validate_namespace("producer name", &self.producer.name)?;
+        validate_producer_and_target(&self.producer, &self.target)?;
         validate_provenance(&self.provenance, &self.coverage)?;
         validate_suppression(&self.suppression)?;
         if self.coverage.is_empty() {
@@ -156,12 +156,17 @@ impl Report {
             .coverage
             .iter()
             .filter_map(|(analysis, previous)| {
-                self.coverage
+                let downgraded = self
+                    .coverage
                     .get(analysis)
-                    .filter(|current| coverage_is_downgraded(current, previous))
-                    .map(|_| analysis.clone())
+                    .is_none_or(|current| coverage_is_downgraded(current, previous));
+                downgraded.then(|| analysis.clone())
             })
             .collect()
+    }
+
+    pub fn baseline_comparability_unknowns(&self, baseline: &Self) -> Vec<(String, String)> {
+        baseline_comparability_unknowns(self, baseline)
     }
 
     pub fn compare_to(&self, baseline: &Self) -> Result<BaselineComparison> {

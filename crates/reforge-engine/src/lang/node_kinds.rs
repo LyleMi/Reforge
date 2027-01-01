@@ -68,30 +68,24 @@ pub(crate) const BRANCH_DECISION_KINDS: &[&str] = &[
     "while_statement",
     "do_statement",
     "loop_expression",
-    "match_expression",
-    "switch_statement",
-    "switch_expression",
+    "match_arm",
+    "match_alt",
     "switch_case",
+    "switch_default",
     "switch_rule",
+    "switch_block_statement_group",
+    "switch_section",
     "switch_expression_arm",
-    "expression_switch_statement",
-    "type_switch_statement",
-    "select_statement",
     "expression_case",
     "type_case",
     "communication_case",
+    "default_case",
     "case_clause",
-    "case_item",
     "catch_clause",
     "except_clause",
     "conditional_expression",
     "ternary_expression",
-    "if",
-    "for",
-    "while",
-    "case",
     "if_then_else",
-    "match",
     "for_loop",
     "do_try",
     "by_cases",
@@ -112,16 +106,14 @@ pub(crate) const NESTING_CONTAINER_KINDS: &[&str] = &[
     "do_statement",
     "loop_expression",
     "match_expression",
+    "match_statement",
     "switch_statement",
     "switch_expression",
     "expression_switch_statement",
     "type_switch_statement",
     "select_statement",
     "try_statement",
-    "if",
-    "for",
-    "while",
-    "case",
+    "try_with_resources_statement",
     "if_then_else",
     "match",
     "for_loop",
@@ -146,33 +138,22 @@ pub(crate) const PATTERN_MATCH_KINDS: &[&str] = &[
     "switch_case",
     "expression_case",
     "switch_rule",
+    "switch_block_statement_group",
     "switch_section",
     "switch_expression_arm",
     "case_clause",
-    "case_item",
-    "when_entry",
-    "when",
 ];
-
-/// Returns `true` for branch case-arm nodes where patterns and body live as
-/// sibling children of the same node (requiring pattern-only literal extraction).
-pub(crate) fn is_case_clause_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "switch_case" | "expression_case" | "case_clause" | "when_entry" | "when"
-    )
-}
 
 pub(crate) const COLLECTION_NODE_KINDS: &[&str] = &[
     "array_expression",
     "array",
     "list",
+    "set",
     "tuple",
     "tuple_expression",
     "literal_value",
     "array_initializer",
     "collection_expression",
-    "collection_literal",
 ];
 
 pub(crate) const SUBSCRIPT_KINDS: &[&str] = &[
@@ -181,19 +162,9 @@ pub(crate) const SUBSCRIPT_KINDS: &[&str] = &[
     "subscript",
     "element_access_expression",
     "array_access",
-    "indexing_expression",
-    "element_reference",
 ];
 
-pub(crate) const CALL_EXPRESSION_KINDS: &[&str] = &[
-    "call_expression",
-    "call",
-    "function_call_expression",
-    "invocation_expression",
-];
+pub(crate) const CALL_EXPRESSION_KINDS: &[&str] =
+    &["call_expression", "call", "invocation_expression"];
 
-pub(crate) const METHOD_CALL_KINDS: &[&str] = &[
-    "method_invocation",
-    "member_call_expression",
-    "nullsafe_member_call_expression",
-];
+pub(crate) const METHOD_CALL_KINDS: &[&str] = &["method_invocation"];

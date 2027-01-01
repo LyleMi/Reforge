@@ -19,13 +19,21 @@ use js_py::{
 };
 use lean::resolve_lean_dependencies;
 use rust::{
-    RustModuleSpecifier, rust_crate_root, rust_include_specifiers, rust_module_contexts,
-    rust_module_directory, rust_module_specifiers, rust_use_paths,
+    InlineModSegment, RustFileDependencies, RustModuleSpecifier, collect_rust_file_dependencies,
+    resolve_rust_inline_mod_dir, rust_crate_root, rust_module_contexts, rust_module_directory,
 };
+
+const NON_CODE_ASSET_EXTENSIONS: &[&str] = &[
+    "css", "scss", "sass", "less", "styl", "pcss", "svg", "png", "jpg", "jpeg", "gif", "webp",
+    "avif", "ico", "bmp", "tiff", "woff", "woff2", "ttf", "otf", "eot", "json", "jsonc", "json5",
+    "yaml", "yml", "toml", "xml", "csv", "txt", "md", "mdx", "html", "htm", "wasm", "mp3", "mp4",
+    "webm", "ogg", "wav", "pdf", "glsl", "wgsl", "vert", "frag", "graphql", "gql",
+];
 
 struct DependencyResolver<'a> {
     root: &'a Path,
     index: &'a BTreeMap<PathBuf, String>,
+    rust_deps: &'a BTreeMap<&'a str, RustFileDependencies>,
     rust_module_contexts: &'a BTreeMap<PathBuf, PathBuf>,
     csharp_types: &'a CSharpTypeIndex,
     graph: DependencyGraph,
@@ -39,11 +47,13 @@ pub(super) fn build_dependency_graph(
     let index = source_index(sources);
     let extra_parsed = parse_missing_sources(sources, parsed_by_path);
     let all_parsed = collect_all_parsed(sources, parsed_by_path, &extra_parsed);
-    let rust_contexts = rust_module_contexts(&all_parsed, &index);
+    let rust_deps = collect_rust_file_dependencies(&all_parsed);
+    let rust_contexts = rust_module_contexts(&all_parsed, &rust_deps, &index);
     let csharp_types = csharp_type_index(&all_parsed);
     let resolver = DependencyResolver {
         root,
         index: &index,
+        rust_deps: &rust_deps,
         rust_module_contexts: &rust_contexts,
         csharp_types: &csharp_types,
         graph: DependencyGraph::default(),
@@ -153,8 +163,19 @@ impl DependencyResolver<'_> {
             if !specifier.starts_with('.') {
                 continue;
             }
-            let candidate = normalize_lookup_path(&parent.join(&specifier));
-            let resolved = if specifier == "." || specifier.ends_with('/') {
+            let clean = specifier
+                .split_once(['?', '#'])
+                .map_or(specifier.as_str(), |(path, _)| path);
+            if clean.is_empty() {
+                continue;
+            }
+            let candidate = normalize_lookup_path(&parent.join(clean));
+            let is_dir_specifier = clean == "."
+                || clean == ".."
+                || clean.ends_with('/')
+                || clean.ends_with("/.")
+                || clean.ends_with("/..");
+            let resolved = if is_dir_specifier {
                 resolve_directory_index(&candidate, Some(dep_spec), dep_spec.extensions, self.index)
                     .or_else(|| {
                         resolve_file_candidate(
@@ -171,7 +192,7 @@ impl DependencyResolver<'_> {
                 Some(target) => self
                     .graph
                     .add_edge(parsed.file.display_path.clone(), target),
-                None if is_unresolved_specifier(&specifier, dep_spec.extensions) => unresolved += 1,
+                None if is_unresolved_specifier(clean, dep_spec.extensions) => unresolved += 1,
                 None => {}
             }
         }
@@ -210,8 +231,11 @@ impl DependencyResolver<'_> {
         dep_spec: DepGraphSpec,
     ) -> usize {
         let source = &parsed.file;
+        let Some(deps) = self.rust_deps.get(source.display_path.as_str()) else {
+            return 0;
+        };
         let mut unresolved = 0;
-        for included in rust_include_specifiers(&parsed.tree, source.source.as_ref()) {
+        for included in &deps.includes {
             match source.path.parent().and_then(|parent| {
                 resolve_file_candidate(
                     &parent.join(included),
@@ -224,24 +248,37 @@ impl DependencyResolver<'_> {
                 None => unresolved += 1,
             }
         }
-        for module in rust_module_specifiers(&parsed.tree, source.source.as_ref()) {
+        let crate_root = rust_crate_root(&source.path, self.index, self.root);
+        let normalized = normalize_lookup_path(&source.path);
+        let module_dir = self
+            .rust_module_contexts
+            .get(&normalized)
+            .cloned()
+            .unwrap_or_else(|| rust_module_directory(&source.path, self.index));
+        let source_parent = source.path.parent().unwrap_or_else(|| Path::new(""));
+
+        for module in &deps.modules {
             let target = match module {
-                RustModuleSpecifier::Standard(module) => resolve_rust_module(
-                    source,
-                    &module,
-                    dep_spec,
-                    self.index,
-                    self.rust_module_contexts,
-                ),
-                RustModuleSpecifier::PathOverride(_, path) => {
-                    source.path.parent().and_then(|parent| {
-                        resolve_file_candidate(
-                            &parent.join(path),
-                            Some(dep_spec),
-                            dep_spec.extensions,
-                            self.index,
-                        )
-                    })
+                RustModuleSpecifier::Standard { inline_path, name } => {
+                    let base =
+                        resolve_rust_inline_mod_dir(source_parent, &module_dir, inline_path, false);
+                    let mod_name = name.strip_prefix("r#").unwrap_or(name);
+                    resolve_file_candidate(
+                        &base.join(mod_name),
+                        Some(dep_spec),
+                        dep_spec.extensions,
+                        self.index,
+                    )
+                }
+                RustModuleSpecifier::PathOverride { inline_path, path } => {
+                    let base =
+                        resolve_rust_inline_mod_dir(source_parent, &module_dir, inline_path, true);
+                    resolve_file_candidate(
+                        &base.join(path),
+                        Some(dep_spec),
+                        dep_spec.extensions,
+                        self.index,
+                    )
                 }
             };
             match target {
@@ -250,18 +287,11 @@ impl DependencyResolver<'_> {
             }
         }
 
-        let crate_root = rust_crate_root(&source.path, self.index, self.root);
-        let normalized = normalize_lookup_path(&source.path);
-        let module_dir = self
-            .rust_module_contexts
-            .get(&normalized)
-            .cloned()
-            .unwrap_or_else(|| rust_module_directory(&source.path));
-
-        for (inline_mod_depth, segments) in rust_use_paths(&parsed.tree, source.source.as_ref()) {
+        for (inline_path, segments) in &deps.uses {
             if let Some(target) = resolve_rust_use_path(
-                &segments,
-                inline_mod_depth,
+                segments,
+                inline_path,
+                source_parent,
                 &crate_root,
                 &module_dir,
                 dep_spec,
@@ -277,7 +307,8 @@ impl DependencyResolver<'_> {
 
 fn resolve_rust_use_path(
     segments: &[String],
-    inline_mod_depth: usize,
+    inline_path: &[InlineModSegment],
+    source_parent: &Path,
     crate_root: &Path,
     module_dir: &Path,
     dep_spec: DepGraphSpec,
@@ -287,14 +318,17 @@ fn resolve_rust_use_path(
         "crate" => resolve_rust_prefix(crate_root, &segments[1..], dep_spec, index),
         "super" => resolve_rust_super_use(
             segments,
-            inline_mod_depth,
+            inline_path,
+            source_parent,
             crate_root,
             module_dir,
             dep_spec,
             index,
         ),
-        "self" if inline_mod_depth == 0 => {
-            resolve_rust_prefix(module_dir, &segments[1..], dep_spec, index)
+        "self" => {
+            let current_dir =
+                resolve_rust_inline_mod_dir(source_parent, module_dir, inline_path, false);
+            resolve_rust_prefix(&current_dir, &segments[1..], dep_spec, index)
         }
         _ => None,
     }
@@ -314,32 +348,50 @@ fn resolve_rust_prefix(
 
 fn resolve_rust_super_use(
     segments: &[String],
-    inline_mod_depth: usize,
+    inline_path: &[InlineModSegment],
+    source_parent: &Path,
     crate_root: &Path,
     module_dir: &Path,
     dep_spec: DepGraphSpec,
     index: &BTreeMap<PathBuf, String>,
 ) -> Option<String> {
     let super_count = segments.iter().take_while(|seg| *seg == "super").count();
-    if super_count < inline_mod_depth {
-        return None;
-    }
-    let effective_supers = super_count - inline_mod_depth;
-    let mut base = normalize_lookup_path(module_dir);
-    let normalized_crate_root = normalize_lookup_path(crate_root);
-    for _ in 0..effective_supers {
-        if base == normalized_crate_root || !base.pop() {
-            return None;
+    let base = if super_count <= inline_path.len() {
+        let remaining = &inline_path[..inline_path.len() - super_count];
+        resolve_rust_inline_mod_dir(source_parent, module_dir, remaining, false)
+    } else {
+        let effective_supers = super_count - inline_path.len();
+        let mut dir = normalize_lookup_path(module_dir);
+        let normalized_crate_root = normalize_lookup_path(crate_root);
+        for _ in 0..effective_supers {
+            if dir == normalized_crate_root || !dir.pop() {
+                return None;
+            }
         }
-    }
+        dir
+    };
+    // Intentionally resolves only sibling/descendant modules under `base` and does NOT emit
+    // a child->parent back-edge for `use super::*` / `use super::ParentItem`, preventing false
+    // cycles on idiomatic Rust parent `mod child;` + child `use super::...` layouts.
     resolve_rust_prefix(&base, &segments[super_count..], dep_spec, index)
 }
 
 fn is_unresolved_specifier(specifier: &str, extensions: &[&str]) -> bool {
-    Path::new(specifier)
+    let Some(ext) = Path::new(specifier)
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_none_or(|extension| extensions.contains(&extension))
+    else {
+        return true;
+    };
+    if extensions
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+    {
+        return true;
+    }
+    !NON_CODE_ASSET_EXTENSIONS
+        .iter()
+        .any(|asset| asset.eq_ignore_ascii_case(ext))
 }
 
 fn source_index(sources: &[SourceFile]) -> BTreeMap<PathBuf, String> {
@@ -364,8 +416,13 @@ fn resolve_python_import_statement(
     let mut resolved = BTreeSet::new();
     let candidate_roots = if import.dots > 0 {
         let mut dir = normalize_lookup_path(base_dir);
+        let normalized_root = normalize_lookup_path(root);
+        let under_root =
+            !normalized_root.as_os_str().is_empty() && dir.starts_with(&normalized_root);
         for _ in 1..import.dots {
-            dir.pop();
+            if (under_root && dir == normalized_root) || !dir.pop() {
+                return Vec::new();
+            }
         }
         vec![dir]
     } else {
@@ -434,34 +491,22 @@ fn resolve_python_in_root(
     }
 }
 
-fn resolve_rust_module(
-    source: &SourceFile,
-    module: &str,
-    dep_spec: DepGraphSpec,
-    index: &BTreeMap<PathBuf, String>,
-    module_contexts: &BTreeMap<PathBuf, PathBuf>,
-) -> Option<String> {
-    let normalized = normalize_lookup_path(&source.path);
-    let module_directory = module_contexts
-        .get(&normalized)
-        .cloned()
-        .unwrap_or_else(|| rust_module_directory(&source.path));
-    resolve_file_candidate(
-        &module_directory.join(module),
-        Some(dep_spec),
-        dep_spec.extensions,
-        index,
-    )
-}
-
 fn resolve_module_path<'a>(
     root: &Path,
     segments: impl Iterator<Item = &'a str>,
     dep_spec: DepGraphSpec,
     index: &BTreeMap<PathBuf, String>,
 ) -> Option<String> {
+    let is_rust = dep_spec.extensions == ["rs"];
     let segments = segments
-        .filter(|segment| identifier_like(segment))
+        .map(|segment| {
+            if is_rust {
+                segment.strip_prefix("r#").unwrap_or(segment)
+            } else {
+                segment
+            }
+        })
+        .take_while(|segment| identifier_like(segment))
         .collect::<Vec<_>>();
 
     for end in (1..=segments.len()).rev() {
@@ -496,7 +541,11 @@ fn resolve_file_candidate(
     if candidate
         .extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| extensions.contains(&ext))
+        .is_some_and(|ext| {
+            extensions
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+        })
     {
         return None;
     }
@@ -514,9 +563,9 @@ fn resolve_directory_index(
     let candidate = normalize_lookup_path(candidate);
     match dep_spec.and_then(|spec| spec.directory_index_file) {
         Some(index_file) => indexed_path(&candidate.join(index_file), index),
-        None => extensions
-            .iter()
-            .find_map(|extension| indexed_path(&candidate.join(format!("index.{extension}")), index)),
+        None => extensions.iter().find_map(|extension| {
+            indexed_path(&candidate.join(format!("index.{extension}")), index)
+        }),
     }
 }
 

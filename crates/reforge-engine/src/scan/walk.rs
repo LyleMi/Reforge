@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,12 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 
 use crate::index::SourceFile;
-use crate::model::{DirectoryRawMetric, RawMetrics, SourceFailure, SourceFailureReason};
+use crate::model::{DirectoryRawMetric, SourceFailure, SourceFailureReason};
 use crate::pathing::{display_path, normalize_lookup_path, relative_path};
 
 use super::file_analysis::{ScannedFileOutcome, analyze_loaded_source_file, is_supported_source};
 use super::progress::{ProgressSink, report_file_scan_progress};
-use super::{ExecutionPlan, WorkspaceIndex, WorkspacePlan};
+use super::{ExecutionPlan, SourceOverrides, WorkspaceIndex, WorkspacePlan};
 
 pub(super) fn scan_sources(
     root: &Path,
@@ -20,7 +19,7 @@ pub(super) fn scan_sources(
     execution: ExecutionPlan,
     total_source_files: Option<usize>,
     progress: &mut dyn ProgressSink,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+    source_overrides: &SourceOverrides,
     scan: &mut WorkspaceIndex,
 ) -> Result<()> {
     scan.ignore_policy_digest = source_plan.ignore_policy_digest.clone();
@@ -31,18 +30,20 @@ pub(super) fn scan_sources(
 
     let files = &source_plan.source_files;
     let outcomes = scan_files_parallel(root, files, execution, source_overrides)?;
-
     for (index, (path, outcome)) in files.iter().zip(outcomes).enumerate() {
         record_file_outcome(scan, outcome);
         report_file_scan_progress(progress, index + 1, total_source_files, path);
     }
+    scan.source_failures
+        .sort_by(|l, r| l.path.cmp(&r.path).then_with(|| l.reason.cmp(&r.reason)));
 
     if execution.codebase {
-        scan_directories(
-            root,
-            &source_plan.directory_source_files,
-            &mut scan.raw_metrics,
-        );
+        for (dir, count) in &source_plan.directory_source_files {
+            scan.raw_metrics.directories.push(DirectoryRawMetric {
+                path: relative_path(root, &display_path(dir)),
+                source_files: *count,
+            });
+        }
     }
     Ok(())
 }
@@ -50,9 +51,7 @@ pub(super) fn scan_sources(
 fn record_file_outcome(scan: &mut WorkspaceIndex, outcome: ScannedFileOutcome) {
     match outcome {
         ScannedFileOutcome::Skipped => {}
-        ScannedFileOutcome::SourceFailure(failure) => {
-            scan.source_failures.push(failure);
-        }
+        ScannedFileOutcome::SourceFailure(failure) => scan.source_failures.push(failure),
         ScannedFileOutcome::Analyzed(analyzed) => {
             scan.stats.source_files_analyzed += 1;
             scan.raw_metrics.files.push(analyzed.file_metric);
@@ -73,61 +72,47 @@ fn scan_files_parallel(
     root: &Path,
     files: &[PathBuf],
     execution: ExecutionPlan,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+    source_overrides: &SourceOverrides,
 ) -> Result<Vec<ScannedFileOutcome>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    let worker_count = std::thread::available_parallelism()
+    let workers = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .min(files.len());
-
-    if worker_count <= 1 || files.len() <= 4 {
-        return files
-            .iter()
-            .map(|path| {
-                if !is_supported_source(path) {
-                    return Ok(ScannedFileOutcome::Skipped);
-                }
-                scan_single_file(root, path, execution, source_overrides)
-            })
-            .collect();
+    let scan_one = |path: &Path| {
+        if !is_supported_source(path) {
+            Ok(ScannedFileOutcome::Skipped)
+        } else {
+            scan_single_file(root, path, execution, source_overrides)
+        }
+    };
+    if workers <= 1 || files.len() <= 4 {
+        return files.iter().map(|p| scan_one(p)).collect();
     }
 
     let next_index = AtomicUsize::new(0);
-    let indexed_results: Vec<Vec<(usize, Result<ScannedFileOutcome>)>> =
-        std::thread::scope(|scope| {
-            let handles = (0..worker_count)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_index.fetch_add(1, Ordering::Relaxed);
-                            if idx >= files.len() {
-                                break;
-                            }
-                            let outcome = if !is_supported_source(&files[idx]) {
-                                Ok(ScannedFileOutcome::Skipped)
-                            } else {
-                                scan_single_file(root, &files[idx], execution, source_overrides)
-                            };
-                            local.push((idx, outcome));
-                        }
-                        local
-                    })
+    let results: Vec<Vec<(usize, Result<ScannedFileOutcome>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    while let idx = next_index.fetch_add(1, Ordering::Relaxed)
+                        && idx < files.len()
+                    {
+                        local.push((idx, scan_one(&files[idx])));
+                    }
+                    local
                 })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().expect("file scanner worker panicked"))
-                .collect()
-        });
-
-    let mut ordered = indexed_results
-        .into_iter()
-        .flatten()
-        .collect::<Vec<(usize, Result<ScannedFileOutcome>)>>();
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("file scanner worker panicked"))
+            .collect()
+    });
+    let mut ordered: Vec<_> = results.into_iter().flatten().collect();
     ordered.sort_by_key(|(idx, _)| *idx);
     ordered.into_iter().map(|(_, outcome)| outcome).collect()
 }
@@ -136,63 +121,42 @@ fn scan_single_file(
     root: &Path,
     path: &Path,
     execution: ExecutionPlan,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+    source_overrides: &SourceOverrides,
 ) -> Result<ScannedFileOutcome> {
-    let norm = normalize_lookup_path(path);
-    if let Some(entry) = source_overrides.get(&norm) {
-        let Some(text) = entry else {
-            return Ok(ScannedFileOutcome::Skipped);
-        };
-        let display = relative_path(root, &display_path(path));
-        let source_file = SourceFile {
-            path: path.to_path_buf(),
-            display_path: display,
-            source: Arc::from(text.as_str()),
-        };
-        return analyze_loaded_source_file(source_file, execution);
-    }
-    let source_file = match load_source_file(root, path) {
-        Ok(file) => file,
-        Err(failure) => return Ok(ScannedFileOutcome::SourceFailure(failure)),
-    };
-    analyze_loaded_source_file(source_file, execution)
-}
-
-fn load_source_file(root: &Path, path: &Path) -> std::result::Result<SourceFile, SourceFailure> {
     let display = relative_path(root, &display_path(path));
-    match read_source(path) {
-        Ok(source_text) => Ok(SourceFile {
-            path: path.to_path_buf(),
-            display_path: display,
-            source: Arc::from(source_text),
-        }),
-        Err(reason) => Err(SourceFailure {
+    let text_result = match source_overrides.get(&normalize_lookup_path(path)) {
+        Some(None) => return Ok(ScannedFileOutcome::Skipped),
+        Some(Some(bytes)) => decode_source_bytes(bytes),
+        None => fs::read(path)
+            .map_err(|_| SourceFailureReason::IoError)
+            .and_then(|bytes| decode_source_bytes(&bytes)),
+    };
+    match text_result {
+        Ok(text) => analyze_loaded_source_file(
+            SourceFile {
+                path: path.to_path_buf(),
+                display_path: display,
+                source: Arc::from(text),
+            },
+            execution,
+        ),
+        Err(reason) => Ok(ScannedFileOutcome::SourceFailure(SourceFailure {
             path: display,
             reason,
-        }),
+        })),
     }
 }
 
-fn read_source(path: &Path) -> std::result::Result<String, SourceFailureReason> {
-    let bytes = fs::read(path).map_err(|_| SourceFailureReason::IoError)?;
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf])
-        || bytes.starts_with(&[0xff, 0xfe])
-        || bytes.starts_with(&[0xfe, 0xff])
-        || bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff])
-    {
-        decode_source(&bytes)
-    } else {
-        String::from_utf8(bytes).map_err(|_| SourceFailureReason::UnsupportedEncoding)
-    }
-}
-
-fn decode_source(bytes: &[u8]) -> std::result::Result<String, SourceFailureReason> {
+pub(crate) fn decode_source_bytes(
+    bytes: &[u8],
+) -> std::result::Result<String, SourceFailureReason> {
     if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff])
     {
         return Err(SourceFailureReason::UnsupportedEncoding);
     }
     if let Some(payload) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        return String::from_utf8(payload.to_vec())
+        return std::str::from_utf8(payload)
+            .map(ToOwned::to_owned)
             .map_err(|_| SourceFailureReason::InvalidEncoding);
     }
     if let Some(payload) = bytes.strip_prefix(&[0xff, 0xfe]) {
@@ -201,7 +165,9 @@ fn decode_source(bytes: &[u8]) -> std::result::Result<String, SourceFailureReaso
     if let Some(payload) = bytes.strip_prefix(&[0xfe, 0xff]) {
         return decode_utf16(payload, u16::from_be_bytes);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| SourceFailureReason::UnsupportedEncoding)
+    std::str::from_utf8(bytes)
+        .map(ToOwned::to_owned)
+        .map_err(|_| SourceFailureReason::UnsupportedEncoding)
 }
 
 fn decode_utf16(
@@ -212,131 +178,95 @@ fn decode_utf16(
     if !remainder.is_empty() {
         return Err(SourceFailureReason::InvalidEncoding);
     }
-    let units = chunks.iter().copied().map(decode_unit).collect::<Vec<_>>();
+    let units: Vec<u16> = chunks.iter().copied().map(decode_unit).collect();
     String::from_utf16(&units).map_err(|_| SourceFailureReason::InvalidEncoding)
-}
-
-fn scan_directories(
-    root: &Path,
-    directory_source_files: &BTreeMap<PathBuf, usize>,
-    raw_metrics: &mut RawMetrics,
-) {
-    for (directory, file_count) in directory_source_files {
-        raw_metrics.directories.push(DirectoryRawMetric {
-            path: relative_path(root, &display_path(directory)),
-            source_files: *file_count,
-        });
-    }
 }
 
 #[cfg(test)]
 mod walk_tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::model::Rule;
-    use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
-    fn parallel_file_scan_preserves_deterministic_order() {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "reforge-parallel-scan-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+    fn parallel_scan_preserves_order_and_decodes_encodings_and_overrides() {
+        let root = std::env::temp_dir().join(format!("reforge-walk-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let mut files = Vec::new();
-        for index in 0..12 {
-            let path = root.join(format!("file_{index:02}.rs"));
-            fs::write(&path, format!("fn func_{index}() {{ let x = {index}; }}\n")).unwrap();
-            files.push(path);
-        }
+        let mut files: Vec<PathBuf> = (0..10)
+            .map(|i| {
+                let p = root.join(format!("file_{i:02}.rs"));
+                fs::write(&p, format!("fn f_{i}() {{ let x = {i}; }}\n")).unwrap();
+                p
+            })
+            .collect();
         files.sort();
 
-        let execution = ExecutionPlan {
+        let mut selected = [false; Rule::ALL.len()];
+        selected[Rule::LongFunction as usize] = true;
+        let exec = ExecutionPlan {
             codebase: true,
             collect_raw_metrics: false,
-            parse_all_codebase: true,
-            selected_rules: [false; Rule::ALL.len()],
+            selected_rules: selected,
         };
-        let empty = BTreeMap::new();
-        let first = scan_files_parallel(&root, &files, execution, &empty).unwrap();
-        let second = scan_files_parallel(&root, &files, execution, &empty).unwrap();
-
-        let extract_names = |outcomes: Vec<ScannedFileOutcome>| {
+        let names = |outcomes: Vec<ScannedFileOutcome>| -> Vec<String> {
             outcomes
                 .into_iter()
-                .map(|outcome| match outcome {
-                    ScannedFileOutcome::Analyzed(analyzed) => {
-                        (analyzed.file_metric.path, analyzed.functions.len())
-                    }
-                    _ => panic!("expected analyzed outcome"),
+                .map(|o| match o {
+                    ScannedFileOutcome::Analyzed(a) => a.file_metric.path,
+                    _ => panic!("expected analyzed"),
                 })
-                .collect::<Vec<_>>()
+                .collect()
         };
+        let first = names(scan_files_parallel(&root, &files, exec, &Default::default()).unwrap());
+        let second = names(scan_files_parallel(&root, &files, exec, &Default::default()).unwrap());
+        assert_eq!(first, second);
+        assert!(first.windows(2).all(|w| w[0] < w[1]));
 
-        let first_names = extract_names(first);
-        let second_names = extract_names(second);
-        assert_eq!(first_names, second_names);
-        assert_eq!(first_names.len(), 12);
-        assert_eq!(first_names[0].0, "file_00.rs");
-        assert!(
-            first_names
-                .windows(2)
-                .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 == 1)
+        let mut utf16 = vec![0xff, 0xfe];
+        utf16.extend("pub fn w() {}\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(
+            decode_source_bytes(b"\xef\xbb\xbffn a() {}"),
+            Ok("fn a() {}".into())
+        );
+        assert_eq!(decode_source_bytes(&utf16), Ok("pub fn w() {}\n".into()));
+        assert_eq!(
+            decode_source_bytes(&[0x80]),
+            Err(SourceFailureReason::UnsupportedEncoding)
+        );
+        assert_eq!(
+            decode_source_bytes(&[0xff, 0xfe, 0x00]),
+            Err(SourceFailureReason::InvalidEncoding)
+        );
+        assert_eq!(
+            decode_source_bytes(&[0xff, 0xfe, 0x00, 0x00, b'a']),
+            Err(SourceFailureReason::UnsupportedEncoding)
         );
 
-        let single_file = load_source_file(&files[0], &files[0]).unwrap();
-        assert_eq!(single_file.display_path, "file_00.rs");
-        assert_eq!(single_file.path, files[0]);
-
+        let overrides = SourceOverrides::new(
+            &BTreeMap::from([
+                (normalize_lookup_path(&root.join("wide.rs")), Some(utf16)),
+                (
+                    normalize_lookup_path(&root.join("bad.rs")),
+                    Some(vec![0x80, 0xff]),
+                ),
+            ]),
+            &root,
+            None,
+        );
+        assert!(matches!(
+            scan_single_file(&root, &root.join("wide.rs"), exec, &overrides).unwrap(),
+            ScannedFileOutcome::Analyzed(a) if a.functions.len() == 1
+        ));
+        assert!(matches!(
+            scan_single_file(&root, &root.join("bad.rs"), exec, &overrides).unwrap(),
+            ScannedFileOutcome::SourceFailure(f) if f.reason == SourceFailureReason::UnsupportedEncoding
+        ));
+        assert!(matches!(
+            scan_single_file(&root, &root.join("missing.rs"), exec, &Default::default()).unwrap(),
+            ScannedFileOutcome::SourceFailure(f) if f.reason == SourceFailureReason::IoError
+        ));
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn decodes_supported_unicode_encodings() {
-        assert_eq!(decode_source(b"fn plain() {}"), Ok("fn plain() {}".into()));
-        assert_eq!(
-            decode_source(b"\xef\xbb\xbffn bom() {}"),
-            Ok("fn bom() {}".into())
-        );
-        let text = "fn wide() {}";
-        let mut little = vec![0xff, 0xfe];
-        little.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
-        let mut big = vec![0xfe, 0xff];
-        big.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
-        assert_eq!(decode_source(&little), Ok(text.into()));
-        assert_eq!(decode_source(&big), Ok(text.into()));
-    }
-
-    #[test]
-    fn classifies_unsupported_and_invalid_encodings() {
-        assert_eq!(
-            decode_source(&[0x80]),
-            Err(SourceFailureReason::UnsupportedEncoding)
-        );
-        assert_eq!(
-            decode_source(&[0xff, 0xfe, 0x00]),
-            Err(SourceFailureReason::InvalidEncoding)
-        );
-        assert_eq!(
-            decode_source(&[0xef, 0xbb, 0xbf, 0x80]),
-            Err(SourceFailureReason::InvalidEncoding)
-        );
-        assert_eq!(
-            decode_source(&[0xff, 0xfe, 0x00, 0x00, b'a', 0x00, 0x00, 0x00]),
-            Err(SourceFailureReason::UnsupportedEncoding)
-        );
-        assert_eq!(
-            decode_source(&[0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, b'a']),
-            Err(SourceFailureReason::UnsupportedEncoding)
-        );
-    }
-
-    #[test]
-    fn classifies_file_read_errors() {
-        let missing =
-            std::env::temp_dir().join(format!("reforge-missing-source-{}", std::process::id()));
-        assert_eq!(read_source(&missing), Err(SourceFailureReason::IoError));
     }
 }

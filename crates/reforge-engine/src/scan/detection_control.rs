@@ -1,14 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 
 use crate::index::{ParsedSourceFile, SourceFile};
-use crate::model::{
-    DetectedEvidence, Rule, SuppressionSummary, UnusedConfigSuppression, serialized_rule,
-};
+use crate::model::{DetectedEvidence, Rule, SuppressionSummary, UnusedConfigSuppression};
 
 use crate::config::ConfigSuppression;
+use crate::pathing::{
+    display_path, normalize_control_path, paths_equal_normalized, strip_root_prefix,
+    strip_verbatim_prefix,
+};
 
 const DIRECTIVE_PREFIX: &str = "reforge:";
 
@@ -44,7 +46,7 @@ pub(super) fn apply_detection_controls(
 
 #[derive(Debug, Default)]
 struct Suppressions {
-    root: String,
+    root: PathBuf,
     rules: Vec<SuppressionRule>,
 }
 
@@ -60,32 +62,21 @@ impl Suppressions {
         } else {
             root
         };
-        let root = normalize_control_path(&display_path(suppression_root));
+        let root = strip_verbatim_prefix(suppression_root);
         let mut rules = Vec::new();
 
         for suppression in config_suppressions {
-            let kinds = suppression
-                .kind
-                .as_deref()
-                .map(parse_required_kind_list)
-                .transpose()?;
-            let reason = suppression.reason.trim();
-            if reason.is_empty() {
-                bail!(
-                    "suppression for {} must include a non-empty reason",
-                    suppression.path
-                );
-            }
             let normalized_path = normalize_control_path(&suppression.path);
-            let label = format_config_suppression_label(
-                suppression.rule.as_deref(),
-                kinds.as_ref(),
-                &normalized_path,
-                suppression.line,
-            );
+            let match_path = strip_root_prefix(Path::new(&suppression.path), &root)
+                .map(|rel| normalize_control_path(&display_path(&rel)))
+                .unwrap_or_else(|| normalized_path.clone());
+            let label = match suppression.line {
+                Some(line) => format!("{} @ {normalized_path}:{line}", suppression.rule.rule_id()),
+                None => format!("{} @ {normalized_path}", suppression.rule.rule_id()),
+            };
             rules.push(SuppressionRule {
-                path: normalized_path,
-                kinds,
+                path: match_path,
+                kinds: Some(BTreeSet::from([suppression.rule])),
                 line: suppression.line,
                 scope: SuppressionScope::Config,
                 label: Some(label),
@@ -103,7 +94,9 @@ impl Suppressions {
             if !file.source.contains(DIRECTIVE_PREFIX) {
                 continue;
             }
-            let path = normalize_control_path(&file.display_path);
+            let path = strip_root_prefix(Path::new(&file.display_path), &root)
+                .map(|rel| normalize_control_path(&display_path(&rel)))
+                .unwrap_or_else(|| normalize_control_path(&file.display_path));
             let parsed = parsed_by_path.get(file.display_path.as_str()).copied();
             rules.extend(parse_inline_suppressions(file, parsed, &path)?);
         }
@@ -112,9 +105,12 @@ impl Suppressions {
     }
 
     fn match_and_mark(&mut self, detection: &DetectedEvidence) -> bool {
+        let detection_path = normalize_control_path(&detection.path);
+        let detection_relative = strip_root_prefix(Path::new(&detection.path), &self.root)
+            .map(|rel| normalize_control_path(&display_path(&rel)));
         let mut suppressed = false;
         for rule in &mut self.rules {
-            if rule.matches(detection, self.root.as_str()) {
+            if rule.matches(detection, &detection_path, detection_relative.as_deref()) {
                 rule.matched = true;
                 suppressed = true;
             }
@@ -141,29 +137,6 @@ impl Suppressions {
     }
 }
 
-fn format_config_suppression_label(
-    explicit_rule: Option<&str>,
-    kinds: Option<&BTreeSet<Rule>>,
-    normalized_path: &str,
-    line: Option<usize>,
-) -> String {
-    let rule_name = explicit_rule.map(str::to_owned).unwrap_or_else(|| {
-        kinds
-            .map(|kinds| {
-                kinds
-                    .iter()
-                    .map(|kind| kind.rule_id())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_else(|| "*".into())
-    });
-    match line {
-        Some(line) => format!("{rule_name} @ {normalized_path}:{line}"),
-        None => format!("{rule_name} @ {normalized_path}"),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SuppressionScope {
     SameLine,
@@ -183,13 +156,21 @@ struct SuppressionRule {
 }
 
 impl SuppressionRule {
-    fn matches(&self, detection: &DetectedEvidence, root: &str) -> bool {
+    fn matches(
+        &self,
+        detection: &DetectedEvidence,
+        detection_path: &str,
+        detection_relative: Option<&str>,
+    ) -> bool {
         if let Some(kinds) = &self.kinds
             && !kinds.contains(&detection.kind)
         {
             return false;
         }
-        if !path_matches(self.path.as_str(), detection.path.as_str(), root) {
+        let path_matched = paths_equal_normalized(self.path.as_str(), detection_path)
+            || detection_relative
+                .is_some_and(|relative| paths_equal_normalized(self.path.as_str(), relative));
+        if !path_matched {
             return false;
         }
 
@@ -222,7 +203,7 @@ fn parse_inline_suppressions(
     for (line_number, comment) in
         crate::lang::extract_comment_lines_in_tree(&parsed.tree, parsed.file.source.as_ref())
     {
-        if let Some(directive) = parse_directive(&comment)? {
+        for directive in parse_directives(&comment)? {
             rules.push(SuppressionRule {
                 path: normalized_path.to_string(),
                 kinds: directive.kinds,
@@ -242,31 +223,45 @@ struct InlineDirective {
     kinds: Option<BTreeSet<Rule>>,
 }
 
-fn parse_directive(comment_text: &str) -> Result<Option<InlineDirective>> {
-    let mut search_from = 0;
-    while let Some(offset) = comment_text[search_from..].find(DIRECTIVE_PREFIX) {
-        let start = search_from + offset;
-        let prefix_text = comment_text[..start].trim();
-        let at_directive_boundary = prefix_text.is_empty() || prefix_text.ends_with(';');
-        let after_prefix = &comment_text[start + DIRECTIVE_PREFIX.len()..];
-        if at_directive_boundary {
-            for (name, scope) in [
-                ("ignore-next-line", SuppressionScope::NextLine),
-                ("ignore-file", SuppressionScope::File),
-                ("ignore", SuppressionScope::SameLine),
-            ] {
-                if let Some(body) = directive_body(after_prefix, name) {
-                    return Ok(Some(InlineDirective {
-                        scope,
-                        kinds: parse_optional_kind_list(body)?,
-                    }));
-                }
+fn parse_directives(comment_text: &str) -> Result<Vec<InlineDirective>> {
+    let mut directives = Vec::new();
+    for segment in comment_text.split(';') {
+        let trimmed = segment.trim();
+        let Some(after_prefix) = trimmed.strip_prefix(DIRECTIVE_PREFIX) else {
+            continue;
+        };
+        if after_prefix.is_empty() || after_prefix.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let mut matched = false;
+        let mut terminates_with_reason = false;
+        for (name, scope) in [
+            ("ignore-next-line", SuppressionScope::NextLine),
+            ("ignore-file", SuppressionScope::File),
+            ("ignore", SuppressionScope::SameLine),
+        ] {
+            if let Some(body) = directive_body(after_prefix, name) {
+                terminates_with_reason = has_reason_clause(body);
+                directives.push(InlineDirective {
+                    scope,
+                    kinds: parse_optional_kind_list(body)?,
+                });
+                matched = true;
+                break;
             }
         }
-        search_from = start + DIRECTIVE_PREFIX.len();
+        if !matched {
+            let unknown = after_prefix.split_whitespace().next().unwrap_or_default();
+            bail!(
+                "unknown reforge directive 'reforge:{unknown}'; expected one of: reforge:ignore, reforge:ignore-next-line, reforge:ignore-file"
+            );
+        }
+        if terminates_with_reason {
+            break;
+        }
     }
 
-    Ok(None)
+    Ok(directives)
 }
 
 fn directive_body<'a>(text: &'a str, directive: &str) -> Option<&'a str> {
@@ -279,32 +274,56 @@ fn directive_body<'a>(text: &'a str, directive: &str) -> Option<&'a str> {
 }
 
 fn parse_optional_kind_list(text: &str) -> Result<Option<BTreeSet<Rule>>> {
-    let Some(first_token) = text.split_whitespace().next() else {
-        return Ok(None);
-    };
-    if first_token == "--" {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed == "--"
+        || (trimmed.starts_with("--") && trimmed[2..].starts_with(char::is_whitespace))
+    {
         return Ok(None);
     }
-    parse_kind_list(first_token).map(Some)
-}
-
-fn parse_required_kind_list(text: &str) -> Result<BTreeSet<Rule>> {
-    parse_kind_list(text.trim())
-}
-
-fn parse_kind_list(text: &str) -> Result<BTreeSet<Rule>> {
+    let before_reason = strip_reason_clause(trimmed);
     let mut kinds = BTreeSet::new();
-    for raw_kind in text.split(',') {
-        let kind = raw_kind.trim();
-        if kind.is_empty() {
-            bail!("empty detection kind in list '{text}'");
+    let mut rest = before_reason;
+    loop {
+        let token_end = rest
+            .find(|ch: char| ch == ',' || ch.is_whitespace())
+            .unwrap_or(rest.len());
+        let token = &rest[..token_end];
+        if token.is_empty() {
+            bail!("empty detection kind in list '{before_reason}'");
         }
-        kinds.insert(parse_detection_kind(kind)?);
+        kinds.insert(parse_detection_kind(token)?);
+        let after_token = rest[token_end..].trim_start();
+        if let Some(after_comma) = after_token.strip_prefix(',') {
+            rest = after_comma.trim_start();
+            if rest.is_empty() {
+                bail!("empty detection kind in list '{before_reason}'");
+            }
+        } else if !after_token.is_empty() {
+            bail!(
+                "unexpected trailing token '{after_token}' in detection kind list '{before_reason}'; separate multiple kinds with ',' or start a reason with '--'"
+            );
+        } else {
+            break;
+        }
     }
-    if kinds.is_empty() {
-        bail!("detection kind list cannot be empty");
+    Ok(Some(kinds))
+}
+
+fn has_reason_clause(text: &str) -> bool {
+    strip_reason_clause(text).len() < text.len()
+}
+
+fn strip_reason_clause(text: &str) -> &str {
+    for (idx, _) in text.match_indices("--") {
+        let before_ok = idx == 0 || text[..idx].ends_with(char::is_whitespace);
+        let after = &text[idx + 2..];
+        let after_ok = after.is_empty() || after.starts_with(char::is_whitespace);
+        if before_ok && after_ok {
+            return text[..idx].trim_end();
+        }
     }
-    Ok(kinds)
+    text
 }
 
 fn parse_detection_kind(kind: &str) -> Result<Rule> {
@@ -317,33 +336,8 @@ fn parse_detection_kind(kind: &str) -> Result<Rule> {
     })
 }
 
-fn path_matches(rule_path: &str, detection_path: &str, root: &str) -> bool {
-    let rule_path = normalize_control_path(rule_path);
-    let detection_path = normalize_control_path(detection_path);
-    let detection_relative = relative_to_root(detection_path.as_str(), root);
-
-    rule_path == detection_path || rule_path == detection_relative
-}
-
-fn relative_to_root<'a>(path: &'a str, root: &str) -> &'a str {
-    path.strip_prefix(root)
-        .and_then(|suffix| suffix.strip_prefix('/'))
-        .unwrap_or(path)
-}
-
-fn normalize_control_path(path: &str) -> String {
-    crate::pathing::normalize_path_text(path)
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_string()
-}
-
-fn display_path(path: &Path) -> String {
-    crate::pathing::display_path(path)
-}
-
-fn known_detection_kinds() -> Vec<String> {
-    Rule::ALL.iter().copied().map(serialized_rule).collect()
+fn known_detection_kinds() -> Vec<&'static str> {
+    Rule::ALL.iter().copied().map(Rule::as_str).collect()
 }
 
 #[cfg(test)]

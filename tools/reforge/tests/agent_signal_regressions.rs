@@ -7,7 +7,7 @@ fn js_ts_catch_blocks_avoid_false_positives() {
     let root = temp_dir("js-catch");
     std::fs::write(
         root.join("reforge.toml"),
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n",
     )
     .unwrap();
     std::fs::write(
@@ -89,14 +89,14 @@ fn architecture_config_validation_rejects_invalid_values_and_updates_provenance(
     // Valid [architecture] edits must change policy_digest and ArchitectureContract evaluation_digest.
     std::fs::write(
         root.join("reforge.toml"),
-        "version = 2\n[rules]\nenable = ['reforge.codebase.architecture_contract']\n[codebase]\nchurn = 'off'\n[[architecture.layers]]\nname = 'l1'\nfrom = ['lib/**']\nforbid-import = ['skills']\n",
+        "version = 2\n[rules]\nenable = ['reforge.codebase.architecture_contract']\n[[architecture.layers]]\nname = 'l1'\nfrom = ['lib/**']\nforbid-import = ['skills']\n",
     )
     .unwrap();
     let report_a = analyze_json(&root);
 
     std::fs::write(
         root.join("reforge.toml"),
-        "version = 2\n[rules]\nenable = ['reforge.codebase.architecture_contract']\n[codebase]\nchurn = 'off'\n[[architecture.layers]]\nname = 'l1'\nfrom = ['lib/**']\nforbid-import = ['routes']\n",
+        "version = 2\n[rules]\nenable = ['reforge.codebase.architecture_contract']\n[[architecture.layers]]\nname = 'l1'\nfrom = ['lib/**']\nforbid-import = ['routes']\n",
     )
     .unwrap();
     let report_b = analyze_json(&root);
@@ -125,8 +125,6 @@ enable = [
   "reforge.codebase.anti_gaming",
   "reforge.codebase.architecture_contract",
 ]
-[codebase]
-churn = "off"
 
 [[architecture.layers]]
 name = "lib-clean"

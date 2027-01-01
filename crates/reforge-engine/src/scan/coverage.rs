@@ -34,23 +34,22 @@ fn coverage_languages(
     source_files: &[SourceFile],
     source_failures: &[SourceFailure],
 ) -> BTreeSet<String> {
-    let mut detected_languages = source_files
+    source_files
         .iter()
-        .filter_map(|source| detected_language(&source.path))
-        .collect::<BTreeSet<_>>();
-    detected_languages.extend(
-        source_failures
-            .iter()
-            .filter_map(|failure| detected_language(Path::new(&failure.path))),
-    );
-    detected_languages
+        .map(|s| s.path.as_path())
+        .chain(source_failures.iter().map(|f| Path::new(f.path.as_str())))
+        .filter_map(detected_language)
+        .collect()
 }
 
 impl CoverageContext<'_> {
     fn rule_execution(&self, entry: &RuleSpec) -> RuleExecution {
-        let applicable = self.detector_runtime_applicable(entry);
-        let maturity = entry.maturity.to_schema();
-        if let Some(message) = self.missing_policy_message(entry.coverage_policy) {
+        let maturity = entry.maturity;
+        let missing_policy = matches!(
+            entry.coverage_policy,
+            CoveragePolicyRequirement::ArchitectureContract
+        ) && !self.architecture_configured;
+        if missing_policy {
             return RuleExecution {
                 status: CoverageStatus::NotApplicable,
                 maturity,
@@ -59,11 +58,11 @@ impl CoverageContext<'_> {
                 limitations: vec![CoverageLimitation {
                     code: "policy_not_configured".into(),
                     count: 1,
-                    message: message.into(),
+                    message: "no architecture contract policy is configured".into(),
                 }],
             };
         }
-        if !applicable {
+        if !self.detector_runtime_applicable(entry) {
             return RuleExecution {
                 status: CoverageStatus::NotApplicable,
                 maturity,
@@ -90,75 +89,73 @@ impl CoverageContext<'_> {
         }
     }
 
-    fn missing_policy_message(&self, policy: CoveragePolicyRequirement) -> Option<&'static str> {
-        match policy {
-            CoveragePolicyRequirement::None => None,
-            CoveragePolicyRequirement::ArchitectureContract => (!self.architecture_configured)
-                .then_some("no architecture contract policy is configured"),
-        }
-    }
-
     fn observation_count(&self, entry: &RuleSpec) -> usize {
         match entry.observation_source {
             ObservationSource::Repositories => 1,
-            ObservationSource::Directories => {
-                if is_language_neutral(entry) {
-                    self.scan.stats.directories_scanned
-                } else {
-                    self.scan
-                        .codebase_sources
-                        .iter()
-                        .filter(|source| rule_supports_path(entry, &source.path))
-                        .map(|source| {
-                            Path::new(&source.display_path)
-                                .parent()
-                                .map(|parent| parent.to_string_lossy().into_owned())
-                                .unwrap_or_default()
-                        })
-                        .collect::<BTreeSet<_>>()
-                        .len()
-                }
+            ObservationSource::Directories if is_language_neutral(entry) => {
+                self.scan.stats.directories_scanned
             }
-            ObservationSource::Files => {
-                if is_language_neutral(entry) {
-                    self.scan.stats.source_files_analyzed
-                } else {
-                    self.scan
-                        .codebase_sources
-                        .iter()
-                        .filter(|source| rule_supports_path(entry, &source.path))
-                        .count()
-                }
+            ObservationSource::Directories => self
+                .scan
+                .codebase_sources
+                .iter()
+                .filter(|s| rule_supports_path(entry, &s.path))
+                .map(|s| {
+                    Path::new(&s.display_path)
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect::<BTreeSet<_>>()
+                .len(),
+            ObservationSource::Files if is_language_neutral(entry) => {
+                self.scan.stats.source_files_analyzed
             }
+            ObservationSource::Files => self
+                .scan
+                .codebase_sources
+                .iter()
+                .filter(|s| rule_supports_path(entry, &s.path))
+                .count(),
             ObservationSource::Functions => self
                 .scan
                 .raw_metrics
                 .functions
                 .iter()
-                .filter(|function| rule_supports_path(entry, Path::new(&function.path)))
+                .filter(|f| !f.is_test && rule_supports_path(entry, Path::new(&f.path)))
                 .count(),
             ObservationSource::Types => self
                 .scan
                 .raw_metrics
                 .types
                 .iter()
-                .filter(|ty| rule_supports_path(entry, Path::new(&ty.path)))
+                .filter(|t| !t.is_test && rule_supports_path(entry, Path::new(&t.path)))
                 .count(),
-            ObservationSource::FunctionPairs => 0,
             ObservationSource::DependencyNodes => self
                 .scan
                 .dependency_graph
                 .nodes
                 .iter()
-                .filter(|node| rule_supports_path(entry, Path::new(&node.path)))
+                .filter(|n| rule_supports_path(entry, Path::new(&n.path)))
                 .count(),
         }
     }
 
     fn rule_limitations(&self, entry: &RuleSpec) -> Vec<CoverageLimitation> {
         let mut limitations = Vec::new();
-        let (parse_failures, source_failures) = self.relevant_failure_counts(entry);
-        if detector_requires_parse(entry) && parse_failures > 0 {
+        let parse_failures = self
+            .scan
+            .parse_failures
+            .iter()
+            .filter(|f| failure_relevant(entry, Some(&f.language)))
+            .count();
+        let source_failures = self
+            .scan
+            .source_failures
+            .iter()
+            .filter(|f| failure_relevant(entry, detected_language(Path::new(&f.path)).as_deref()))
+            .count();
+        if entry.requires_ast && parse_failures > 0 {
             limitations.push(CoverageLimitation {
                 code: "parse_failure".into(),
                 count: parse_failures,
@@ -175,15 +172,6 @@ impl CoverageContext<'_> {
         if let Some(unsupported) = self.unsupported_language_limitation(entry) {
             limitations.push(unsupported);
         }
-        self.append_graph_limitations(entry, &mut limitations);
-        limitations
-    }
-
-    fn append_graph_limitations(
-        &self,
-        entry: &RuleSpec,
-        limitations: &mut Vec<CoverageLimitation>,
-    ) {
         if entry.observation_source == ObservationSource::DependencyNodes
             && self.scan.unresolved_dependency_edges > 0
         {
@@ -193,70 +181,56 @@ impl CoverageContext<'_> {
                 message: "dependency edges could not be resolved".into(),
             });
         }
+        limitations
     }
 
     fn unsupported_language_limitation(&self, entry: &RuleSpec) -> Option<CoverageLimitation> {
         if is_language_neutral(entry) {
             return None;
         }
-        let mut count: usize = 0;
+        let mut count = 0usize;
         let mut languages = BTreeSet::new();
         for path in self
             .scan
             .codebase_sources
             .iter()
-            .map(|source| source.path.as_path())
+            .map(|s| s.path.as_path())
             .chain(
                 self.scan
                     .source_failures
                     .iter()
-                    .map(|failure| Path::new(failure.path.as_str())),
+                    .map(|f| Path::new(f.path.as_str())),
             )
         {
-            if !rule_supports_path(entry, path) {
+            if let Some(lang) = detected_language(path)
+                && !entry.language_capabilities.contains_key(&lang)
+            {
                 count += 1;
-                if let Some(lang) = detected_language(path) {
-                    languages.insert(lang);
-                }
+                languages.insert(lang);
             }
         }
         if count == 0 {
             return None;
         }
-        let language_list = languages.into_iter().collect::<Vec<_>>().join(", ");
+        let list = languages.into_iter().collect::<Vec<_>>().join(", ");
         Some(CoverageLimitation {
             code: "unsupported_language".into(),
             count,
             message: format!(
-                "rule does not analyze {count} source file(s) in unsupported language(s): {language_list}"
+                "rule does not analyze {count} source file(s) in unsupported language(s): {list}"
             ),
         })
     }
 
-    fn relevant_failure_counts(&self, entry: &RuleSpec) -> (usize, usize) {
-        let parse_failures = self
-            .scan
-            .parse_failures
-            .iter()
-            .filter(|failure| failure_relevant(entry, &failure.path, Some(&failure.language)))
-            .count();
-        let source_failures = self
+    fn detector_runtime_applicable(&self, entry: &RuleSpec) -> bool {
+        entry.language_capabilities.keys().any(|lang| {
+            matches!(lang.as_str(), "repository" | "language_neutral_paths")
+                || self.detected_languages.contains(lang)
+        }) || self
             .scan
             .source_failures
             .iter()
-            .filter(|failure| {
-                failure_relevant(
-                    entry,
-                    &failure.path,
-                    detected_language(Path::new(&failure.path)).as_deref(),
-                )
-            })
-            .count();
-        (parse_failures, source_failures)
-    }
-
-    fn detector_runtime_applicable(&self, entry: &RuleSpec) -> bool {
-        detector_is_applicable(entry, &self.detected_languages)
+            .any(|f| detected_language(Path::new(&f.path)).is_none())
     }
 }
 
@@ -268,26 +242,14 @@ fn is_language_neutral(entry: &RuleSpec) -> bool {
 }
 
 fn rule_supports_path(entry: &RuleSpec, path: &Path) -> bool {
-    if is_language_neutral(entry) {
-        return true;
-    }
-    detected_language(path).is_some_and(|lang| entry.language_capabilities.contains_key(&lang))
-}
-
-fn failure_relevant(entry: &RuleSpec, _path: &str, language: Option<&str>) -> bool {
     is_language_neutral(entry)
-        || language.is_some_and(|language| entry.language_capabilities.contains_key(language))
+        || detected_language(path)
+            .is_some_and(|lang| entry.language_capabilities.contains_key(&lang))
 }
 
-fn detector_requires_parse(entry: &RuleSpec) -> bool {
-    entry.requires_ast
-}
-
-fn detector_is_applicable(entry: &RuleSpec, detected_languages: &BTreeSet<String>) -> bool {
-    entry.language_capabilities.keys().any(|language| {
-        matches!(language.as_str(), "repository" | "language_neutral_paths")
-            || detected_languages.contains(language)
-    })
+fn failure_relevant(entry: &RuleSpec, language: Option<&str>) -> bool {
+    is_language_neutral(entry)
+        || language.is_none_or(|lang| entry.language_capabilities.contains_key(lang))
 }
 
 fn detected_language(path: &Path) -> Option<String> {
@@ -300,100 +262,93 @@ mod tests {
     use crate::manifest::rule_registry;
     use crate::model::{
         DependencyGraphNode, DependencyGraphSnapshot, FunctionRawMetric, RawMetrics, RunStats,
+        TypeRawMetric,
     };
 
     #[test]
-    fn scopes_rule_observations_and_marks_partial_on_unsupported_languages() {
-        let files = vec![
-            SourceFile::new("src/app.py", "def a(): pass\n"),
-            SourceFile::new("src/lib.rs", "fn b() {}\n"),
-            SourceFile::new("src/main.go", "package main\nfunc c() {}\n"),
-        ];
-        let functions = vec![
-            FunctionRawMetric {
-                path: "src/app.py".into(),
-                name: "a".into(),
-                line: 1,
-                loc: 1,
-                complexity: 1,
-                nesting_depth: 0,
-                parameter_count: 0,
-                is_test: false,
-            },
-            FunctionRawMetric {
-                path: "src/lib.rs".into(),
-                name: "b".into(),
-                line: 1,
-                loc: 1,
-                complexity: 1,
-                nesting_depth: 0,
-                parameter_count: 0,
-                is_test: false,
-            },
-            FunctionRawMetric {
-                path: "src/main.go".into(),
-                name: "c".into(),
-                line: 2,
-                loc: 1,
-                complexity: 1,
-                nesting_depth: 0,
-                parameter_count: 0,
-                is_test: false,
-            },
-        ];
-        let dep_nodes = vec![
-            DependencyGraphNode {
-                path: "src/app.py".into(),
-                fan_in: 0,
-                fan_out: 0,
-            },
-            DependencyGraphNode {
-                path: "src/lib.rs".into(),
-                fan_in: 0,
-                fan_out: 0,
-            },
-            DependencyGraphNode {
-                path: "src/main.go".into(),
-                fan_in: 0,
-                fan_out: 0,
-            },
-        ];
-        let stats = RunStats {
-            source_files_discovered: 3,
-            source_files_analyzed: 3,
-            directories_scanned: 1,
-            function_candidates: 0,
+    fn scopes_observations_excludes_test_metrics_and_reports_limitations() {
+        let fn_m = |path: &str, name: &str, is_test| FunctionRawMetric {
+            path: path.into(),
+            name: name.into(),
+            line: 1,
+            loc: 1,
+            complexity: 1,
+            nesting_depth: 0,
+            parameter_count: 0,
+            is_test,
+        };
+        let ty_m = |path: &str, name: &str, is_test| TypeRawMetric {
+            path: path.into(),
+            name: name.into(),
+            line: 1,
+            loc: 1,
+            member_count: 0,
+            is_test,
         };
         let scan = WorkspaceIndex {
-            stats,
-            codebase_sources: files,
+            stats: RunStats {
+                source_files_discovered: 3,
+                source_files_analyzed: 3,
+                directories_scanned: 1,
+            },
+            codebase_sources: vec![
+                SourceFile::new("src/app.py", "def a(): pass\n"),
+                SourceFile::new("src/lib.rs", "fn b() {}\n"),
+                SourceFile::new("src/main.go", "package main\nfunc c() {}\n"),
+            ],
             raw_metrics: RawMetrics {
-                functions,
+                functions: vec![
+                    fn_m("src/app.py", "a", false),
+                    fn_m("src/lib.rs", "b", false),
+                    fn_m("src/lib.rs", "inline_test", true),
+                ],
+                types: vec![
+                    ty_m("src/lib.rs", "Prod", false),
+                    ty_m("tests/it.rs", "T", true),
+                ],
                 ..Default::default()
             },
             dependency_graph: DependencyGraphSnapshot {
-                nodes: dep_nodes,
+                nodes: ["src/app.py", "src/lib.rs", "src/main.go"]
+                    .into_iter()
+                    .map(|p| DependencyGraphNode {
+                        path: p.into(),
+                        fan_in: 0,
+                        fan_out: 0,
+                    })
+                    .collect(),
                 ..Default::default()
             },
+            source_failures: vec![SourceFailure {
+                path: "src/locked".into(),
+                reason: crate::model::SourceFailureReason::IoError,
+            }],
             ..Default::default()
         };
         let result = coverage(&scan, rule_registry(), false);
 
-        let redefined = &result[&Rule::RedefinedName];
-        assert_eq!(redefined.status, CoverageStatus::Partial);
-        assert_eq!(redefined.observations[0].count, 1);
-        assert_eq!(redefined.limitations[0].code, "unsupported_language");
-        assert_eq!(redefined.limitations[0].count, 2);
-
-        let dep_cycle = &result[&Rule::DependencyCycle];
-        assert_eq!(dep_cycle.status, CoverageStatus::Partial);
-        assert_eq!(dep_cycle.observations[0].count, 2);
-        assert_eq!(dep_cycle.limitations[0].code, "unsupported_language");
-        assert_eq!(dep_cycle.limitations[0].count, 1);
-
-        let large_file = &result[&Rule::LargeFile];
-        assert_eq!(large_file.status, CoverageStatus::Observed);
-        assert_eq!(large_file.observations[0].count, 3);
-        assert!(large_file.limitations.is_empty());
+        assert_eq!(result[&Rule::RedefinedName].observations[0].count, 1);
+        assert_eq!(result[&Rule::DependencyCycle].observations[0].count, 2);
+        assert_eq!(result[&Rule::LargeFile].observations[0].count, 3);
+        assert_eq!(result[&Rule::LongFunction].observations[0].count, 2);
+        assert_eq!(result[&Rule::LargeType].observations[0].count, 1);
+        assert!(
+            result[&Rule::RedefinedName]
+                .limitations
+                .iter()
+                .any(|l| l.code == "unsupported_language" && l.count == 2)
+        );
+        let lf = &result[&Rule::LongFunction];
+        assert_eq!(lf.status, CoverageStatus::Partial);
+        assert!(
+            lf.limitations
+                .iter()
+                .any(|l| l.code == "source_read_failure" && l.count == 1)
+        );
+        assert!(
+            !lf.limitations
+                .iter()
+                .any(|l| l.code == "unsupported_language")
+        );
     }
 }

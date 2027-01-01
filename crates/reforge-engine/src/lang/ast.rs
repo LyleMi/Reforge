@@ -6,9 +6,8 @@ mod callables;
 mod params;
 
 pub(super) use callables::{
-    count_go_imports, count_js_ts_imports, extract_csharp_callable, extract_go_callable,
-    extract_java_callable, extract_js_ts_callable, extract_lean_callable, extract_python_callable,
-    extract_rust_callable,
+    count_csharp_imports, count_go_imports, count_js_ts_imports, extract_declared_callable,
+    extract_js_ts_callable, extract_lean_callable,
 };
 pub(super) use params::{
     field_named_parameter_names, go_parameter_names, js_ts_parameter_names, lean_parameter_names,
@@ -45,18 +44,9 @@ pub(crate) struct DepGraphSpec {
     pub(crate) supports_ts_nodenext: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CallableBinding {
-    Declared,
-    Variable,
-    MemberExpression,
-    Anonymous,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct CallableNode<'tree> {
     pub(crate) name: Option<String>,
-    pub(crate) binding: CallableBinding,
     pub(crate) parameters: Option<Node<'tree>>,
     pub(crate) body: Node<'tree>,
 }
@@ -68,20 +58,19 @@ pub(crate) fn is_binding_identifier_kind(kind: &str) -> bool {
             | FIELD_IDENTIFIER_KIND
             | PROPERTY_IDENTIFIER_KIND
             | SHORTHAND_PROPERTY_IDENTIFIER_KIND
-            | "constant"
-            | "name"
-            | "variable_name"
     )
 }
 
 pub(crate) fn is_comment_node_kind(kind: &str) -> bool {
-    kind.contains("comment") || kind == "marginalia"
+    kind.contains("comment")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RustVisibility {
     Public,
     Crate,
+    Super,
+    SelfOnly,
     Restricted,
 }
 
@@ -90,22 +79,45 @@ pub(crate) fn rust_visibility(node: Node<'_>, source: &str) -> Option<RustVisibi
     let vis = node
         .children(&mut cursor)
         .find(|child| child.kind() == "visibility_modifier")?;
-    if vis.named_child_count() == 0 {
-        return Some(RustVisibility::Public);
-    }
     let mut vis_cursor = vis.walk();
-    let is_crate = vis.named_children(&mut vis_cursor).any(|child| {
-        child.kind() == "crate"
-            || child
-                .utf8_text(source.as_bytes())
-                .ok()
-                .is_some_and(|text| text.trim() == "crate")
-    });
-    if is_crate {
+    let mut scope_children = vis
+        .named_children(&mut vis_cursor)
+        .filter(|child| !is_comment_node_kind(child.kind()));
+    let Some(scope) = scope_children.next() else {
+        return Some(RustVisibility::Public);
+    };
+    let kind = scope.kind();
+    let trimmed = scope
+        .utf8_text(source.as_bytes())
+        .ok()
+        .map(str::trim)
+        .unwrap_or("");
+    if kind == "crate" || trimmed == "crate" {
         Some(RustVisibility::Crate)
+    } else if kind == "super" || trimmed == "super" {
+        Some(RustVisibility::Super)
+    } else if kind == "self" || trimmed == "self" {
+        Some(RustVisibility::SelfOnly)
     } else {
         Some(RustVisibility::Restricted)
     }
+}
+
+/// Extract the non-comment path segments of a Rust `visibility_modifier` scope
+/// (e.g. `pub(in /* note */ crate::a::b)` -> `["crate", "a", "b"]`,
+/// `pub(in super::/* c */x)` -> `["super", "x"]`).
+pub(crate) fn rust_visibility_scope_segments(node: Node<'_>, source: &str) -> Option<Vec<String>> {
+    let mut cursor = node.walk();
+    let vis = node
+        .children(&mut cursor)
+        .find(|child| child.kind() == "visibility_modifier")?;
+    let mut vis_cursor = vis.walk();
+    let scope = vis
+        .named_children(&mut vis_cursor)
+        .find(|child| !is_comment_node_kind(child.kind()))?;
+    let mut segments = Vec::new();
+    push_rust_scoped_segments(scope, source, &mut segments);
+    (!segments.is_empty()).then_some(segments)
 }
 
 pub(crate) fn child_by_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node<'tree>> {
@@ -114,10 +126,110 @@ pub(crate) fn child_by_kind<'tree>(node: Node<'tree>, kind: &str) -> Option<Node
         .find(|child| child.kind() == kind)
 }
 
+/// Push named children of `node` onto a LIFO traversal `stack` in reverse order
+/// so popping visits children in natural source order.
 pub(crate) fn push_named_children<'tree>(node: Node<'tree>, stack: &mut Vec<Node<'tree>>) {
+    let start = stack.len();
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        stack.push(child);
+    stack.extend(node.named_children(&mut cursor));
+    stack[start..].reverse();
+}
+
+/// Expand the `argument` node of a Rust `use_declaration` into its individual
+/// normalized segment lists (with `"*"` as the trailing segment for wildcard
+/// imports), skipping any intervening comment nodes everywhere.
+pub(crate) fn expand_rust_use_argument(argument: Node<'_>, source: &str) -> Vec<Vec<String>> {
+    let mut collector = RustUseCollector {
+        source,
+        prefix: Vec::new(),
+        paths: Vec::new(),
+    };
+    collector.visit(argument);
+    collector.paths
+}
+
+struct RustUseCollector<'a> {
+    source: &'a str,
+    prefix: Vec<String>,
+    paths: Vec<Vec<String>>,
+}
+
+impl RustUseCollector<'_> {
+    fn visit(&mut self, node: Node<'_>) {
+        if is_comment_node_kind(node.kind()) {
+            return;
+        }
+        let saved_len = self.prefix.len();
+        if let Some(list) = node.child_by_field_name("list") {
+            if let Some(path) = node.child_by_field_name("path") {
+                self.push_scoped_segments(path);
+            }
+            self.visit(list);
+        } else if node.child_by_field_name("alias").is_some() {
+            if let Some(path) = node.child_by_field_name("path") {
+                self.visit(path);
+            }
+        } else if node.kind() == "use_list" {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                self.visit(child);
+            }
+        } else if node.kind() == "use_wildcard" {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                self.push_scoped_segments(child);
+            }
+            self.prefix.push("*".to_string());
+            self.paths.push(self.prefix.clone());
+        } else if node.kind() == "scoped_identifier" || node.child_by_field_name("path").is_some() {
+            if let Some(path) = node.child_by_field_name("path") {
+                self.push_scoped_segments(path);
+            }
+            if let Some(name) = node.child_by_field_name("name") {
+                self.push_scoped_segments(name);
+            }
+            if !self.prefix.is_empty() {
+                self.paths.push(self.prefix.clone());
+            }
+        } else if node.named_child_count() == 0
+            && let Ok(text) = node.utf8_text(self.source.as_bytes())
+        {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if trimmed == "self" && !self.prefix.is_empty() {
+                    self.paths.push(self.prefix.clone());
+                } else {
+                    self.prefix.push(trimmed.to_string());
+                    self.paths.push(self.prefix.clone());
+                }
+            }
+        }
+        self.prefix.truncate(saved_len);
+    }
+
+    fn push_scoped_segments(&mut self, node: Node<'_>) {
+        push_rust_scoped_segments(node, self.source, &mut self.prefix);
+    }
+}
+
+fn push_rust_scoped_segments(node: Node<'_>, source: &str, out: &mut Vec<String>) {
+    if is_comment_node_kind(node.kind()) {
+        return;
+    }
+    if node.kind() == "scoped_identifier" || node.child_by_field_name("path").is_some() {
+        if let Some(path) = node.child_by_field_name("path") {
+            push_rust_scoped_segments(path, source, out);
+        }
+        if let Some(name) = node.child_by_field_name("name") {
+            push_rust_scoped_segments(name, source, out);
+        }
+        return;
+    }
+    if let Ok(text) = node.utf8_text(source.as_bytes()) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
     }
 }
 
@@ -130,7 +242,7 @@ pub(crate) fn node_name_text(node: Node<'_>, source: &str) -> Option<String> {
 
 pub(crate) fn normalize_identifier(text: &str) -> String {
     text.trim_matches(|ch: char| !ch.is_alphanumeric() && ch != '_')
-        .to_ascii_lowercase()
+        .to_string()
 }
 
 pub(crate) fn count_named_descendants(node: Node<'_>, kind: &str) -> usize {
@@ -142,8 +254,31 @@ pub(crate) fn count_named_descendants(node: Node<'_>, kind: &str) -> usize {
     count
 }
 
-pub(crate) fn never_inline_test_module(_node: Node<'_>, _source: &str) -> bool {
-    false
+/// Returns `true` when `node` carries any of `tokens` as a Java `modifiers` keyword
+/// or C# `modifier` child (ignoring annotations and comments).
+pub(crate) fn has_modifier_token(node: Node<'_>, source: &str, tokens: &[&str]) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|child| match child.kind() {
+            "modifiers" => {
+                // In Java, modifier keywords are unnamed children of `modifiers`, while
+                // annotations and comments are named children and must be ignored.
+                let mut mod_cursor = child.walk();
+                child.children(&mut mod_cursor).any(|m| {
+                    !m.is_named()
+                        && m.utf8_text(source.as_bytes())
+                            .ok()
+                            .map(str::trim)
+                            .is_some_and(|text| tokens.contains(&text))
+                })
+            }
+            "modifier" => child
+                .utf8_text(source.as_bytes())
+                .ok()
+                .map(str::trim)
+                .is_some_and(|text| tokens.contains(&text)),
+            _ => false,
+        })
 }
 
 pub(crate) fn lean_declaration_has_modifier(node: Node<'_>, source: &str, modifier: &str) -> bool {
@@ -154,9 +289,21 @@ pub(crate) fn lean_declaration_has_modifier(node: Node<'_>, source: &str, modifi
     } else {
         return false;
     };
-    child_by_kind(decl, "decl_modifiers")
-        .and_then(|mods| mods.utf8_text(source.as_bytes()).ok())
-        .is_some_and(|text| text.split_whitespace().any(|token| token == modifier))
+    let Some(mods) = child_by_kind(decl, "decl_modifiers") else {
+        return false;
+    };
+    let mut cursor = mods.walk();
+    mods.children(&mut cursor).any(|child| {
+        if is_comment_node_kind(child.kind())
+            || matches!(child.kind(), "doc_comment" | "attributes")
+        {
+            return false;
+        }
+        child
+            .utf8_text(source.as_bytes())
+            .ok()
+            .is_some_and(|text| text.split_whitespace().any(|token| token == modifier))
+    })
 }
 
 #[cfg(test)]
@@ -204,14 +351,52 @@ pub(in crate::inner) fn scoped_pub() {}
                 ("async_pub".into(), Some(RustVisibility::Public)),
                 ("crate_pub".into(), Some(RustVisibility::Crate)),
                 ("in_crate_pub".into(), Some(RustVisibility::Crate)),
-                ("super_pub".into(), Some(RustVisibility::Restricted)),
-                ("self_pub".into(), Some(RustVisibility::Restricted)),
+                ("super_pub".into(), Some(RustVisibility::Super)),
+                ("self_pub".into(), Some(RustVisibility::SelfOnly)),
                 ("scoped_pub".into(), Some(RustVisibility::Restricted)),
             ]
         );
         assert!(is_comment_node_kind("line_comment"));
         assert!(is_comment_node_kind("doc_comment"));
-        assert!(is_comment_node_kind("marginalia"));
         assert!(!is_comment_node_kind("string_literal"));
+    }
+
+    #[test]
+    fn expands_rust_use_trees_while_skipping_comments() {
+        let source = r#"
+use crate::{
+    /* note */ a,
+    b::/* middle */ c::{self, d as alias_d},
+    // trailing line comment
+    e::*,
+};
+use ::ext_crate::Thing;
+"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+
+        let mut expanded = Vec::new();
+        let mut cursor = tree.root_node().walk();
+        for child in tree.root_node().named_children(&mut cursor) {
+            if child.kind() == "use_declaration"
+                && let Some(arg) = child.child_by_field_name("argument")
+            {
+                expanded.extend(expand_rust_use_argument(arg, source));
+            }
+        }
+
+        assert_eq!(
+            expanded,
+            vec![
+                vec!["crate", "a"],
+                vec!["crate", "b", "c"],
+                vec!["crate", "b", "c", "d"],
+                vec!["crate", "e", "*"],
+                vec!["ext_crate", "Thing"],
+            ]
+        );
     }
 }

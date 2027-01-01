@@ -1,16 +1,52 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 use crate::{
     AnalysisCoverage, BaselineComparison, BaselineEntry, BaselineState, CoverageLimitation,
-    CoverageStatus, EntityRef, Evidence, IDENTITY_SCHEME, Issue, REPORT_SCHEMA_VERSION,
-    ReportProvenance, RuleActivation, Subject, SuppressionSummary, canonical_path,
-    content_fingerprint, issue_id,
+    CoverageStatus, EntityRef, Evidence, IDENTITY_SCHEME, Issue, Location, Measurement, Producer,
+    REPORT_SCHEMA_VERSION, ReportProvenance, RuleActivation, Subject, SuppressionSummary, Target,
+    canonical_path, content_fingerprint, issue_id,
 };
 
 mod comparison;
-pub(crate) use comparison::{comparison_entry, coverage_is_downgraded};
+pub(crate) use comparison::{
+    baseline_comparability_unknowns, comparison_entry, coverage_is_downgraded,
+};
+
+pub(crate) fn validate_producer_and_target(producer: &Producer, target: &Target) -> Result<()> {
+    validate_namespace("producer name", &producer.name)?;
+    require_non_empty("producer version", &producer.version)?;
+    require_optional_non_empty("producer revision", producer.revision.as_deref())?;
+    require_non_empty("target root", &target.root)?;
+    require_non_empty("target workspace_identity", &target.workspace_identity)?;
+    require_optional_non_empty("target source_revision", target.source_revision.as_deref())
+}
+
+fn require_non_empty(label: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("{label} must not be empty");
+    }
+    Ok(())
+}
+
+fn require_optional_non_empty(label: &str, value: Option<&str>) -> Result<()> {
+    if value.is_some_and(|v| v.trim().is_empty()) {
+        bail!("{label} must be omitted rather than empty");
+    }
+    Ok(())
+}
+
+fn reject_observed_limitations(
+    label: &str,
+    status: CoverageStatus,
+    limitations: &[CoverageLimitation],
+) -> Result<()> {
+    if status == CoverageStatus::Observed && !limitations.is_empty() {
+        bail!("{label} cannot be observed with non-empty limitations");
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_provenance(
     provenance: &ReportProvenance,
@@ -22,31 +58,28 @@ pub(crate) fn validate_provenance(
             provenance.identity_scheme
         );
     }
-    if provenance.scope_digest.trim().is_empty() {
-        bail!("report provenance scope digest must not be empty");
-    }
-    for (analysis, analysis_coverage) in coverage {
-        let entry = provenance
-            .analyses
-            .get(analysis)
-            .with_context(|| format!("missing provenance for analysis `{analysis}`"))?;
+    require_non_empty("report provenance scope digest", &provenance.scope_digest)?;
+    for (analysis, entry) in &provenance.analyses {
+        validate_analysis_name("provenance analysis", analysis)?;
         if entry.config_digest.trim().is_empty() || entry.policy_digest.trim().is_empty() {
             bail!("analysis provenance digests must not be empty for `{analysis}`");
         }
-        for rule in analysis_coverage.rules.keys() {
-            validate_rule_provenance(provenance, rule)?;
+    }
+    for (rule, entry) in &provenance.rules {
+        validate_namespace("provenance rule", rule)?;
+        if entry.semantic_version.trim().is_empty() || entry.evaluation_digest.trim().is_empty() {
+            bail!("rule provenance fields must not be empty for `{rule}`");
         }
     }
-    Ok(())
-}
-
-fn validate_rule_provenance(provenance: &ReportProvenance, rule: &str) -> Result<()> {
-    let entry = provenance
-        .rules
-        .get(rule)
-        .with_context(|| format!("missing provenance for rule `{rule}`"))?;
-    if entry.semantic_version.trim().is_empty() || entry.evaluation_digest.trim().is_empty() {
-        bail!("rule provenance fields must not be empty for `{rule}`");
+    for (analysis, analysis_coverage) in coverage {
+        if !provenance.analyses.contains_key(analysis) {
+            bail!("missing provenance for analysis `{analysis}`");
+        }
+        for rule in analysis_coverage.rules.keys() {
+            if !provenance.rules.contains_key(rule) {
+                bail!("missing provenance for rule `{rule}`");
+            }
+        }
     }
     Ok(())
 }
@@ -56,11 +89,11 @@ pub(crate) fn validate_coverage(
 ) -> Result<()> {
     for (analysis, coverage) in coverage_by_analysis {
         validate_analysis_name("coverage analysis", analysis)?;
-        if coverage.status == CoverageStatus::Observed && !coverage.limitations.is_empty() {
-            bail!(
-                "coverage for analysis `{analysis}` cannot be observed with non-empty limitations"
-            );
-        }
+        reject_observed_limitations(
+            &format!("coverage for analysis `{analysis}`"),
+            coverage.status,
+            &coverage.limitations,
+        )?;
         validate_language_coverage(coverage)?;
         validate_rule_coverage(coverage)?;
         validate_limitations(&coverage.limitations)?;
@@ -72,7 +105,13 @@ pub(crate) fn validate_suppression(suppression: &SuppressionSummary) -> Result<(
     let mut total: usize = 0;
     for (rule, count) in &suppression.by_rule {
         validate_namespace("suppression rule", rule)?;
-        total = total.saturating_add(*count);
+        if *count == 0 {
+            bail!("suppression summary rule `{rule}` has a zero count");
+        }
+        let Some(next) = total.checked_add(*count) else {
+            bail!("suppression summary by_rule counts overflow usize");
+        };
+        total = next;
     }
     if suppression.evidence_count != total {
         bail!(
@@ -81,9 +120,7 @@ pub(crate) fn validate_suppression(suppression: &SuppressionSummary) -> Result<(
         );
     }
     for unused in &suppression.unused_config_suppressions {
-        if unused.trim().is_empty() {
-            bail!("unused_config_suppressions entries must not be empty");
-        }
+        require_non_empty("unused_config_suppressions entries", unused)?;
     }
     Ok(())
 }
@@ -121,24 +158,20 @@ fn validate_baseline_entry(id: &str, entry: &BaselineEntry, is_present: bool) ->
     }
     if !is_present && !matches!(entry.state, BaselineState::Absent | BaselineState::Unknown) {
         bail!(
-            "absent issue {id} cannot have baseline state `{:?}`",
+            "absent issue {id} cannot have baseline state `{}`",
             entry.state
         );
     }
-    validate_baseline_reason(id, entry)
-}
-
-fn validate_baseline_reason(id: &str, entry: &BaselineEntry) -> Result<()> {
     let has_reason = entry
         .reason
         .as_deref()
-        .is_some_and(|reason| !reason.trim().is_empty());
+        .is_some_and(|r| !r.trim().is_empty());
     if entry.state == BaselineState::Unknown && !has_reason {
         bail!("unknown baseline state for issue {id} must include a non-empty reason");
     }
     if entry.state != BaselineState::Unknown && entry.reason.is_some() {
         bail!(
-            "non-unknown baseline state `{:?}` for issue {id} must not include a reason",
+            "non-unknown baseline state `{}` for issue {id} must not include a reason",
             entry.state
         );
     }
@@ -147,18 +180,24 @@ fn validate_baseline_reason(id: &str, entry: &BaselineEntry) -> Result<()> {
 
 fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
     for (language_name, language) in &coverage.languages {
-        if language.status == CoverageStatus::Observed && !language.limitations.is_empty() {
+        require_non_empty("coverage language name", language_name)?;
+        if language_name.trim() != language_name || language_name.chars().any(char::is_control) {
             bail!(
-                "language coverage for `{language_name}` cannot be observed with non-empty limitations"
+                "coverage language name `{language_name}` must not contain control characters or leading/trailing whitespace"
             );
         }
+        reject_observed_limitations(
+            &format!("language coverage for `{language_name}`"),
+            language.status,
+            &language.limitations,
+        )?;
         for (capability, receipt) in &language.capabilities {
             validate_code("coverage capability", capability)?;
-            if receipt.status == CoverageStatus::Observed && !receipt.limitations.is_empty() {
-                bail!(
-                    "capability coverage for `{language_name}.{capability}` cannot be observed with non-empty limitations"
-                );
-            }
+            reject_observed_limitations(
+                &format!("capability coverage for `{language_name}.{capability}`"),
+                receipt.status,
+                &receipt.limitations,
+            )?;
             validate_limitations(&receipt.limitations)?;
         }
         validate_limitations(&language.limitations)?;
@@ -169,17 +208,17 @@ fn validate_language_coverage(coverage: &AnalysisCoverage) -> Result<()> {
 fn validate_rule_coverage(coverage: &AnalysisCoverage) -> Result<()> {
     for (rule, execution) in &coverage.rules {
         validate_namespace("coverage rule", rule)?;
-        if execution.status == CoverageStatus::Observed && !execution.limitations.is_empty() {
-            bail!("rule coverage for `{rule}` cannot be observed with non-empty limitations");
-        }
+        reject_observed_limitations(
+            &format!("rule coverage for `{rule}`"),
+            execution.status,
+            &execution.limitations,
+        )?;
         for observation in &execution.observations {
             validate_code("coverage observation name", &observation.name)?;
-            if observation.unit.trim().is_empty() {
-                bail!(
-                    "coverage observation {} has an empty unit",
-                    observation.name
-                );
-            }
+            require_non_empty(
+                &format!("coverage observation {} unit", observation.name),
+                &observation.unit,
+            )?;
         }
         validate_limitations(&execution.limitations)?;
     }
@@ -187,10 +226,20 @@ fn validate_rule_coverage(coverage: &AnalysisCoverage) -> Result<()> {
 }
 
 fn validate_limitations(limitations: &[CoverageLimitation]) -> Result<()> {
+    let mut seen_codes = BTreeSet::new();
     for limitation in limitations {
         validate_code("coverage limitation code", &limitation.code)?;
+        if !seen_codes.insert(limitation.code.as_str()) {
+            bail!("duplicate coverage limitation code `{}`", limitation.code);
+        }
         if limitation.count == 0 {
             bail!("coverage limitation {} has a zero count", limitation.code);
+        }
+        if limitation.message.trim().is_empty() {
+            bail!(
+                "coverage limitation {} must include a non-empty message",
+                limitation.code
+            );
         }
     }
     Ok(())
@@ -226,6 +275,8 @@ fn validate_issue<'a>(
     validate_analysis_name("issue analysis", &issue.analysis)?;
     validate_namespace("issue family", &issue.family)?;
     validate_subject(&issue.subject)?;
+    require_non_empty(&format!("issue {} title", issue.id), &issue.title)?;
+    require_non_empty(&format!("issue {} guidance", issue.id), &issue.guidance)?;
     if !is_valid_prefixed_hex_id(&issue.id, "ri7") {
         bail!(
             "issue `{}` is not a valid schema {REPORT_SCHEMA_VERSION} issue ID",
@@ -269,30 +320,37 @@ fn validate_subject(subject: &Subject) -> Result<()> {
 }
 
 fn validate_entity(entity: &EntityRef, symbol_required: bool) -> Result<()> {
-    if entity.key.trim().is_empty() {
-        bail!("subject entity key must not be empty");
-    }
+    require_non_empty("subject entity key", &entity.key)?;
     validate_path("subject entity path", &entity.path)?;
-    if entity.symbol.as_deref() == Some("") {
-        bail!("subject entity symbol must be omitted rather than empty");
-    }
-    if symbol_required
-        && entity
+    if symbol_required {
+        if entity
             .symbol
             .as_deref()
             .is_none_or(|symbol| symbol.trim().is_empty())
-    {
-        bail!("symbol subject must name a symbol");
+        {
+            bail!("symbol subject must name a symbol");
+        }
+    } else {
+        require_optional_non_empty("subject entity symbol", entity.symbol.as_deref())?;
     }
     Ok(())
 }
 
+fn is_windows_drive_relative(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2) != Some(&b'/')
+}
+
 fn validate_path(label: &str, path: &str) -> Result<()> {
-    if path.trim().is_empty() {
-        bail!("{label} must not be empty");
-    }
+    require_non_empty(label, path)?;
     if path.chars().any(char::is_control) {
         bail!("{label} must not contain control characters: `{path}`");
+    }
+    if is_windows_drive_relative(path) {
+        bail!("{label} must not be a Windows drive-relative path: `{path}`");
     }
     if canonical_path(path) != path {
         bail!("{label} must be canonical: `{path}`");
@@ -307,6 +365,10 @@ fn validate_issue_evidence<'a>(
     evidence_ids: &mut BTreeSet<&'a str>,
 ) -> Result<()> {
     validate_namespace("evidence rule", &evidence.rule)?;
+    require_non_empty(
+        &format!("evidence {} message", evidence.id),
+        &evidence.message,
+    )?;
     if !is_valid_prefixed_hex_id(&evidence.id, "re7") {
         bail!(
             "evidence `{}` is not a valid schema {REPORT_SCHEMA_VERSION} evidence ID",
@@ -329,19 +391,12 @@ fn validate_issue_evidence<'a>(
             issue.analysis
         );
     }
-    if rule_execution.status == CoverageStatus::Unsupported {
+    if !rule_execution.status.is_observable() {
         bail!(
-            "evidence {} names rule `{}` which has unsupported coverage in analysis `{}`",
+            "evidence {} names rule `{}` which has {} coverage in analysis `{}`",
             evidence.id,
             evidence.rule,
-            issue.analysis
-        );
-    }
-    if rule_execution.status == CoverageStatus::NotApplicable {
-        bail!(
-            "evidence {} names rule `{}` which has not_applicable coverage in analysis `{}`",
-            evidence.id,
-            evidence.rule,
+            rule_execution.status,
             issue.analysis
         );
     }
@@ -349,34 +404,57 @@ fn validate_issue_evidence<'a>(
         bail!("duplicate evidence ID {}", evidence.id);
     }
     for location in &evidence.locations {
-        validate_path("evidence location path", &location.path)?;
+        validate_location(&evidence.id, location)?;
     }
     for measurement in &evidence.measurements {
-        if !measurement.value.is_finite() {
-            bail!(
-                "evidence {} measurement `{}` has non-finite value",
-                evidence.id,
-                measurement.name
-            );
-        }
-        if let Some(threshold) = measurement.threshold
-            && !threshold.is_finite()
-        {
-            bail!(
-                "evidence {} measurement `{}` has non-finite threshold",
-                evidence.id,
-                measurement.name
-            );
-        }
-        if measurement.comparison.is_some() && measurement.threshold.is_none() {
-            bail!(
-                "evidence {} measurement `{}` specifies comparison without a threshold",
-                evidence.id,
-                measurement.name
-            );
-        }
+        validate_measurement(&evidence.id, measurement)?;
     }
     Ok(())
+}
+
+fn validate_location(evidence_id: &str, location: &Location) -> Result<()> {
+    validate_path("evidence location path", &location.path)?;
+    if location.line == Some(0) {
+        bail!(
+            "evidence {evidence_id} location `{}` must use a 1-based line number",
+            location.path
+        );
+    }
+    require_optional_non_empty(
+        &format!("evidence {evidence_id} location `{}` symbol", location.path),
+        location.symbol.as_deref(),
+    )
+}
+
+fn validate_measurement(evidence_id: &str, m: &Measurement) -> Result<()> {
+    require_non_empty(&format!("evidence {evidence_id} measurement name"), &m.name)?;
+    require_non_empty(
+        &format!("evidence {evidence_id} measurement `{}` unit", m.name),
+        &m.unit,
+    )?;
+    if !m.value.is_finite() {
+        bail!(
+            "evidence {evidence_id} measurement `{}` has non-finite value",
+            m.name
+        );
+    }
+    if m.threshold.is_some_and(|t| !t.is_finite()) {
+        bail!(
+            "evidence {evidence_id} measurement `{}` has non-finite threshold",
+            m.name
+        );
+    }
+    match (m.threshold.is_some(), m.comparison.is_some()) {
+        (false, true) => bail!(
+            "evidence {evidence_id} measurement `{}` specifies comparison without a threshold",
+            m.name
+        ),
+        (true, false) => bail!(
+            "evidence {evidence_id} measurement `{}` specifies threshold without a comparison",
+            m.name
+        ),
+        _ => Ok(()),
+    }
 }
 
 fn is_valid_prefixed_hex_id(value: &str, prefix: &str) -> bool {
@@ -409,7 +487,7 @@ fn validate_analysis_name(label: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_namespace(label: &str, value: &str) -> Result<()> {
+fn validate_namespace(label: &str, value: &str) -> Result<()> {
     if !value.contains('.') || !value.split('.').all(is_safe_identifier_segment) {
         bail!("{label} `{value}` must be namespaced (for example reforge.codebase.large_file)");
     }

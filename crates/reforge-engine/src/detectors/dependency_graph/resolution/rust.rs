@@ -1,59 +1,168 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
 use crate::index::ParsedSourceFile;
 use crate::lang::{
-    ATTRIBUTE_KIND, LanguageFamily, decode_ast_string_literal, has_rust_cfg_test_attribute,
+    ATTRIBUTE_KIND, LanguageFamily, decode_ast_string_literal, expand_rust_use_argument,
+    is_comment_node_kind, preceding_rust_attributes,
 };
-use crate::pathing::normalize_lookup_path;
+use crate::pathing::{
+    normalize_lookup_path, rust_crate_root as shared_rust_crate_root,
+    rust_module_directory as shared_rust_module_directory,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InlineModSegment {
+    Name(String),
+    PathOverride(String),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RustModuleSpecifier {
-    Standard(String),
-    PathOverride(String, String),
+    Standard {
+        inline_path: Vec<InlineModSegment>,
+        name: String,
+    },
+    PathOverride {
+        inline_path: Vec<InlineModSegment>,
+        path: String,
+    },
+}
+
+pub(super) fn resolve_rust_inline_mod_dir(
+    source_parent: &Path,
+    file_module_dir: &Path,
+    inline_path: &[InlineModSegment],
+    is_path_override: bool,
+) -> PathBuf {
+    if inline_path.is_empty() {
+        return if is_path_override {
+            source_parent.to_path_buf()
+        } else {
+            file_module_dir.to_path_buf()
+        };
+    }
+    let mut dir = match &inline_path[0] {
+        InlineModSegment::Name(seg) => file_module_dir.join(seg.strip_prefix("r#").unwrap_or(seg)),
+        InlineModSegment::PathOverride(seg) => source_parent.join(seg),
+    };
+    for segment in &inline_path[1..] {
+        match segment {
+            InlineModSegment::Name(seg) => {
+                dir = dir.join(seg.strip_prefix("r#").unwrap_or(seg));
+            }
+            InlineModSegment::PathOverride(seg) => {
+                dir = dir.join(seg);
+            }
+        }
+    }
+    dir
+}
+
+#[derive(Debug, Default)]
+pub(super) struct RustFileDependencies {
+    pub(super) includes: Vec<String>,
+    pub(super) modules: Vec<RustModuleSpecifier>,
+    pub(super) uses: Vec<(Vec<InlineModSegment>, Vec<String>)>,
+}
+
+pub(super) fn collect_rust_file_dependencies<'a>(
+    parsed_by_path: &BTreeMap<&'a str, &ParsedSourceFile>,
+) -> BTreeMap<&'a str, RustFileDependencies> {
+    parsed_by_path
+        .iter()
+        .filter(|(_, parsed)| parsed.family == LanguageFamily::Rust)
+        .map(|(&path, parsed)| {
+            (
+                path,
+                extract_rust_file_dependencies(&parsed.tree, parsed.file.source.as_ref()),
+            )
+        })
+        .collect()
+}
+
+fn record_pass_context(
+    target: PathBuf,
+    desired: PathBuf,
+    next_contexts: &mut BTreeMap<PathBuf, PathBuf>,
+    ambiguous: &mut BTreeSet<PathBuf>,
+) {
+    if ambiguous.contains(&target) {
+        return;
+    }
+    match next_contexts.get(&target) {
+        None => {
+            next_contexts.insert(target, desired);
+        }
+        Some(existing) if *existing == desired => {}
+        Some(_) => {
+            next_contexts.remove(&target);
+            ambiguous.insert(target);
+        }
+    }
 }
 
 pub(super) fn rust_module_contexts(
     parsed_by_path: &BTreeMap<&str, &ParsedSourceFile>,
+    rust_deps: &BTreeMap<&str, RustFileDependencies>,
     index: &BTreeMap<PathBuf, String>,
 ) -> BTreeMap<PathBuf, PathBuf> {
-    let mut contexts = BTreeMap::new();
-    for parsed in parsed_by_path
-        .values()
-        .filter(|parsed| parsed.family == LanguageFamily::Rust)
-    {
-        let source = &parsed.file;
-        let Some(parent) = source.path.parent() else {
-            continue;
-        };
-        let context = rust_module_directory(&source.path);
-        for included in rust_include_specifiers(&parsed.tree, source.source.as_ref()) {
-            let included = normalize_lookup_path(&parent.join(included));
-            if index.contains_key(&included) {
-                contexts.insert(included, context.clone());
+    let mut contexts: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut ambiguous: BTreeSet<PathBuf> = BTreeSet::new();
+    let max_passes = rust_deps.len().max(1) + 1;
+    for _ in 0..max_passes {
+        let mut next_contexts = BTreeMap::new();
+        for (&path, deps) in rust_deps {
+            let Some(parsed) = parsed_by_path.get(path) else {
+                continue;
+            };
+            let source = &parsed.file;
+            let Some(parent) = source.path.parent() else {
+                continue;
+            };
+            let normalized_source = normalize_lookup_path(&source.path);
+            let context = contexts
+                .get(&normalized_source)
+                .cloned()
+                .unwrap_or_else(|| rust_module_directory(&source.path, index));
+            for included in &deps.includes {
+                let included = normalize_lookup_path(&parent.join(included));
+                if index.contains_key(&included) {
+                    record_pass_context(
+                        included,
+                        context.clone(),
+                        &mut next_contexts,
+                        &mut ambiguous,
+                    );
+                }
             }
-        }
-        for module in rust_module_specifiers(&parsed.tree, source.source.as_ref()) {
-            if let RustModuleSpecifier::PathOverride(_, override_path) = module {
-                let target = normalize_lookup_path(&parent.join(override_path));
-                if index.contains_key(&target) {
-                    let target_dir = target.parent().unwrap_or(parent).to_path_buf();
-                    contexts.insert(target, target_dir);
+            for module in &deps.modules {
+                if let RustModuleSpecifier::PathOverride {
+                    inline_path,
+                    path: override_path,
+                } = module
+                {
+                    let base = resolve_rust_inline_mod_dir(parent, &context, inline_path, true);
+                    let target = normalize_lookup_path(&base.join(override_path));
+                    if index.contains_key(&target) {
+                        let target_dir = target.parent().unwrap_or(&base).to_path_buf();
+                        record_pass_context(target, target_dir, &mut next_contexts, &mut ambiguous);
+                    }
                 }
             }
         }
+        if next_contexts == contexts {
+            break;
+        }
+        contexts = next_contexts;
     }
     contexts
 }
 
-pub(super) fn rust_module_directory(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    match path.file_stem().and_then(|stem| stem.to_str()) {
-        Some("main" | "lib" | "mod") | None => parent.to_path_buf(),
-        Some(stem) => parent.join(stem),
-    }
+pub(super) fn rust_module_directory(path: &Path, index: &BTreeMap<PathBuf, String>) -> PathBuf {
+    shared_rust_module_directory(path, |candidate| index.contains_key(candidate))
 }
 
 pub(super) fn rust_crate_root(
@@ -61,100 +170,97 @@ pub(super) fn rust_crate_root(
     index: &BTreeMap<PathBuf, String>,
     root: &Path,
 ) -> PathBuf {
-    let normalized = normalize_lookup_path(source_path);
-    let mut src_fallback = None;
-    for ancestor in normalized.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        if index.contains_key(&ancestor.join("lib.rs"))
-            || index.contains_key(&ancestor.join("main.rs"))
-        {
-            return ancestor.to_path_buf();
-        }
-        if src_fallback.is_none()
-            && ancestor.file_name().and_then(|name| name.to_str()) == Some("src")
-        {
-            src_fallback = Some(ancestor.to_path_buf());
-        }
-    }
-    src_fallback.unwrap_or_else(|| normalize_lookup_path(root))
+    shared_rust_crate_root(source_path, |candidate| index.contains_key(candidate), root)
 }
 
-pub(super) fn rust_include_specifiers(tree: &Tree, source: &str) -> Vec<String> {
-    let mut includes = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if has_rust_cfg_test_attribute(node, source) {
-            continue;
+pub(super) fn extract_rust_file_dependencies(tree: &Tree, source: &str) -> RustFileDependencies {
+    let mut deps = RustFileDependencies::default();
+    let mut inline_stack = Vec::new();
+    walk_rust_file_dependencies(tree.root_node(), source, &mut inline_stack, &mut deps);
+    deps
+}
+
+fn walk_rust_file_dependencies(
+    node: Node<'_>,
+    source: &str,
+    inline_stack: &mut Vec<InlineModSegment>,
+    deps: &mut RustFileDependencies,
+) {
+    if crate::lang::LanguageFamily::Rust
+        .spec()
+        .is_inline_test_item(node, source)
+    {
+        return;
+    }
+    match node.kind() {
+        "mod_item" => {
+            let name = node
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source.as_bytes()).ok());
+            let path_attr = rust_path_attribute(node, source);
+            if let Some(body) = node.child_by_field_name("body") {
+                let segment = match (path_attr, name) {
+                    (Some(override_dir), _) => Some(InlineModSegment::PathOverride(override_dir)),
+                    (None, Some(mod_name)) => Some(InlineModSegment::Name(mod_name.to_string())),
+                    (None, None) => None,
+                };
+                if let Some(seg) = segment {
+                    inline_stack.push(seg);
+                    walk_rust_file_dependencies(body, source, inline_stack, deps);
+                    inline_stack.pop();
+                } else {
+                    walk_rust_file_dependencies(body, source, inline_stack, deps);
+                }
+            } else if let Some(name) = name {
+                let spec = match path_attr {
+                    Some(override_path) => RustModuleSpecifier::PathOverride {
+                        inline_path: inline_stack.clone(),
+                        path: override_path,
+                    },
+                    None => RustModuleSpecifier::Standard {
+                        inline_path: inline_stack.clone(),
+                        name: name.to_string(),
+                    },
+                };
+                deps.modules.push(spec);
+            }
+            return;
         }
-        if node.kind() == "macro_invocation"
-            && node
+        "use_declaration" => {
+            if let Some(arg) = node.child_by_field_name("argument") {
+                for mut segments in expand_rust_use_argument(arg, source) {
+                    if segments.last().is_some_and(|seg| seg == "*") {
+                        segments.pop();
+                    }
+                    if !segments.is_empty() {
+                        deps.uses.push((inline_stack.clone(), segments));
+                    }
+                }
+            }
+            return;
+        }
+        "macro_invocation" => {
+            if node
                 .child_by_field_name("macro")
                 .and_then(|m| m.utf8_text(source.as_bytes()).ok())
                 == Some("include")
-            && let Some(path) = direct_macro_string_literal_value(node, source)
-        {
-            includes.push(path);
-            continue;
-        }
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.named_children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev());
-    }
-    includes
-}
-
-pub(super) fn rust_module_specifiers(tree: &Tree, source: &str) -> Vec<RustModuleSpecifier> {
-    let mut modules = Vec::new();
-    let mut stack = vec![tree.root_node()];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "mod_item" {
-            if has_rust_cfg_test_attribute(node, source) {
-                continue;
-            }
-            if let Some(body) = node.child_by_field_name("body") {
-                stack.push(body);
-                continue;
-            }
-            if let Some(name) = node
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(source.as_bytes()).ok())
+                && let Some(path) = direct_macro_string_literal_value(node, source)
             {
-                let spec = match rust_path_attribute(node, source) {
-                    Some(override_path) => {
-                        RustModuleSpecifier::PathOverride(name.to_string(), override_path)
-                    }
-                    None => RustModuleSpecifier::Standard(name.to_string()),
-                };
-                modules.push(spec);
+                deps.includes.push(path);
+                return;
             }
-            continue;
         }
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.named_children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev());
+        _ => {}
     }
-    modules
+
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        walk_rust_file_dependencies(child, source, inline_stack, deps);
+    }
 }
 
 fn rust_path_attribute(node: Node<'_>, source: &str) -> Option<String> {
-    let mut sibling = node.prev_sibling();
-    while let Some(prev) = sibling {
-        match prev.kind() {
-            "line_comment" | "block_comment" => {
-                sibling = prev.prev_sibling();
-            }
-            "attribute_item" => {
-                if let Some(path) = extract_path_attr_value(prev, source) {
-                    return Some(path);
-                }
-                sibling = prev.prev_sibling();
-            }
-            _ => break,
-        }
-    }
-    None
+    preceding_rust_attributes(node).find_map(|attr| extract_path_attr_value(attr, source))
 }
 
 fn extract_path_attr_value(attr_item: Node<'_>, source: &str) -> Option<String> {
@@ -171,120 +277,6 @@ fn extract_path_attr_value(attr_item: Node<'_>, source: &str) -> Option<String> 
     first_string_literal_value(attr, source)
 }
 
-pub(super) fn rust_use_paths(tree: &Tree, source: &str) -> Vec<(usize, Vec<String>)> {
-    let mut results = Vec::new();
-    let mut stack = vec![(tree.root_node(), 0usize)];
-    while let Some((node, inline_mod_depth)) = stack.pop() {
-        match node.kind() {
-            "mod_item" => {
-                if !has_rust_cfg_test_attribute(node, source)
-                    && let Some(body) = node.child_by_field_name("body")
-                {
-                    stack.push((body, inline_mod_depth + 1));
-                }
-                continue;
-            }
-            "use_declaration" => {
-                if !has_rust_cfg_test_attribute(node, source)
-                    && let Some(arg) = node.child_by_field_name("argument")
-                {
-                    let mut collector = UsePathCollector {
-                        source,
-                        inline_mod_depth,
-                        prefix: Vec::new(),
-                        paths: &mut results,
-                    };
-                    collector.visit(arg);
-                }
-                continue;
-            }
-            _ => {}
-        }
-
-        let mut cursor = node.walk();
-        let children: Vec<_> = node.named_children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev().map(|c| (c, inline_mod_depth)));
-    }
-    results
-}
-
-struct UsePathCollector<'a> {
-    source: &'a str,
-    inline_mod_depth: usize,
-    prefix: Vec<String>,
-    paths: &'a mut Vec<(usize, Vec<String>)>,
-}
-
-impl UsePathCollector<'_> {
-    fn visit(&mut self, node: Node<'_>) {
-        let saved_len = self.prefix.len();
-        if let Some(list) = node.child_by_field_name("list") {
-            if let Some(path) = node.child_by_field_name("path") {
-                self.push_scoped_segments(path);
-            }
-            self.visit(list);
-        } else if node.child_by_field_name("alias").is_some() {
-            if let Some(path) = node.child_by_field_name("path") {
-                self.visit(path);
-            }
-        } else if let Some(path) = node.child_by_field_name("path") {
-            self.push_scoped_segments(path);
-            if let Some(name) = node.child_by_field_name("name")
-                && let Ok(text) = name.utf8_text(self.source.as_bytes())
-                && !text.is_empty()
-            {
-                self.prefix.push(text.to_string());
-            }
-            if !self.prefix.is_empty() {
-                self.paths
-                    .push((self.inline_mod_depth, self.prefix.clone()));
-            }
-        } else if node.kind() == "use_list" {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                self.visit(child);
-            }
-        } else if node.kind() == "use_wildcard" {
-            let mut cursor = node.walk();
-            for child in node.named_children(&mut cursor) {
-                self.push_scoped_segments(child);
-            }
-            if !self.prefix.is_empty() {
-                self.paths
-                    .push((self.inline_mod_depth, self.prefix.clone()));
-            }
-        } else if node.named_child_count() == 0
-            && let Ok(text) = node.utf8_text(self.source.as_bytes())
-            && !text.is_empty()
-        {
-            if text == "self" && !self.prefix.is_empty() {
-                self.paths
-                    .push((self.inline_mod_depth, self.prefix.clone()));
-            } else {
-                self.prefix.push(text.to_string());
-                self.paths
-                    .push((self.inline_mod_depth, self.prefix.clone()));
-            }
-        }
-        self.prefix.truncate(saved_len);
-    }
-
-    fn push_scoped_segments(&mut self, node: Node<'_>) {
-        if let Some(path) = node.child_by_field_name("path") {
-            self.push_scoped_segments(path);
-            if let Some(name) = node.child_by_field_name("name") {
-                self.push_scoped_segments(name);
-            }
-            return;
-        }
-        if let Ok(text) = node.utf8_text(self.source.as_bytes())
-            && !text.is_empty()
-        {
-            self.prefix.push(text.to_string());
-        }
-    }
-}
-
 /// Extract a string literal ONLY when it is the sole direct argument of a macro
 /// invocation (e.g. `include!("foo.rs")`), ignoring dynamic expressions like
 /// `include!(concat!(env!("OUT_DIR"), "/bindings.rs"))`.
@@ -296,10 +288,13 @@ fn direct_macro_string_literal_value(macro_node: Node<'_>, source: &str) -> Opti
     let mut inner = token_tree.walk();
     let meaningful: Vec<Node<'_>> = token_tree
         .named_children(&mut inner)
-        .filter(|child| !crate::lang::is_comment_node_kind(child.kind()))
+        .filter(|child| !is_comment_node_kind(child.kind()))
         .collect();
     if meaningful.len() == 1
-        && matches!(meaningful[0].kind(), "string_literal" | "raw_string_literal")
+        && matches!(
+            meaningful[0].kind(),
+            "string_literal" | "raw_string_literal"
+        )
     {
         return decode_ast_string_literal(meaningful[0], source);
     }
@@ -348,17 +343,24 @@ mod two;
 mod plain;
 "##;
         let tree = parse_rust(source);
+        let deps = extract_rust_file_dependencies(&tree, source);
 
+        assert_eq!(deps.includes, vec!["generated/a.rs", "generated/b.rs"]);
         assert_eq!(
-            rust_include_specifiers(&tree, source),
-            vec!["generated/a.rs", "generated/b.rs"]
-        );
-        assert_eq!(
-            rust_module_specifiers(&tree, source),
+            deps.modules,
             vec![
-                RustModuleSpecifier::PathOverride("one".into(), "custom/one.rs".into()),
-                RustModuleSpecifier::PathOverride("two".into(), "custom/two.rs".into()),
-                RustModuleSpecifier::Standard("plain".into()),
+                RustModuleSpecifier::PathOverride {
+                    inline_path: Vec::new(),
+                    path: "custom/one.rs".into(),
+                },
+                RustModuleSpecifier::PathOverride {
+                    inline_path: Vec::new(),
+                    path: "custom/two.rs".into(),
+                },
+                RustModuleSpecifier::Standard {
+                    inline_path: Vec::new(),
+                    name: "plain".into(),
+                },
             ]
         );
     }
@@ -393,16 +395,46 @@ mod ignored_path_tests;
 mod ignored_reordered_tests;
 "##;
         let tree = parse_rust(source);
+        let deps = extract_rust_file_dependencies(&tree, source);
 
-        assert_eq!(rust_include_specifiers(&tree, source), vec!["prod_inc.rs"]);
+        assert_eq!(deps.includes, vec!["prod_inc.rs"]);
         assert_eq!(
-            rust_module_specifiers(&tree, source),
+            deps.modules,
             vec![
-                RustModuleSpecifier::Standard("prod".into()),
-                RustModuleSpecifier::PathOverride(
-                    "prod_override".into(),
-                    "custom/prod_override.rs".into()
+                RustModuleSpecifier::Standard {
+                    inline_path: Vec::new(),
+                    name: "prod".into(),
+                },
+                RustModuleSpecifier::PathOverride {
+                    inline_path: Vec::new(),
+                    path: "custom/prod_override.rs".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_comments_inside_rust_use_trees() {
+        let source = r#"
+use crate::{
+    /* note */ alpha,
+    beta::/* mid */gamma,
+    // trailing comment
+    delta::*,
+};
+"#;
+        let tree = parse_rust(source);
+        let deps = extract_rust_file_dependencies(&tree, source);
+
+        assert_eq!(
+            deps.uses,
+            vec![
+                (Vec::new(), vec!["crate".into(), "alpha".into()]),
+                (
+                    Vec::new(),
+                    vec!["crate".into(), "beta".into(), "gamma".into()]
                 ),
+                (Vec::new(), vec!["crate".into(), "delta".into()]),
             ]
         );
     }

@@ -70,28 +70,18 @@ pub(crate) struct ScopeArgs {
 }
 
 impl ScopeArgs {
-    pub(crate) fn engine_config_from(&self, value: &toml::Value) -> Result<Config> {
-        let mut config = Config::from_toml_value(value)?;
-        config.apply_scope_overrides(
-            self.include_hidden,
-            self.include_generated,
-            self.no_gitignore,
-            self.exclude_tests,
-            &self.ignore_paths,
-        );
-        Ok(config)
-    }
-
-    pub(crate) fn engine_config_with_analyses(
-        &self,
-        value: &toml::Value,
-        analyses: &[AnalysisArg],
-    ) -> Result<Config> {
-        let mut config = self.engine_config_from(value)?;
+    pub(crate) fn apply_to(&self, config: &mut Config, analyses: &[AnalysisArg]) -> Result<()> {
+        config.apply_scope_overrides(&api::ScopeOverrides {
+            include_hidden: self.include_hidden,
+            include_generated: self.include_generated,
+            no_gitignore: self.no_gitignore,
+            exclude_tests: self.exclude_tests,
+            ignore_paths: self.ignore_paths.clone(),
+        });
         if !analyses.is_empty() {
             config.set_enabled(analyses.iter().copied().map(Into::into).collect())?;
         }
-        Ok(config)
+        Ok(())
     }
 }
 
@@ -327,18 +317,9 @@ fn dispatch(cli: Cli) -> std::result::Result<(), CliError> {
     }
 }
 
-fn validate_analyze_args(command: &AnalyzeCommand) -> Result<()> {
-    if !command.gate_rules.is_empty() && command.gate.is_none() {
-        bail!("--gate-rule requires --gate");
-    }
-    if matches!(command.gate, Some(GateArg::New)) && command.baseline.is_none() {
-        bail!("--gate new requires --baseline");
-    }
-    Ok(())
-}
-
 fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
-    let (report, baseline, enforced_rules) = execute_analyze(&command).map_err(CliError::Runtime)?;
+    let (report, baseline, enforced_rules) =
+        execute_analyze(&command).map_err(CliError::Runtime)?;
     let failures = gate_failures(&report, command.gate).map_err(CliError::Runtime)?;
     let selected_failures = gate::selected_rule_failures(
         &report,
@@ -354,40 +335,33 @@ fn analyze(command: AnalyzeCommand) -> std::result::Result<(), CliError> {
     write_destination(command.output_file.as_deref(), &report, format)
         .map_err(CliError::Runtime)?;
     write_sidecar_outputs(&command, &report).map_err(CliError::Runtime)?;
+    let mut gate_messages = Vec::new();
     if !selected_failures.is_empty() {
-        return Err(CliError::GateFailure(anyhow!(
+        gate_messages.push(format!(
             "repository gate failed:\n{}",
             selected_failures.join("\n")
-        )));
+        ));
     }
     if failures > 0 {
-        return Err(CliError::GateFailure(anyhow!(
-            "analysis gate failed with {failures} issue(s)"
-        )));
+        gate_messages.push(format!("analysis gate failed with {failures} issue(s)"));
+    }
+    if !gate_messages.is_empty() {
+        return Err(CliError::GateFailure(anyhow!(gate_messages.join("\n"))));
     }
     Ok(())
 }
 
 fn execute_analyze(command: &AnalyzeCommand) -> Result<(Report, Option<Report>, BTreeSet<String>)> {
-    validate_analyze_args(command)?;
-    let (_config_path, configured, mut config) =
-        load_config_parts(command.scope.config.as_deref(), &command.scope.path)?;
-    let mut explicit_profile = configured
-        .as_ref()
-        .is_some_and(Config::toml_declares_profile);
-    for value in &command.overrides {
-        if let Some(key) = override_key(value) {
-            if Config::is_rules_profile_override_key(key) {
-                explicit_profile = true;
-            } else if Config::is_rules_enable_override_key(key) && !explicit_profile {
-                Config::clear_toml_profile(&mut config);
-            }
-        }
-        apply_override(&mut config, value)?;
-    }
-    let engine_config = command
+    let (_, mut layered) = resolve_analyze_config(
+        command.scope.config.as_deref(),
+        &command.scope.path,
+        &command.overrides,
+        false,
+    )?;
+    command
         .scope
-        .engine_config_with_analyses(&config, &command.analysis)?;
+        .apply_to(&mut layered.config, &command.analysis)?;
+    let engine_config = layered.config;
     let enforced_rules = engine_config.enforced_rules().clone();
     if command.gate.is_some() && command.gate_rules.is_empty() && enforced_rules.is_empty() {
         bail!(
@@ -422,19 +396,47 @@ fn run_analysis(command: &AnalyzeCommand, config: Config) -> Result<Report> {
     })
 }
 
-pub(crate) fn compare_reports(
-    report: &Report,
-    baseline: &Report,
-) -> Result<reforge_schema::BaselineComparison> {
-    report.compare_to(baseline)
-}
-
 fn attach_loaded_baseline(report: &mut Report, baseline: Option<Report>) -> Result<Option<Report>> {
     if let Some(baseline) = baseline {
-        report.baseline_comparison = Some(compare_reports(report, &baseline)?);
+        report.baseline_comparison = Some(report.compare_to(&baseline)?);
         return Ok(Some(baseline));
     }
     Ok(None)
+}
+
+pub(crate) fn baseline_policy_failure_count(
+    report: &Report,
+    comparison: &reforge_schema::BaselineComparison,
+) -> usize {
+    let current_policy_failures = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == reforge_schema::IssueKind::Policy)
+        .filter(|issue| {
+            comparison.issues.get(&issue.id).is_none_or(|entry| {
+                matches!(
+                    entry.state,
+                    reforge_schema::BaselineState::New
+                        | reforge_schema::BaselineState::Updated
+                        | reforge_schema::BaselineState::Unknown
+                )
+            })
+        })
+        .map(|issue| issue.id.as_str())
+        .collect::<BTreeSet<_>>();
+    let absent_unknown_policy = comparison
+        .issues
+        .iter()
+        .filter(|(id, entry)| {
+            entry.state == reforge_schema::BaselineState::Unknown
+                && entry
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("policy_issue:"))
+                && !current_policy_failures.contains(id.as_str())
+        })
+        .count();
+    current_policy_failures.len() + absent_unknown_policy
 }
 
 fn gate_failures(report: &Report, gate: Option<GateArg>) -> Result<usize> {
@@ -450,35 +452,7 @@ fn gate_failures(report: &Report, gate: Option<GateArg>) -> Result<usize> {
                 .baseline_comparison
                 .as_ref()
                 .context("--gate new requires --baseline")?;
-            let current_policy_failures = report
-                .issues
-                .iter()
-                .filter(|issue| issue.kind == reforge_schema::IssueKind::Policy)
-                .filter(|issue| {
-                    comparison.issues.get(&issue.id).is_none_or(|entry| {
-                        matches!(
-                            entry.state,
-                            reforge_schema::BaselineState::New
-                                | reforge_schema::BaselineState::Updated
-                                | reforge_schema::BaselineState::Unknown
-                        )
-                    })
-                })
-                .map(|issue| issue.id.as_str())
-                .collect::<BTreeSet<_>>();
-            let absent_unknown_policy = comparison
-                .issues
-                .iter()
-                .filter(|(id, entry)| {
-                    entry.state == reforge_schema::BaselineState::Unknown
-                        && entry
-                            .reason
-                            .as_deref()
-                            .is_some_and(|reason| reason.starts_with("policy_issue:"))
-                        && !current_policy_failures.contains(id.as_str())
-                })
-                .count();
-            current_policy_failures.len() + absent_unknown_policy
+            baseline_policy_failure_count(report, comparison)
         }
     })
 }
@@ -507,8 +481,22 @@ fn init(command: InitCommand) -> Result<()> {
     }
     ensure_parent_dir(&path)?;
     std::fs::write(&path, init_config(command.profile))?;
-    println!("Wrote {}", path.display());
+    write_text_output(None, &format!("Wrote {}\n", path.display()))?;
     Ok(())
+}
+
+pub(crate) fn dir_of_path(path: &Path) -> &Path {
+    if path.is_file() {
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            Some(_) => Path::new("."),
+            None => path,
+        }
+    } else if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    }
 }
 
 pub(crate) fn ensure_parent_dir(path: &Path) -> Result<()> {

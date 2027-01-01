@@ -35,113 +35,131 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::config::LayerRuleConfig;
-    use crate::facts::extract_workspace_facts;
+    use crate::config::{CapabilityRuleConfig, LayerRuleConfig};
+    use crate::facts::{FactExtractionPlan, extract_workspace_facts};
     use crate::index::{SourceFile, parse_source_files};
     use crate::model::DetectedSubject;
 
-    fn subject_signature(detection: &DetectedEvidence) -> String {
-        match &detection.subject {
+    fn anchor_key(det: &DetectedEvidence) -> (Rule, String, Vec<Option<String>>) {
+        let sig = match &det.subject {
             DetectedSubject::Symbol {
                 declaration_kind,
                 name,
                 signature,
-            } => format!(
-                "{declaration_kind}:{name}:{}",
-                signature.as_deref().unwrap_or("")
-            ),
+            } => {
+                format!(
+                    "{declaration_kind}:{name}:{}",
+                    signature.as_deref().unwrap_or("")
+                )
+            }
             other => format!("{other:?}"),
-        }
+        };
+        let keys = det
+            .related_locations
+            .iter()
+            .map(|l| l.entity_key.clone())
+            .collect();
+        (det.kind, sig, keys)
     }
 
     #[test]
-    fn semantic_anchors_stay_invariant_when_lines_are_added_at_top_of_file() {
+    fn semantic_anchors_stay_line_invariant_and_layers_respect_aliases_and_globs() {
         let root = Path::new(".");
         let arch = ArchitectureConfig {
             layers: vec![LayerRuleConfig {
                 name: "no-skills".into(),
-                from: vec!["lib/**".into()],
-                exempt: Vec::new(),
-                forbid_import: vec!["skills".into()],
-                forbid_call: vec!["banned_call".into()],
+                from: vec![r"./lib/app/**/".into(), "[malformed".into()],
+                exempt: vec![r"./lib/app\exempt.ts".into()],
+                forbid_import: vec!["skills".into(), "crate::api".into()],
+                forbid_call: vec!["banned_call".into(), "ForbiddenClient".into()],
             }],
-            capabilities: Vec::new(),
+            capabilities: vec![CapabilityRuleConfig {
+                name: "cap-client".into(),
+                owner_paths: vec!["lib/owner/**".into()],
+                scope: vec!["lib/app/**".into()],
+                exempt: vec!["lib/app/exempt.ts".into()],
+                forbid_imports: Vec::new(),
+                forbid_calls: vec!["ForbiddenClient".into()],
+                forbid_ast_patterns: Vec::new(),
+            }],
             ratchets: Default::default(),
         };
 
-        let run_with_prefix = |prefix: &str| -> Vec<(Rule, String, Vec<Option<String>>)> {
+        let run_py = |prefix: &str| {
             let sources = vec![SourceFile::new(
-                "lib/sample.py",
+                "lib/app/sample.py",
                 &format!(
                     "{prefix}from skills import helper\ndef run():\n    a = 1; b = 2  # noqa\n    return banned_call()\n"
                 ),
             )];
             let parsed = parse_source_files(&sources).unwrap();
-            let facts = extract_workspace_facts(root, &parsed, &sources);
-            let detections = scan_agent_signals(&facts, &arch, |_| true);
-            detections
-                .into_iter()
-                .map(|det| {
-                    let keys = det
-                        .related_locations
-                        .iter()
-                        .map(|loc| loc.entity_key.clone())
-                        .collect();
-                    (det.kind, subject_signature(&det), keys)
-                })
-                .collect()
+            let facts = extract_workspace_facts(root, &parsed, &sources, FactExtractionPlan::all());
+            scan_agent_signals(&facts, &arch, |_| true)
+                .iter()
+                .map(anchor_key)
+                .collect::<Vec<_>>()
         };
-
-        let before = run_with_prefix("");
-        let after = run_with_prefix("# shift\n# lines\n\n");
-        assert!(!before.is_empty());
-        assert_eq!(before, after);
-    }
-
-    #[test]
-    fn layer_contracts_catch_grouped_rust_and_python_from_imports_without_alias_false_positives() {
-        let root = Path::new(".");
-        let arch = ArchitectureConfig {
-            layers: vec![
-                LayerRuleConfig {
-                    name: "rust-isolation".into(),
-                    from: vec!["src/**".into()],
-                    exempt: Vec::new(),
-                    forbid_import: vec!["crate::api".into()],
-                    forbid_call: Vec::new(),
-                },
-                LayerRuleConfig {
-                    name: "py-isolation".into(),
-                    from: vec!["app/**".into()],
-                    exempt: Vec::new(),
-                    forbid_import: vec!["MyPkg.Ui".into()],
-                    forbid_call: Vec::new(),
-                },
-            ],
-            capabilities: Vec::new(),
-            ratchets: Default::default(),
-        };
+        let before = run_py("");
+        assert!(!before.is_empty() && before == run_py("# shift\n# lines\n\n"));
 
         let sources = vec![
             SourceFile::new(
-                "src/grouped.rs",
-                "use crate::{api, model};\nuse crate :: api :: Config;\n",
+                "lib/app/grouped.rs",
+                "use crate::{api, model};\nuse crate::model as api;\n",
             ),
             SourceFile::new(
-                "src/clean.rs",
-                "use crate::model as api;\nuse crate::{\n    // crate::api\n    model,\n};\n",
+                "lib/app/clean.ts",
+                "import skills from './utils';\nimport { h as skills } from './utils';\n",
             ),
-            SourceFile::new("app/view.py", "from MyPkg import Ui, Helpers\n"),
-            SourceFile::new("app/clean.py", "from OtherPkg import Thing as Ui\n"),
+            SourceFile::new(
+                "lib/app/bad.ts",
+                "import { ok } from './skills/h';\nexport const mk = () => new ForbiddenClient();\n",
+            ),
+            SourceFile::new(
+                "lib/app/exempt.ts",
+                "export const mk = () => new ForbiddenClient();\n",
+            ),
+            SourceFile::new(
+                "lib/owner/ok.ts",
+                "export const mk = () => new ForbiddenClient();\n",
+            ),
+            SourceFile::new(
+                "lib/app/clean.go",
+                "package p\nimport skills \"other/pkg\"\n",
+            ),
+            SourceFile::new(
+                "lib/app/bad.go",
+                "package p\nimport ok \"example.com/skills/v2\"\n",
+            ),
+            SourceFile::new("lib/app/Clean.cs", "using skills = Other.Ns;\nclass C {}\n"),
+            SourceFile::new(
+                "lib/app/Bad.cs",
+                "using alias = Company.Skills.Core;\nclass B {}\n",
+            ),
         ];
         let parsed = parse_source_files(&sources).unwrap();
-        let facts = extract_workspace_facts(root, &parsed, &sources);
-        let detections = scan_agent_signals(&facts, &arch, |r| r == Rule::ArchitectureContract);
-
-        let paths: Vec<&str> = detections.iter().map(|d| d.path.as_str()).collect();
+        let facts = extract_workspace_facts(
+            root,
+            &parsed,
+            &sources,
+            FactExtractionPlan {
+                architecture: true,
+                gaming: false,
+            },
+        );
+        let dets = scan_agent_signals(&facts, &arch, |r| r == Rule::ArchitectureContract);
+        let paths: Vec<&str> = dets.iter().map(|d| d.path.as_str()).collect();
         assert_eq!(
             paths,
-            vec!["app/view.py", "src/grouped.rs", "src/grouped.rs"]
+            vec![
+                "lib/app/Bad.cs",
+                "lib/app/bad.go",
+                "lib/app/bad.ts",
+                "lib/app/bad.ts",
+                "lib/app/bad.ts",
+                "lib/app/grouped.rs"
+            ],
+            "{dets:#?}"
         );
     }
 }

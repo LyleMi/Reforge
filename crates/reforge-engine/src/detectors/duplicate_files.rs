@@ -46,15 +46,21 @@ pub(crate) fn scan(files: &[SourceFile], min_lines: usize) -> Vec<DetectedEviden
 
 fn detection(group: &[&SourceFile], min_lines: usize) -> DetectedEvidence {
     let first = group[0];
-    DetectedEvidenceInput::new(
+    DetectedEvidenceInput::group(
         Rule::DuplicateFile, &first.display_path, Some(1),
         format!("{} files contain identical decoded source ({} bytes each); review shared ownership or document intentional template/snapshot copies", group.len(), first.source.len()),
         vec![
             DetectedMeasurement::measurement(MetricId::GroupSize, group.len(), "files"),
             DetectedMeasurement::threshold(MetricId::FileLoc, first.source.lines().count(), min_lines, "lines"),
         ],
-    ).with_group_subject().with_related_locations(group.iter().map(|file| RelatedLocation {
-        path: file.display_path.clone(), line: 1, name: None, entity_key: None,
+    ).with_related_locations(group.iter().map(|file| RelatedLocation {
+        path: file.display_path.clone(),
+        line: 1,
+        name: None,
+        entity_key: Some(format!(
+            "file:{}",
+            crate::pathing::normalize_control_path(&file.display_path)
+        )),
     }).collect()).into()
 }
 

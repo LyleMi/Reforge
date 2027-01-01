@@ -11,17 +11,16 @@ pub(super) fn selected_detections<'a>(
     run: &'a RunResult,
     config: &Config,
 ) -> Vec<&'a DetectedEvidence> {
-    let mut selected = run
+    let mut selected: Vec<_> = run
         .detected_evidence
         .iter()
-        .filter(|detection| {
-            if !owner_selected(&config.enabled, detection.kind) {
-                return false;
+        .filter(|det| {
+            owner_selected(&config.enabled, det.kind) && {
+                let rule = crate::manifest::rule_spec(det.kind);
+                config.rule_enabled(&rule.rule, rule.default_enabled)
             }
-            let rule = crate::manifest::rule_spec(detection.kind);
-            config.rule_enabled(&rule.rule, rule.default_enabled)
         })
-        .collect::<Vec<_>>();
+        .collect();
     sort_detections_in_place(&mut selected);
     selected
 }
@@ -84,69 +83,67 @@ pub(super) fn aggregate_issues(detections: &[&DetectedEvidence], config: &Config
 }
 
 fn sort_detections_in_place(detections: &mut [&DetectedEvidence]) {
-    detections.sort_by(|left, right| {
-        left.kind
+    detections.sort_by(|l, r| {
+        l.kind
             .rule_id()
-            .cmp(right.kind.rule_id())
-            .then(left.semantic_anchor.cmp(&right.semantic_anchor))
-            .then(left.path.cmp(&right.path))
-            .then(left.line.cmp(&right.line))
-            .then(left.message.cmp(&right.message))
+            .cmp(r.kind.rule_id())
+            .then(l.semantic_anchor.cmp(&r.semantic_anchor))
+            .then(l.path.cmp(&r.path))
+            .then(l.line.cmp(&r.line))
+            .then(l.message.cmp(&r.message))
     });
 }
 
 fn next_unique_anchor<'a>(
     rule: &'static str,
-    base_anchor: &'a str,
+    base: &'a str,
     seen: &mut BTreeMap<(&'static str, &'a str), usize>,
 ) -> String {
-    let count = seen.entry((rule, base_anchor)).or_insert(0);
+    let count = seen.entry((rule, base)).or_insert(0);
     *count += 1;
     if *count == 1 {
-        base_anchor.to_string()
+        base.to_string()
     } else {
-        format!("{base_anchor}~{count}")
+        format!("{base}~{count}")
     }
 }
 
 fn candidate_subject(detection: &DetectedEvidence, anchor: &str) -> Subject {
+    use crate::model::DetectedSubject as DS;
     match &detection.subject {
-        crate::model::DetectedSubject::Repository => Subject::Repository,
-        crate::model::DetectedSubject::Directory if is_repository_root(&detection.path) => {
-            Subject::Repository
-        }
-        crate::model::DetectedSubject::Directory => Subject::Directory {
+        DS::Repository => Subject::Repository,
+        DS::Directory if is_repository_root(&detection.path) => Subject::Repository,
+        DS::Directory => Subject::Directory {
             entity: reforge_schema::EntityRef::new(anchor, detection.path.clone(), None),
         },
-        crate::model::DetectedSubject::File => Subject::File {
+        DS::File => Subject::File {
             entity: reforge_schema::EntityRef::new(anchor, detection.path.clone(), None),
         },
-        crate::model::DetectedSubject::Symbol { name, .. } => Subject::Symbol {
+        DS::Symbol { name, .. } => Subject::Symbol {
             entity: reforge_schema::EntityRef::new(
                 anchor,
                 detection.path.clone(),
-                Some(name.clone()),
+                Some(name.clone()).filter(|v| !v.trim().is_empty()),
             ),
         },
-        crate::model::DetectedSubject::Group => {
-            let mut members = detection
+        DS::Group => {
+            let mut members: Vec<_> = detection
                 .related_locations
                 .iter()
-                .map(|location| {
-                    reforge_schema::EntityRef::new(
-                        location.entity_key.clone().unwrap_or_else(|| {
-                            format!(
-                                "{}:{}:{}",
-                                language_for_path(&location.path).unwrap_or("unknown"),
-                                location.path,
-                                location.name.as_deref().unwrap_or("member")
-                            )
-                        }),
-                        location.path.clone(),
-                        location.name.clone(),
-                    )
+                .map(|loc| {
+                    let canonical = reforge_schema::canonical_path(&loc.path);
+                    let cleaned = loc.name.clone().filter(|n| !n.trim().is_empty());
+                    let key = loc.entity_key.clone().unwrap_or_else(|| {
+                        format!(
+                            "{}:{}:{}",
+                            language_for_path(&canonical).unwrap_or("unknown"),
+                            canonical,
+                            cleaned.as_deref().unwrap_or("member")
+                        )
+                    });
+                    reforge_schema::EntityRef::new(key, canonical, cleaned)
                 })
-                .collect::<Vec<_>>();
+                .collect();
             if members.is_empty() {
                 members.push(reforge_schema::EntityRef::new(
                     anchor,
@@ -163,46 +160,64 @@ fn is_repository_root(path: &str) -> bool {
     !path.is_empty()
         && std::path::Path::new(path)
             .components()
-            .all(|component| matches!(component, std::path::Component::CurDir))
+            .all(|c| matches!(c, std::path::Component::CurDir))
 }
 
 fn convert_evidence(detection: &DetectedEvidence, anchor: &str) -> Evidence {
-    let rule = detection.kind.rule_id();
-    let mut evidence = Evidence::new(rule, anchor, &detection.message);
+    let mut evidence = Evidence::new(detection.kind.rule_id(), anchor, &detection.message);
     evidence.measurements = detection
         .metrics
         .iter()
-        .map(|metric| Measurement {
-            name: metric.name.to_string(),
-            value: metric.value as f64,
-            threshold: metric.threshold.map(|value| value as f64),
-            comparison: metric
+        .map(|m| Measurement {
+            name: m.name.to_string(),
+            value: m.value as f64,
+            threshold: m.threshold.map(|v| v as f64),
+            comparison: m
                 .threshold
-                .map(|_| metric.name.threshold_comparison(detection.kind)),
-            unit: metric.unit.clone(),
+                .map(|_| m.name.threshold_comparison(detection.kind)),
+            unit: m.unit.clone(),
         })
         .collect();
-    evidence.locations.push(Location {
-        path: detection.path.clone(),
-        line: detection.line,
-        symbol: None,
-    });
-    evidence
-        .locations
-        .extend(detection.related_locations.iter().map(|location| Location {
-            path: location.path.clone(),
-            line: Some(location.line),
-            symbol: location.name.clone(),
-        }));
+    let primary_symbol = match &detection.subject {
+        crate::model::DetectedSubject::Symbol { name, .. } if !name.trim().is_empty() => {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    let mut primary = Location {
+        path: reforge_schema::canonical_path(&detection.path),
+        line: detection.line.filter(|&line| line > 0),
+        symbol: primary_symbol,
+    };
+    let mut related = Vec::with_capacity(detection.related_locations.len());
+    for location in &detection.related_locations {
+        let loc = Location {
+            path: reforge_schema::canonical_path(&location.path),
+            line: (location.line > 0).then_some(location.line),
+            symbol: location.name.clone().filter(|n| !n.trim().is_empty()),
+        };
+        if loc.path == primary.path && loc.line == primary.line {
+            if primary.symbol.is_none() && loc.symbol.is_some() {
+                primary.symbol = loc.symbol;
+                continue;
+            }
+            if primary.symbol == loc.symbol || loc.symbol.is_none() {
+                continue;
+            }
+        }
+        related.push(loc);
+    }
+    evidence.locations.push(primary);
+    evidence.locations.extend(related);
     evidence
 }
 
 fn rule_definition(kind: Rule) -> (&'static str, String, IssueFamily) {
-    let metadata = crate::manifest::rule_spec(kind);
+    let meta = crate::manifest::rule_spec(kind);
     (
         kind.rule_id(),
-        metadata.family.qualified(&metadata.analysis),
-        metadata.family,
+        meta.family.qualified(&meta.analysis),
+        meta.family,
     )
 }
 
@@ -212,30 +227,65 @@ mod tests {
 
     use super::*;
     use crate::evidence_analysis::DetectedEvidenceInput;
-    use crate::model::{DetectedMeasurement, MetricId};
+    use crate::model::{DetectedMeasurement, MetricId, RelatedLocation};
+
+    fn rel_loc(path: &str, line: usize, name: &str) -> RelatedLocation {
+        RelatedLocation {
+            path: path.into(),
+            line,
+            name: Some(name.into()),
+            entity_key: None,
+        }
+    }
 
     #[test]
-    fn convert_evidence_sets_comparison_only_for_thresholded_measurements() {
-        let detection = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
+    fn converts_measurements_canonicalizes_and_deduplicates_locations() {
+        let det = DetectedEvidence::from(
+            DetectedEvidenceInput::group(
                 Rule::DuplicateFile,
-                "src/a.rs",
+                r"./src\a.rs",
                 Some(1),
-                "duplicate file",
+                "dup",
                 vec![
                     DetectedMeasurement::measurement(MetricId::GroupSize, 2, "files"),
                     DetectedMeasurement::threshold(MetricId::FileLoc, 45, 30, "lines"),
                 ],
             )
-            .with_group_subject(),
+            .with_related_locations(vec![
+                rel_loc(r"./src\a.rs", 1, "entry"),
+                rel_loc(r"./src\sub\..\b.rs", 12, "helper"),
+                rel_loc(r"src\c.rs", 0, "  "),
+            ]),
         );
-        let evidence = convert_evidence(&detection, "dup:a");
-        assert_eq!(evidence.measurements[0].threshold, None);
-        assert_eq!(evidence.measurements[0].comparison, None);
-        assert_eq!(evidence.measurements[1].threshold, Some(30.0));
+        let ev = convert_evidence(&det, "dup:a");
         assert_eq!(
-            evidence.measurements[1].comparison,
-            Some(ThresholdComparison::Gte)
+            (ev.measurements[0].threshold, ev.measurements[0].comparison),
+            (None, None)
         );
+        assert_eq!(
+            (ev.measurements[1].threshold, ev.measurements[1].comparison),
+            (Some(30.0), Some(ThresholdComparison::Gte))
+        );
+        let locs: Vec<_> = ev
+            .locations
+            .iter()
+            .map(|l| (l.path.as_str(), l.line, l.symbol.as_deref()))
+            .collect();
+        assert_eq!(
+            locs,
+            vec![
+                ("src/a.rs", Some(1), Some("entry")),
+                ("src/b.rs", Some(12), Some("helper")),
+                ("src/c.rs", None, None),
+            ]
+        );
+        match candidate_subject(&det, "dup:a").canonicalized() {
+            Subject::Group { members } => {
+                assert_eq!(members[0].symbol.as_deref(), Some("entry"));
+                assert_eq!(members[1].path, "src/b.rs");
+                assert!(members[2].key.ends_with(":member"));
+            }
+            other => panic!("expected group subject, got {other:?}"),
+        }
     }
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::evidence_analysis::DetectedEvidenceInput;
 use crate::facts::WorkspaceFacts;
-use crate::model::{DetectedEvidence, RelatedLocation, Rule};
+use crate::model::{DetectedEvidence, DetectedSubject, RelatedLocation, Rule};
 
 pub(super) fn detect(facts: &WorkspaceFacts) -> Vec<DetectedEvidence> {
     let mut ordinals = BTreeMap::<(&str, &str, Option<&str>), usize>::new();
@@ -31,34 +31,32 @@ pub(super) fn detect(facts: &WorkspaceFacts) -> Vec<DetectedEvidence> {
                 }
                 None => format!("anti_gaming:{kind_label}:{}:#{ordinal}", item.path),
             };
-            let input = DetectedEvidenceInput::new(
-                Rule::AntiGaming,
-                item.path.clone(),
-                Some(item.line),
-                format!("[{kind_label}] {}", item.message),
-                Vec::new(),
-            )
-            .with_related_locations(vec![RelatedLocation {
-                path: item.path.clone(),
-                line: item.line,
-                name: Some(anchor_name.clone()),
-                entity_key: Some(entity_key),
-            }]);
-
-            if let Some(symbol) = &item.symbol {
+            let subject = if let Some(symbol) = &item.symbol {
                 let signature = if ordinal == 1 {
                     kind_label.to_string()
                 } else {
                     format!("{kind_label}#{ordinal}")
                 };
-                DetectedEvidence::from(input.with_symbol_subject(
-                    "function",
-                    symbol,
-                    Some(signature),
-                ))
+                DetectedSubject::symbol("function", symbol, Some(signature))
             } else {
-                DetectedEvidence::from(input.with_symbol_subject(kind_label, &anchor_name, None))
-            }
+                DetectedSubject::symbol(kind_label, &anchor_name, None)
+            };
+            DetectedEvidence::from(
+                DetectedEvidenceInput::with_subject(
+                    Rule::AntiGaming,
+                    subject,
+                    item.path.clone(),
+                    Some(item.line),
+                    format!("[{kind_label}] {}", item.message),
+                    Vec::new(),
+                )
+                .with_related_locations(vec![RelatedLocation {
+                    path: item.path.clone(),
+                    line: item.line,
+                    name: Some(anchor_name),
+                    entity_key: Some(entity_key),
+                }]),
+            )
         })
         .collect()
 }

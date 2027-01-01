@@ -182,3 +182,34 @@ fn ast_requirement_is_false_only_for_text_only_file_rules() {
         std::collections::BTreeSet::from([Rule::LargeFile, Rule::DuplicateFile])
     );
 }
+
+#[test]
+fn ast_requiring_file_rules_report_syntax_ast_capability_instead_of_file_inventory() {
+    for spec in rule_registry() {
+        for (lang, cap) in &spec.language_capabilities {
+            if spec.requires_ast {
+                assert!(
+                    !cap.capabilities.iter().any(|c| c == "file_inventory"),
+                    "AST-requiring rule {:?}/{lang} must not report only file_inventory: {:?}",
+                    spec.kind,
+                    cap.capabilities
+                );
+                if spec.observation_source == ObservationSource::Files {
+                    assert_eq!(
+                        cap.capabilities,
+                        vec!["syntax_ast"],
+                        "{:?}/{lang}",
+                        spec.kind
+                    );
+                }
+            } else if spec.observation_source == ObservationSource::Files {
+                assert_eq!(
+                    cap.capabilities,
+                    vec!["file_inventory"],
+                    "{:?}/{lang}",
+                    spec.kind
+                );
+            }
+        }
+    }
+}

@@ -2,7 +2,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::Result;
-use reforge_schema::Report;
+use reforge_schema::{Evidence, Issue, Report};
 pub use reforge_schema::{load_report, load_report_str};
 
 mod human;
@@ -10,6 +10,31 @@ mod sarif;
 
 use human::write_human;
 use sarif::sarif;
+
+pub(crate) fn sorted_evidence(issue: &Issue) -> Vec<&Evidence> {
+    let mut ordered = issue.evidence.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|evidence| {
+        let first_loc = evidence
+            .locations
+            .iter()
+            .map(|loc| {
+                (
+                    loc.path.as_str(),
+                    loc.line.unwrap_or(0),
+                    loc.symbol.as_deref().unwrap_or_default(),
+                )
+            })
+            .min();
+        (
+            evidence.rule.as_str(),
+            first_loc.map_or("", |(path, _, _)| path),
+            first_loc.map_or(0, |(_, line, _)| line),
+            first_loc.map_or("", |(_, _, sym)| sym),
+            evidence.id.as_str(),
+        )
+    });
+    ordered
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {

@@ -16,7 +16,7 @@ pub use coverage::{
     AnalysisCoverage, CapabilityReceipt, CoverageLimitation, CoverageObservation, CoverageStatus,
     LanguageCoverage, RuleActivation, RuleExecution, RuleMaturity,
 };
-pub use fingerprint::{content_fingerprint, evidence_id, issue_id};
+pub use fingerprint::{canonical_path, content_fingerprint, evidence_id, issue_id};
 pub use issue::{
     EntityRef, Evidence, Issue, IssueInput, IssueKind, Location, Measurement, Subject,
     ThresholdComparison,
@@ -24,15 +24,15 @@ pub use issue::{
 pub use loading::{load_report, load_report_str};
 pub use report::{Producer, Report, ReportInput, ReportSummary, SuppressionSummary, Target};
 
-pub(crate) use fingerprint::canonical_path;
 #[cfg(test)]
 pub(crate) use fingerprint::stable_id;
 pub(crate) use loading::check_schema_version;
 #[cfg(test)]
 pub(crate) use report::default_provenance;
 pub(crate) use validation::{
-    comparison_entry, coverage_is_downgraded, validate_baseline_comparison, validate_coverage,
-    validate_issues, validate_namespace, validate_provenance, validate_suppression,
+    baseline_comparability_unknowns, comparison_entry, coverage_is_downgraded,
+    validate_baseline_comparison, validate_coverage, validate_issues, validate_producer_and_target,
+    validate_provenance, validate_suppression,
 };
 
 pub const REPORT_SCHEMA_VERSION: u16 = 28;

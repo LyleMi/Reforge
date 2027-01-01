@@ -316,4 +316,20 @@ fn unresolved_limitation_counts_deduplicates_shared_rules_and_sums_languages() {
             .get("unresolved_dependency_edge"),
         Some(&8)
     );
+
+    // Disabled rules carrying unresolved_* limitations must not pollute unresolved counts.
+    cov.rules.insert(
+        "reforge.codebase.disabled_dep".into(),
+        RuleExecution {
+            status: CoverageStatus::Partial,
+            maturity: RuleMaturity::Stable,
+            enabled_source: RuleActivation::Disabled,
+            observations: Vec::new(),
+            limitations: vec![lim("unresolved_disabled_edge", 99)],
+        },
+    );
+    assert!(
+        !cov.unresolved_limitation_counts()
+            .contains_key("unresolved_disabled_edge")
+    );
 }

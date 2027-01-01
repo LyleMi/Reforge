@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use crate::lang::{LanguageCapability, language_names_with};
 use crate::model::{
     CoveragePolicyRequirement, IssueFamily, MetricId, ObservationSource, Rule, RuleConfigBinding,
-    RuleLanguageCapability, RuleMaturity, RuleSpec, SubjectKind, ValidationBasis, serialized_rule,
+    RuleLanguageCapability, RuleMaturity, RuleSpec, SubjectKind, ValidationBasis,
 };
 
 #[derive(Clone, Copy)]
@@ -59,7 +59,7 @@ static RULE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(|| {
         .copied()
         .map(|seed| RuleSpec {
             kind: seed.kind,
-            rule: format!("reforge.{}.{}", seed.analysis, serialized_rule(seed.kind)),
+            rule: format!("reforge.{}.{}", seed.analysis, seed.kind.as_str()),
             analysis: seed.analysis.into(),
             family: seed.family,
             allowed_subjects: allowed_subjects(seed),
@@ -72,7 +72,8 @@ static RULE_SPECS: LazyLock<Vec<RuleSpec>> = LazyLock::new(|| {
                         RuleLanguageCapability {
                             maturity: seed.maturity,
                             capabilities: vec![
-                                observation_capability(seed.observation_source).into(),
+                                observation_capability(seed.observation_source, seed.requires_ast)
+                                    .into(),
                             ],
                         },
                     )
@@ -127,14 +128,14 @@ pub(crate) fn input_metrics(rule: Rule) -> &'static [MetricId] {
     &rule_spec(rule).measurements
 }
 
-fn observation_capability(source: ObservationSource) -> &'static str {
+fn observation_capability(source: ObservationSource, requires_ast: bool) -> &'static str {
     match source {
         ObservationSource::Repositories => "repository_inventory",
         ObservationSource::Directories => "directory_inventory",
+        ObservationSource::Files if requires_ast => "syntax_ast",
         ObservationSource::Files => "file_inventory",
         ObservationSource::Functions => "syntax_symbols",
         ObservationSource::Types => "syntax_types",
-        ObservationSource::FunctionPairs => "syntax_similarity",
         ObservationSource::DependencyNodes => "static_dependencies",
     }
 }

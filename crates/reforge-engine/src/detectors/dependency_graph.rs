@@ -126,11 +126,14 @@ fn dependency_cycle_detections(graph: &DependencyGraph) -> Vec<DetectedEvidence>
                 path: path.clone(),
                 line: 1,
                 name: Some("cycle member".to_string()),
-                entity_key: None,
+                entity_key: Some(format!(
+                    "file:{}",
+                    crate::pathing::normalize_control_path(path)
+                )),
             })
             .collect::<Vec<_>>();
         detections.push(DetectedEvidence::from(
-            DetectedEvidenceInput::new(
+            DetectedEvidenceInput::group(
                 Rule::DependencyCycle,
                 primary_path,
                 Some(1),
@@ -158,8 +161,7 @@ fn dependency_cycle_detections(graph: &DependencyGraph) -> Vec<DetectedEvidence>
                     ),
                 ],
             )
-            .with_related_locations(related_locations)
-            .with_group_subject(),
+            .with_related_locations(related_locations),
         ));
     }
     detections

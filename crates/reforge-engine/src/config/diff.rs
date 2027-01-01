@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::execution::CODEBASE_INT_THRESHOLD_KEYS;
+use crate::execution::{ScopeConfig, ThresholdField};
 
 use super::{
     CapabilityAstPatternConfig, CapabilityRuleConfig, ConfigFile, ConfigSuppression,
-    LayerRuleConfig, ScopeConfig,
+    LayerRuleConfig,
 };
 
 pub(crate) const CONFIG_ACTION: &str = "Do not weaken reforge.toml (suppressions, ignore-paths, thresholds, contracts, or rules) to silence findings; fix the code or re-run with --allow-config-changes after human review.";
@@ -67,25 +67,27 @@ impl ConfigDiffer<'_> {
                 search_needles: vec!["exclude-tests".into()],
             });
         }
-        let old_ignores: BTreeSet<&str> = self
+        let old_ignores: BTreeSet<String> = self
             .old_scope
             .ignore_paths
             .iter()
-            .map(String::as_str)
+            .map(|p| normalize_config_path_pattern(p))
             .collect();
-        let new_ignores: BTreeSet<&str> = self
-            .new_scope
-            .ignore_paths
-            .iter()
-            .map(String::as_str)
-            .collect();
-        for pattern in new_ignores.difference(&old_ignores) {
-            self.out.push(ConfigRelaxation {
-                kind: "scope_narrowed",
-                message: format!("adds scope ignore-paths pattern `{pattern}`"),
-                action: CONFIG_ACTION,
-                search_needles: vec![(*pattern).to_owned(), "ignore-paths".into()],
-            });
+        let mut new_ignores: BTreeMap<String, &str> = BTreeMap::new();
+        for pattern in &self.new_scope.ignore_paths {
+            new_ignores
+                .entry(normalize_config_path_pattern(pattern))
+                .or_insert(pattern.as_str());
+        }
+        for (normalized, raw_pattern) in new_ignores {
+            if !old_ignores.contains(&normalized) {
+                self.out.push(ConfigRelaxation {
+                    kind: "scope_narrowed",
+                    message: format!("adds scope ignore-paths pattern `{raw_pattern}`"),
+                    action: CONFIG_ACTION,
+                    search_needles: vec![raw_pattern.to_owned(), "ignore-paths".into()],
+                });
+            }
         }
         for (key, old_val, new_val) in [
             (
@@ -133,18 +135,17 @@ impl ConfigDiffer<'_> {
 
         let old_thresholds = self.old_engine.effective_thresholds();
         let new_thresholds = self.new_engine.effective_thresholds();
-        let old_explicit = self.old_engine.explicit_integer_thresholds();
-        let new_explicit = self.new_engine.explicit_integer_thresholds();
-        let old_vals = old_thresholds.integer_values();
-        let new_vals = new_thresholds.integer_values();
 
-        for index in 0..CODEBASE_INT_THRESHOLD_KEYS.len() {
-            if old_explicit[index].is_none() && new_explicit[index].is_none() {
+        for field in ThresholdField::ALL {
+            if self.old_engine.explicit_threshold(field).is_none()
+                && self.new_engine.explicit_threshold(field).is_none()
+            {
                 continue;
             }
-            if new_vals[index] > old_vals[index] {
-                let short = short_key(CODEBASE_INT_THRESHOLD_KEYS[index]);
-                self.push_threshold_relaxed(short, old_vals[index], new_vals[index]);
+            let old_val = field.get(&old_thresholds);
+            let new_val = field.get(&new_thresholds);
+            if new_val > old_val {
+                self.push_threshold_relaxed(field.short_key(), old_val, new_val);
             }
         }
 
@@ -215,11 +216,8 @@ impl ConfigDiffer<'_> {
     }
 }
 
-fn normalize_suppression_path(path: &str) -> String {
-    crate::pathing::normalize_path_text(path)
-        .trim_start_matches("./")
-        .trim_end_matches('/')
-        .to_string()
+fn normalize_config_path_pattern(path: &str) -> String {
+    crate::pathing::normalize_glob_pattern(path)
 }
 
 fn suppression_counts(
@@ -227,12 +225,8 @@ fn suppression_counts(
 ) -> BTreeMap<(String, String, Option<usize>), (usize, String)> {
     let mut counts = BTreeMap::new();
     for entry in entries {
-        let rule = entry
-            .rule
-            .clone()
-            .or_else(|| entry.kind.clone())
-            .unwrap_or_default();
-        let norm_path = normalize_suppression_path(&entry.path);
+        let rule = entry.rule.rule_id().to_owned();
+        let norm_path = crate::pathing::normalize_control_path(&entry.path);
         let key = (rule, norm_path, entry.line);
         counts
             .entry(key)
@@ -262,10 +256,6 @@ fn push_suppression_additions(
             });
         }
     }
-}
-
-fn short_key(full_key: &str) -> &str {
-    full_key.rsplit('.').next().unwrap_or(full_key)
 }
 
 fn diff_named_contracts<T>(
@@ -302,7 +292,7 @@ fn diff_named_contracts<T>(
 
 fn diff_layer_contract(old: &LayerRuleConfig, new: &LayerRuleConfig) -> Vec<String> {
     let mut reasons = Vec::new();
-    check_slice_removals(&old.from, &new.from, "removes `from` scope", &mut reasons);
+    push_normalized_path_difference(&old.from, &new.from, "removes `from` scope", &mut reasons);
     check_slice_removals(
         &old.forbid_import,
         &new.forbid_import,
@@ -315,7 +305,7 @@ fn diff_layer_contract(old: &LayerRuleConfig, new: &LayerRuleConfig) -> Vec<Stri
         "removes `forbid-call` target",
         &mut reasons,
     );
-    check_slice_additions(
+    check_path_slice_additions(
         &old.exempt,
         &new.exempt,
         "adds `exempt` pattern",
@@ -326,28 +316,30 @@ fn diff_layer_contract(old: &LayerRuleConfig, new: &LayerRuleConfig) -> Vec<Stri
 
 fn diff_capability_contract(old: &CapabilityRuleConfig, new: &CapabilityRuleConfig) -> Vec<String> {
     let mut reasons = Vec::new();
-    check_slice_additions(
+    check_path_slice_additions(
         &old.owner_paths,
         &new.owner_paths,
         "adds `owner-paths` owner",
         &mut reasons,
     );
-    check_slice_additions(
+    check_path_slice_additions(
         &old.exempt,
         &new.exempt,
         "adds `exempt` pattern",
         &mut reasons,
     );
-    let old_scope: BTreeSet<&str> = old.scope.iter().map(String::as_str).collect();
-    let new_scope: BTreeSet<&str> = new.scope.iter().map(String::as_str).collect();
+    let old_scope = normalized_path_map(&old.scope);
+    let new_scope = normalized_path_map(&new.scope);
     if old_scope.is_empty() && !new_scope.is_empty() {
         reasons.push(format!(
             "restricts `scope` from all files to [{}]",
-            new_scope.into_iter().collect::<Vec<_>>().join(", ")
+            new_scope.values().copied().collect::<Vec<_>>().join(", ")
         ));
     } else if !new_scope.is_empty() {
-        for removed in old_scope.difference(&new_scope) {
-            reasons.push(format!("removes `scope` pattern `{removed}`"));
+        for (norm, raw) in &old_scope {
+            if !new_scope.contains_key(norm) {
+                reasons.push(format!("removes `scope` pattern `{raw}`"));
+            }
         }
     }
     check_slice_removals(
@@ -446,12 +438,44 @@ fn push_set_difference(
     }
 }
 
-fn check_slice_removals(old: &[String], new: &[String], desc: &str, reasons: &mut Vec<String>) {
-    push_set_difference(old, new, desc, reasons);
+fn normalized_path_map(patterns: &[String]) -> BTreeMap<String, &str> {
+    let mut out = BTreeMap::new();
+    for item in patterns {
+        out.entry(normalize_config_path_pattern(item))
+            .or_insert(item.as_str());
+    }
+    out
 }
 
-fn check_slice_additions(old: &[String], new: &[String], desc: &str, reasons: &mut Vec<String>) {
-    push_set_difference(new, old, desc, reasons);
+fn push_normalized_path_difference(
+    source: &[String],
+    exclude: &[String],
+    desc: &str,
+    reasons: &mut Vec<String>,
+) {
+    let source_map = normalized_path_map(source);
+    let exclude_set: BTreeSet<String> = exclude
+        .iter()
+        .map(|item| normalize_config_path_pattern(item))
+        .collect();
+    for (norm, raw) in source_map {
+        if !exclude_set.contains(&norm) {
+            reasons.push(format!("{desc} `{raw}`"));
+        }
+    }
+}
+
+fn check_path_slice_additions(
+    old: &[String],
+    new: &[String],
+    desc: &str,
+    reasons: &mut Vec<String>,
+) {
+    push_normalized_path_difference(new, old, desc, reasons);
+}
+
+fn check_slice_removals(old: &[String], new: &[String], desc: &str, reasons: &mut Vec<String>) {
+    push_set_difference(old, new, desc, reasons);
 }
 
 #[cfg(test)]
@@ -551,6 +575,96 @@ forbid-ast-patterns = [
         assert!(
             diff_toml(base, tightened).is_empty(),
             "tightening a capability contract must not be flagged as tampering"
+        );
+    }
+
+    #[test]
+    fn formatting_only_path_glob_changes_do_not_fire_config_tampering() {
+        let old = r#"version = 2
+[scope]
+ignore-paths = ["src\\gen/**", "./dist/", "././vendor\\out/"]
+
+[[architecture.layers]]
+name = "core"
+from = ["src\\core/**", "./crates/core/"]
+forbid-import = ["src/cli"]
+exempt = ["./src\\core\\legacy.rs"]
+
+[[architecture.capabilities]]
+name = "syntax"
+owner-paths = ["src\\lang/**", "./src/index.rs"]
+scope = ["tools\\reforge\\src/**"]
+forbid-calls = ["raw_scan"]
+"#;
+        let new = r#"version = 2
+[scope]
+ignore-paths = ["src/gen/**", "dist", "vendor/out"]
+
+[[architecture.layers]]
+name = "core"
+from = ["src/core/**", "crates/core"]
+forbid-import = ["src/cli"]
+exempt = ["src/core/legacy.rs"]
+
+[[architecture.capabilities]]
+name = "syntax"
+owner-paths = ["src/lang/**", "src/index.rs"]
+scope = ["tools/reforge/src/**"]
+forbid-calls = ["raw_scan"]
+"#;
+        let relaxations = diff_toml(old, new);
+        assert!(
+            relaxations.is_empty(),
+            "formatting-only path changes must not trigger config tampering: {relaxations:?}"
+        );
+    }
+
+    #[test]
+    fn suppression_path_diff_uses_control_path_semantics() {
+        let old_abs = r#"version = 2
+[[suppressions]]
+rule = "reforge.codebase.large_file"
+path = "/src/foo.rs"
+reason = "legacy"
+"#;
+        let new_rel = r#"version = 2
+[[suppressions]]
+rule = "reforge.codebase.large_file"
+path = "src/foo.rs"
+reason = "legacy"
+"#;
+        let relaxations = diff_toml(old_abs, new_rel);
+        assert!(
+            relaxations.iter().any(|r| r.kind == "suppression_added"),
+            "changing suppression path from leading `/` to relative must be flagged: {relaxations:?}"
+        );
+
+        let old_equiv = r#"version = 2
+[[suppressions]]
+rule = "reforge.codebase.large_file"
+path = '\\?\C:\repo\src\foo.rs'
+reason = "legacy"
+
+[[suppressions]]
+rule = "reforge.codebase.duplicate_file"
+path = './src\foo.rs/'
+reason = "legacy"
+"#;
+        let new_equiv = r#"version = 2
+[[suppressions]]
+rule = "reforge.codebase.large_file"
+path = "C:/repo/src/foo.rs"
+reason = "legacy"
+
+[[suppressions]]
+rule = "reforge.codebase.duplicate_file"
+path = "src/foo.rs"
+reason = "legacy"
+"#;
+        let equiv_relaxations = diff_toml(old_equiv, new_equiv);
+        assert!(
+            equiv_relaxations.is_empty(),
+            "equivalent control paths must not trigger config tampering: {equiv_relaxations:?}"
         );
     }
 }

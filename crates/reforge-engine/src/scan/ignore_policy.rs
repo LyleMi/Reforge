@@ -105,22 +105,34 @@ impl IgnorePolicy {
 }
 
 fn stable_policy_path(root: &Path, path: &Path) -> String {
-    if let Ok(relative) = path.strip_prefix(root) {
-        return format!("root/{}", crate::pathing::display_path(relative));
+    if let Some(relative) = crate::pathing::strip_root_prefix(path, root) {
+        return format!("root/{}", crate::pathing::display_path(&relative));
     }
-    if let Some(parent) = path.parent()
-        && let Ok(relative_root) = root.strip_prefix(parent)
+    let normalized = crate::pathing::display_path(path);
+    let trimmed = normalized.trim_end_matches('/');
+    let (parent_opt, file_name) = match trimmed.rsplit_once('/') {
+        Some(("", name)) => (Some("/".to_string()), name),
+        Some((parent, name)) => {
+            let bytes = parent.as_bytes();
+            let is_drive = bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+            let parent_path = if is_drive {
+                format!("{parent}/")
+            } else {
+                parent.to_string()
+            };
+            (Some(parent_path), name)
+        }
+        None => (None, trimmed),
+    };
+    if let Some(parent) = parent_opt
+        && let Some(relative_root) = crate::pathing::strip_root_prefix(root, Path::new(&parent))
     {
         return format!(
-            "ancestor/{}/{}",
-            relative_root.components().count(),
-            path.file_name().unwrap_or_default().to_string_lossy()
+            "ancestor/{}/{file_name}",
+            relative_root.components().count()
         );
     }
-    format!(
-        "external/{}",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    )
+    format!("external/{file_name}")
 }
 
 fn is_ignorable_policy_error(kind: std::io::ErrorKind, allow_permission_denied: bool) -> bool {
@@ -131,19 +143,7 @@ fn is_ignorable_policy_error(kind: std::io::ErrorKind, allow_permission_denied: 
 }
 
 fn git_path(directory: &Path, args: &[&str]) -> Option<PathBuf> {
-    let output = std::process::Command::new("git")
-        .current_dir(directory)
-        .args(args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let path = PathBuf::from(text.trim());
-    if path.as_os_str().is_empty() {
-        return None;
-    }
+    let path = PathBuf::from(crate::pathing::git_stdout(directory, args)?);
     Some(if path.is_absolute() {
         path
     } else {
@@ -180,6 +180,39 @@ mod tests {
                 Path::new(r"C:\repo\crates\a\.gitignore")
             ),
             "root/crates/a/.gitignore"
+        );
+    }
+
+    #[test]
+    fn stable_policy_path_handles_windows_verbatim_and_case_variant_roots() {
+        assert_eq!(
+            stable_policy_path(
+                Path::new(r"\\?\C:\Work\Repo"),
+                Path::new(r"c:\work\repo\crates\a\.gitignore")
+            ),
+            "root/crates/a/.gitignore"
+        );
+        assert_eq!(
+            stable_policy_path(
+                Path::new(r"c:\work\repo\crates\app"),
+                Path::new(r"\\?\C:\Work\Repo\.gitignore")
+            ),
+            "ancestor/2/.gitignore"
+        );
+        assert_eq!(
+            stable_policy_path(
+                Path::new(r"\\?\UNC\Server\Share\Repo"),
+                Path::new(r"\\server\share\repo\sub\.ignore")
+            ),
+            "root/sub/.ignore"
+        );
+        assert_eq!(
+            stable_policy_path(Path::new(r"C:\repo\sub"), Path::new(r"c:\.gitignore")),
+            "ancestor/2/.gitignore"
+        );
+        assert_eq!(
+            stable_policy_path(Path::new("/repo/sub"), Path::new("/.gitignore")),
+            "ancestor/2/.gitignore"
         );
     }
 }

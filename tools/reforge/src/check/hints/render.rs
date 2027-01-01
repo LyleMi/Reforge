@@ -1,6 +1,6 @@
-use reforge_schema::CoverageStatus;
+use reforge_schema::{CoverageStatus, Location};
 
-use super::{CheckLocation, CheckOutput};
+use super::CheckOutput;
 
 pub(crate) fn render_human(output: &CheckOutput) -> String {
     let mut lines = Vec::new();
@@ -132,7 +132,7 @@ fn append_audit_and_metadata_notices(output: &CheckOutput, lines: &mut Vec<Strin
     }
 }
 
-fn format_locations(locations: &[CheckLocation], limit: usize) -> String {
+fn format_locations(locations: &[Location], limit: usize) -> String {
     locations
         .iter()
         .take(limit)

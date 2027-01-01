@@ -103,7 +103,7 @@ fn append_suppression_bullets(lines: &mut Vec<String>, supp: Option<&Suppression
         let parts = supp
             .by_rule
             .iter()
-            .map(|(rule, count)| format!("`{}`: {count}", md_cell(rule)))
+            .map(|(rule, count)| format!("`{}`: {count}", md_code_cell(rule)))
             .collect::<Vec<_>>()
             .join(", ");
         format!(" ({parts})")
@@ -126,7 +126,7 @@ fn append_stale_suppressions_section(lines: &mut Vec<String>, supp: Option<&Supp
     };
     lines.extend(["### Stale suppressions".to_string(), String::new()]);
     for stale in supp.unused_config_suppressions.iter().take(MAX_LIST_ITEMS) {
-        lines.push(format!("- `{}`", md_cell(stale)));
+        lines.push(format!("- `{}`", md_code_cell(stale)));
     }
     if supp.unused_config_suppressions.len() > MAX_LIST_ITEMS {
         lines.push(format!(
@@ -137,13 +137,15 @@ fn append_stale_suppressions_section(lines: &mut Vec<String>, supp: Option<&Supp
     lines.push(String::new());
 }
 
-fn status_label(exit_code: i32, advisory: bool) -> &'static str {
-    if exit_code == 0 {
-        "PASS"
-    } else if advisory {
+fn status_label(exit_code: i32, report_failed: bool, advisory: bool) -> &'static str {
+    if !(0..=1).contains(&exit_code) {
+        "ERROR"
+    } else if exit_code == 1 {
+        if advisory { "FAIL (advisory)" } else { "FAIL" }
+    } else if report_failed {
         "FAIL (advisory)"
     } else {
-        "FAIL"
+        "PASS"
     }
 }
 
@@ -164,22 +166,76 @@ fn format_limitation_map(lims: &BTreeMap<String, usize>) -> String {
         "none".to_string()
     } else {
         lims.iter()
-            .map(|(code, count)| format!("`{}` ({count})", md_cell(code)))
+            .map(|(code, count)| format!("`{}` ({count})", md_code_cell(code)))
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+fn truncate_cell(cleaned: String) -> String {
+    if cleaned.chars().count() > MAX_CELL_LEN {
+        let prefix: String = cleaned.chars().take(MAX_CELL_LEN - 3).collect();
+        format!("{prefix}...")
+    } else {
+        cleaned
+    }
+}
+
+fn md_code_cell(text: &str) -> String {
+    let cleaned = text
+        .replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
+        .replace('|', "\\|")
+        .replace('`', "'");
+    truncate_cell(cleaned)
 }
 
 fn md_cell(text: &str) -> String {
     let cleaned = text
         .replace("\r\n", " ")
         .replace(['\n', '\r'], " ")
-        .replace('|', "\\|")
-        .replace('`', "'");
-    if cleaned.chars().count() > MAX_CELL_LEN {
-        let prefix: String = cleaned.chars().take(MAX_CELL_LEN - 3).collect();
-        format!("{prefix}...")
-    } else {
-        cleaned
+        .replace('|', "\\|");
+    truncate_cell(cleaned)
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md_code_cell_preserves_angle_brackets_while_md_cell_escapes_after_truncation() {
+        assert_eq!(md_code_cell("work<Vec<String>>"), "work<Vec<String>>");
+        assert_eq!(
+            md_cell("work<Vec<String>>"),
+            "work&lt;Vec&lt;String&gt;&gt;"
+        );
+
+        let long_angles = "<>".repeat(MAX_CELL_LEN);
+        let escaped = md_cell(&long_angles);
+        assert!(escaped.ends_with("..."), "expected ellipsis: {escaped}");
+        let without_ellipsis = escaped.strip_suffix("...").unwrap();
+        assert!(
+            !without_ellipsis.ends_with('&')
+                && !without_ellipsis.ends_with("&l")
+                && !without_ellipsis.ends_with("&lt")
+                && !without_ellipsis.ends_with("&g")
+                && !without_ellipsis.ends_with("&gt"),
+            "truncation must happen before HTML entity escaping so entities are never split: {escaped}"
+        );
+    }
+
+    #[test]
+    fn status_label_distinguishes_runtime_error_from_advisory_and_gate_failures() {
+        assert_eq!(status_label(0, false, false), "PASS");
+        assert_eq!(status_label(0, false, true), "PASS");
+        assert_eq!(status_label(0, true, false), "FAIL (advisory)");
+        assert_eq!(status_label(0, true, true), "FAIL (advisory)");
+        assert_eq!(status_label(1, true, false), "FAIL");
+        assert_eq!(status_label(1, true, true), "FAIL (advisory)");
+        assert_eq!(status_label(2, false, false), "ERROR");
+        assert_eq!(status_label(2, true, true), "ERROR");
+        assert_eq!(status_label(-1, false, true), "ERROR");
     }
 }

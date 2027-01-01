@@ -1,13 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
-
 use tree_sitter::Node;
 
-use crate::facts::context::{collect_comment_only_lines, collect_line_comments};
+use crate::facts::context::FileCommentMap;
 use crate::index::ParsedSourceFile;
-use crate::lang::{FUNCTION_ITEM, LanguageSpec, comment_body, is_comment_node_kind};
+use crate::lang::{
+    FUNCTION_ITEM, LanguageSpec, comment_body, is_comment_node_kind, terminal_callee_name,
+    unwrap_argument_wrapper,
+};
 
-use super::multi_lang::is_substantive_comment;
-use super::{GamingFinding, GamingKind, push_gaming};
+use super::{GamingFinding, GamingKind, has_nearby_comment, is_substantive_comment, push_gaming};
 
 const BENIGN_RUST_DISCARD_LEAVES: &[&str] = &[
     "drop",
@@ -53,92 +53,64 @@ const BENIGN_RUST_DISCARD_LEAVES: &[&str] = &[
     "iter",
     "Ok",
     "Some",
+    "unwrap",
+    "expect",
 ];
 
 pub(super) fn extract_rust_silent_swallows(
     path: &str,
     parsed: &ParsedSourceFile,
     spec: &'static LanguageSpec,
+    comments: &FileCommentMap,
     out: &mut Vec<GamingFinding>,
 ) {
-    let source = parsed.file.source.as_ref();
-    let line_comments = collect_line_comments(parsed, spec);
-    let comment_only_lines = collect_comment_only_lines(parsed, spec);
-    let ctx = RustSwallowContext {
-        source,
+    RustSwallowContext {
+        source: parsed.file.source.as_ref(),
         spec,
         path,
-        line_comments: &line_comments,
-        comment_only_lines: &comment_only_lines,
-    };
-    ctx.walk(parsed.tree.root_node(), out);
+        comments,
+    }
+    .walk(parsed.tree.root_node(), out);
 }
 
 struct RustSwallowContext<'a> {
     source: &'a str,
     spec: &'static LanguageSpec,
     path: &'a str,
-    line_comments: &'a BTreeMap<usize, Vec<String>>,
-    comment_only_lines: &'a BTreeSet<usize>,
+    comments: &'a FileCommentMap,
 }
 
 impl RustSwallowContext<'_> {
     fn walk(&self, node: Node<'_>, out: &mut Vec<GamingFinding>) {
-        if (self.spec.is_inline_test_module)(node, self.source) || is_comment_node_kind(node.kind())
+        if self.spec.is_inline_test_item(node, self.source)
+            || is_comment_node_kind(node.kind())
+            || is_rust_drop_method(node, self.source)
         {
             return;
         }
-        if is_rust_drop_trait_method(node, self.source) {
-            return;
-        }
-
-        let line = node.start_position().row + 1;
-        if !self.has_nearby_substantive_comment(line) {
-            let finding = match node.kind() {
-                "match_arm" => check_rust_err_arm(node, self.source),
-                "if_expression" => check_rust_if_let_ok(node, self.source),
-                "expression_statement" => check_rust_dot_ok_stmt(node, self.source),
-                "let_declaration" => check_rust_let_underscore(node, self.source),
-                _ => None,
-            };
-            if let Some(msg) = finding {
-                push_gaming(out, GamingKind::SilentSwallow, self.path, line, msg);
+        let finding = match node.kind() {
+            "match_arm" => check_rust_err_arm(node, self.source),
+            "if_expression" => check_rust_if_let_ok(node, self.source),
+            "expression_statement" => node
+                .named_child(0)
+                .and_then(|e| check_dot_ok_call(e, self.source)),
+            "let_declaration" => check_rust_let_underscore(node, self.source),
+            _ => None,
+        };
+        if let Some(msg) = finding {
+            let (start, end) = (node.start_position().row + 1, node.end_position().row + 1);
+            if !has_nearby_comment(start, end, self.comments, None, is_substantive_comment) {
+                push_gaming(out, GamingKind::SilentSwallow, self.path, start, msg);
             }
         }
-
-        let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            self.walk(child, out);
+        let mut c = node.walk();
+        for ch in node.named_children(&mut c) {
+            self.walk(ch, out);
         }
-    }
-
-    fn has_nearby_substantive_comment(&self, line: usize) -> bool {
-        if self
-            .line_comments
-            .get(&line)
-            .is_some_and(|items| items.iter().any(|text| is_substantive_comment(text)))
-        {
-            return true;
-        }
-        let mut prev = line;
-        while prev > 1 {
-            prev -= 1;
-            if !self.comment_only_lines.contains(&prev) {
-                break;
-            }
-            if self
-                .line_comments
-                .get(&prev)
-                .is_some_and(|items| items.iter().any(|text| is_substantive_comment(text)))
-            {
-                return true;
-            }
-        }
-        false
     }
 }
 
-fn is_rust_drop_trait_method(node: Node<'_>, source: &str) -> bool {
+fn is_rust_drop_method(node: Node<'_>, source: &str) -> bool {
     if node.kind() != FUNCTION_ITEM
         || node
             .child_by_field_name("name")
@@ -148,16 +120,16 @@ fn is_rust_drop_trait_method(node: Node<'_>, source: &str) -> bool {
     {
         return false;
     }
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        if parent.kind() == "impl_item" {
-            return parent
+    let mut cur = node.parent();
+    while let Some(p) = cur {
+        if p.kind() == "impl_item" {
+            return p
                 .child_by_field_name("trait")
-                .and_then(|tr| tr.utf8_text(source.as_bytes()).ok())
+                .and_then(|t| t.utf8_text(source.as_bytes()).ok())
                 .map(str::trim)
-                .is_some_and(|tr| tr == "Drop" || tr.ends_with("::Drop"));
+                .is_some_and(|t| t == "Drop" || t.ends_with("::Drop"));
         }
-        current = parent.parent();
+        cur = p.parent();
     }
     false
 }
@@ -167,35 +139,28 @@ fn check_rust_err_arm(arm: Node<'_>, source: &str) -> Option<String> {
     if pattern.child_by_field_name("condition").is_some() {
         return None;
     }
-    let pat_binding = find_err_discard_binding(pattern, source)?;
+    let binding = find_err_discard_binding(pattern, source)?;
     let value = arm.child_by_field_name("value")?;
-    let is_empty = match value.kind() {
-        "unit_expression" => true,
-        "block" => block_is_silent(value, source),
-        _ => false,
-    };
-    is_empty.then(|| {
-        format!("Rust `Err({pat_binding})` match arm silently discards errors without explanation")
+    let empty = value.kind() == "unit_expression"
+        || (value.kind() == "block" && block_is_silent(value, source));
+    empty.then(|| {
+        format!("Rust `Err({binding})` match arm silently discards errors without explanation")
     })
 }
 
 fn find_err_discard_binding(node: Node<'_>, source: &str) -> Option<String> {
     if node.kind() == "tuple_struct_pattern"
-        && let Some(pat) = single_tuple_struct_pattern_arg(node, source, "Err")
-        && is_rust_discard_binding(pat)
+        && let Some(pat) = single_tuple_pattern_arg(node, source, "Err")
+        && is_discard_binding(pat)
     {
         return Some(pat.to_string());
     }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        if let Some(found) = find_err_discard_binding(child, source) {
-            return Some(found);
-        }
-    }
-    None
+    let mut c = node.walk();
+    node.named_children(&mut c)
+        .find_map(|ch| find_err_discard_binding(ch, source))
 }
 
-fn single_tuple_struct_pattern_arg<'a>(
+fn single_tuple_pattern_arg<'a>(
     pattern: Node<'_>,
     source: &'a str,
     variant: &str,
@@ -205,14 +170,34 @@ fn single_tuple_struct_pattern_arg<'a>(
     if ty != variant && !ty.ends_with(&format!("::{variant}")) {
         return None;
     }
-    let full = pattern.utf8_text(source.as_bytes()).ok()?.trim();
-    let (_, rest) = full.split_once('(')?;
-    let inner = rest.strip_suffix(')')?.trim();
-    (!inner.contains(',')).then_some(inner)
+    let mut c = pattern.walk();
+    let mut args = pattern.children(&mut c).filter(|ch| {
+        ch.id() != ty_node.id()
+            && !is_comment_node_kind(ch.kind())
+            && (ch.is_named() || matches!(ch.kind(), "_" | ".."))
+    });
+    let arg = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    if arg.kind() == "remaining_field_pattern" {
+        return Some("..");
+    }
+    if arg.kind() == "tuple_pattern" {
+        let mut tc = arg.walk();
+        if arg
+            .named_children(&mut tc)
+            .all(|ch| is_comment_node_kind(ch.kind()))
+        {
+            return Some("()");
+        }
+    }
+    arg.utf8_text(source.as_bytes()).ok().map(str::trim)
 }
 
-fn is_rust_discard_binding(pat: &str) -> bool {
+fn is_discard_binding(pat: &str) -> bool {
     pat == "_"
+        || pat == ".."
         || (pat.starts_with('_')
             && pat
                 .chars()
@@ -223,61 +208,55 @@ fn check_rust_if_let_ok(node: Node<'_>, source: &str) -> Option<String> {
     if node.child_by_field_name("alternative").is_some() {
         return None;
     }
-    let condition = node.child_by_field_name("condition")?;
-    if condition.kind() != "let_condition" {
-        return None;
-    }
-    let pattern = condition.child_by_field_name("pattern")?;
-    if !is_ok_discard_pattern(pattern, source) {
-        return None;
-    }
-    let consequence = node.child_by_field_name("consequence")?;
-    block_is_silent(consequence, source).then(|| {
-        "Rust `if let Ok(...)` with empty body silently discards errors without explanation".into()
-    })
-}
-
-fn is_ok_discard_pattern(pattern: Node<'_>, source: &str) -> bool {
-    if pattern.kind() != "tuple_struct_pattern" {
-        return false;
-    }
-    single_tuple_struct_pattern_arg(pattern, source, "Ok")
-        .is_some_and(|pat| pat == "()" || is_rust_discard_binding(pat))
+    let cond = node
+        .child_by_field_name("condition")
+        .filter(|c| c.kind() == "let_condition")?;
+    let pat = cond
+        .child_by_field_name("pattern")
+        .filter(|p| p.kind() == "tuple_struct_pattern")?;
+    let is_ok_discard = single_tuple_pattern_arg(pat, source, "Ok")
+        .is_some_and(|p| p == "()" || is_discard_binding(p));
+    (is_ok_discard && block_is_silent(node.child_by_field_name("consequence")?, source)).then(
+        || {
+            "Rust `if let Ok(...)` with empty body silently discards errors without explanation"
+                .into()
+        },
+    )
 }
 
 fn block_is_silent(block: Node<'_>, source: &str) -> bool {
-    let mut cursor = block.walk();
-    for child in block.children(&mut cursor) {
-        if is_comment_node_kind(child.kind()) {
-            if let Ok(raw) = child.utf8_text(source.as_bytes())
-                && is_substantive_comment(&comment_body(raw))
+    let mut c = block.walk();
+    for ch in block.children(&mut c) {
+        if is_comment_node_kind(ch.kind()) {
+            if ch
+                .utf8_text(source.as_bytes())
+                .ok()
+                .is_some_and(|raw| is_substantive_comment(&comment_body(raw)))
             {
                 return false;
             }
-            continue;
-        }
-        if child.is_named() {
+        } else if ch.is_named() {
             return false;
         }
     }
     true
 }
 
-fn check_rust_dot_ok_stmt(stmt: Node<'_>, source: &str) -> Option<String> {
-    let expr = stmt.named_child(0)?;
-    check_dot_ok_call(expr, source)
-}
-
 fn check_rust_let_underscore(decl: Node<'_>, source: &str) -> Option<String> {
-    let pattern = decl.child_by_field_name("pattern")?;
-    if pattern.utf8_text(source.as_bytes()).ok().map(str::trim) != Some("_") {
+    if decl
+        .child_by_field_name("pattern")?
+        .utf8_text(source.as_bytes())
+        .ok()
+        .map(str::trim)
+        != Some("_")
+    {
         return None;
     }
-    let value = decl.child_by_field_name("value")?;
+    let value = unwrap_argument_wrapper(decl.child_by_field_name("value")?);
     if let Some(msg) = check_dot_ok_call(value, source) {
         return Some(msg);
     }
-    let inner = unwrap_await(value);
+    let inner = unwrap_argument_wrapper(unwrap_await(value));
     if inner.kind() != "call_expression" {
         return None;
     }
@@ -286,83 +265,74 @@ fn check_rust_let_underscore(decl: Node<'_>, source: &str) -> Option<String> {
         .utf8_text(source.as_bytes())
         .ok()?
         .trim();
-    if callee.is_empty() || is_benign_rust_discard_expr(callee) {
-        return None;
-    }
-    Some(format!(
-        "Rust `let _ = ...;` silently discards the return value/error of `{callee}(...)` without explanation"
-    ))
+    (!callee.is_empty() && !is_benign_discard(callee)).then(|| {
+        format!("Rust `let _ = ...;` silently discards the return value/error of `{callee}(...)` without explanation")
+    })
 }
 
 fn check_dot_ok_call(expr: Node<'_>, source: &str) -> Option<String> {
     if expr.kind() != "call_expression" {
         return None;
     }
-    let func = expr.child_by_field_name("function")?;
-    if func.kind() != "field_expression" {
-        return None;
-    }
-    if func
+    let func = expr
+        .child_by_field_name("function")
+        .filter(|f| f.kind() == "field_expression")?;
+    let method = func
         .child_by_field_name("field")?
         .utf8_text(source.as_bytes())
         .ok()?
-        .trim()
-        != "ok"
+        .trim();
+    if !matches!(method, "ok" | "is_ok" | "is_err")
+        || expr.child_by_field_name("arguments")?.named_child_count() != 0
     {
         return None;
     }
-    let args = expr.child_by_field_name("arguments")?;
-    if args.named_child_count() != 0 {
-        return None;
-    }
-    let receiver = unwrap_await(func.child_by_field_name("value")?);
-    let callee_node = if receiver.kind() == "call_expression" {
-        receiver.child_by_field_name("function").unwrap_or(receiver)
+    let recv = unwrap_await(func.child_by_field_name("value")?);
+    let callee_node = if recv.kind() == "call_expression" {
+        recv.child_by_field_name("function").unwrap_or(recv)
     } else {
-        receiver
+        recv
     };
     let callee = callee_node.utf8_text(source.as_bytes()).ok()?.trim();
-    if callee.is_empty() || is_benign_rust_discard_expr(callee) {
-        return None;
-    }
-    Some("Rust statement `.ok();` silently discards a Result error without explanation".into())
+    (!callee.is_empty() && !is_benign_discard(callee)).then(|| {
+        format!(
+            "Rust statement `.{method}();` silently discards a Result error without explanation"
+        )
+    })
 }
 
 fn unwrap_await(node: Node<'_>) -> Node<'_> {
-    if node.kind() == "await_expression"
-        && let Some(inner) = node.named_child(0)
-    {
-        return inner;
+    if node.kind() == "await_expression" {
+        node.named_child(0).unwrap_or(node)
+    } else {
+        node
     }
-    node
 }
 
-fn is_benign_rust_discard_expr(callee: &str) -> bool {
-    let normalized = callee.trim();
-    let leaf = crate::lang::terminal_callee_name(normalized);
-    if has_infallible_method_prefix(leaf) || BENIGN_RUST_DISCARD_LEAVES.contains(&leaf) {
+fn is_benign_discard(callee: &str) -> bool {
+    let norm = callee.trim();
+    let leaf = terminal_callee_name(norm);
+    if (!matches!(leaf, "is_ok" | "is_err")
+        && ["with_", "as_", "to_", "is_", "has_"]
+            .iter()
+            .any(|p| leaf.starts_with(p)))
+        || BENIGN_RUST_DISCARD_LEAVES.contains(&leaf)
+    {
         return true;
     }
-    let receiver = normalized.rsplit_once('.').map(|(recv, _)| recv.trim());
-    leaf == "send" && receiver.is_some_and(is_channel_send_receiver)
-}
-
-fn has_infallible_method_prefix(leaf: &str) -> bool {
-    ["with_", "as_", "to_", "is_", "has_"]
-        .iter()
-        .any(|prefix| leaf.starts_with(prefix))
-}
-
-fn is_channel_send_receiver(recv: &str) -> bool {
-    let recv_leaf = recv
-        .rsplit(['.', ':', ' '])
-        .next()
-        .unwrap_or(recv)
-        .to_ascii_lowercase();
-    recv_leaf == "tx"
-        || recv_leaf.ends_with("_tx")
-        || recv_leaf.contains("sender")
-        || recv_leaf.contains("chan")
-        || recv_leaf.contains("notify")
-        || recv_leaf.contains("bus")
+    leaf == "send"
+        && norm.rsplit_once('.').is_some_and(|(recv, _)| {
+            let rl = recv
+                .trim()
+                .rsplit(['.', ':', ' '])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            rl == "tx"
+                || rl.ends_with("_tx")
+                || rl.contains("sender")
+                || rl.contains("chan")
+                || rl.contains("notify")
+                || rl.contains("bus")
+        })
 }

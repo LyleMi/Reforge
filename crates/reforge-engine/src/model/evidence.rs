@@ -35,6 +35,16 @@ pub enum DetectedSubject {
     Group,
 }
 
-pub fn serialized_rule(kind: Rule) -> String {
-    kind.as_str().to_owned()
+impl DetectedSubject {
+    pub fn symbol(
+        declaration_kind: impl Into<String>,
+        name: impl Into<String>,
+        signature: Option<String>,
+    ) -> Self {
+        Self::Symbol {
+            declaration_kind: declaration_kind.into(),
+            name: name.into(),
+            signature,
+        }
+    }
 }

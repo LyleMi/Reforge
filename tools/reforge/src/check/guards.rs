@@ -8,7 +8,8 @@ use reforge_schema::Report;
 use super::git_diff::DiffScope;
 use super::hints::{CheckFinding, LocalFinding};
 use super::rules::{
-    ANTI_GAMING_RULE, CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE, TEST_WEAKENING_RULE,
+    ANTI_GAMING_FAMILY, ANTI_GAMING_RULE, CONFIG_TAMPERING_RULE, COVERAGE_REGRESSION_RULE,
+    TEST_WEAKENING_RULE, local_rule_selected,
 };
 
 mod config_tampering;
@@ -26,7 +27,7 @@ pub(super) struct GuardContext<'a> {
 pub(super) fn evaluate_diff_guards(ctx: &GuardContext<'_>) -> Result<Vec<CheckFinding>> {
     let mut findings = Vec::new();
     if !ctx.allow_config_changes && guard_selected(ctx.selected_rules, CONFIG_TAMPERING_RULE) {
-        config_tampering::evaluate_config_tampering(ctx, &mut findings);
+        config_tampering::evaluate_config_tampering(ctx, &mut findings)?;
     }
     if guard_selected(ctx.selected_rules, TEST_WEAKENING_RULE) {
         test_weakening::evaluate_test_weakening(ctx, &mut findings)?;
@@ -34,12 +35,12 @@ pub(super) fn evaluate_diff_guards(ctx: &GuardContext<'_>) -> Result<Vec<CheckFi
     Ok(findings)
 }
 
-pub(super) fn evaluate_config_guard_only(ctx: &GuardContext<'_>) -> Vec<CheckFinding> {
+pub(super) fn evaluate_config_guard_only(ctx: &GuardContext<'_>) -> Result<Vec<CheckFinding>> {
     let mut findings = Vec::new();
     if !ctx.allow_config_changes && guard_selected(ctx.selected_rules, CONFIG_TAMPERING_RULE) {
-        config_tampering::evaluate_config_tampering(ctx, &mut findings);
+        config_tampering::evaluate_config_tampering(ctx, &mut findings)?;
     }
-    findings
+    Ok(findings)
 }
 
 pub(super) fn evaluate_baseline_guards(
@@ -57,21 +58,17 @@ pub(super) fn evaluate_baseline_guards(
 }
 
 fn guard_selected(selected_rules: &[String], guard_rule: &str) -> bool {
-    selected_rules.is_empty()
-        || selected_rules
-            .iter()
-            .any(|rule| rule == guard_rule || rule == ANTI_GAMING_RULE)
+    local_rule_selected(selected_rules, guard_rule, ANTI_GAMING_RULE)
 }
 
 fn check_suppression_growth(report: &Report, baseline: &Report, out: &mut Vec<CheckFinding>) {
     let before = baseline.suppression.evidence_count;
     let after = report.suppression.evidence_count;
     if after > before {
-        out.push(guard_finding(
+        out.push(repo_guard_finding(
             COVERAGE_REGRESSION_RULE,
             "suppression_growth",
-            "reforge.toml",
-            1,
+            None,
             format!(
                 "Suppressed evidence count increased from {before} to {after} relative to baseline"
             ),
@@ -116,17 +113,40 @@ fn check_unresolved_limitation_growth(
                         "Analysis `{analysis}` limitation `{code}` increased from {before} to {after} relative to baseline (coverage regression)"
                     )
                 };
-                out.push(guard_finding(
+                out.push(repo_guard_finding(
                     COVERAGE_REGRESSION_RULE,
                     "unresolved_edge_growth",
-                    analysis,
-                    1,
+                    Some(&format!("{analysis}:{code}")),
                     message,
                     "Verify that code changes did not degrade static resolution behind dynamic dispatch or unresolved imports.",
                 ));
             }
         }
     }
+}
+
+fn repo_guard_finding(
+    rule: &str,
+    kind: &str,
+    scope_id: Option<&str>,
+    message: String,
+    action: &str,
+) -> CheckFinding {
+    let mut finding = CheckFinding::local(LocalFinding {
+        prefix: "guard",
+        rule,
+        family: ANTI_GAMING_FAMILY,
+        title_prefix: "Anti-gaming guard",
+        kind,
+        path: None,
+        line: None,
+        message,
+        action,
+    });
+    if let Some(scope_id) = scope_id {
+        finding.issue_id = format!("guard:{kind}:{scope_id}");
+    }
+    finding
 }
 
 pub(super) fn guard_finding(
@@ -140,11 +160,11 @@ pub(super) fn guard_finding(
     CheckFinding::local(LocalFinding {
         prefix: "guard",
         rule,
-        family: "reforge.check.anti_gaming",
+        family: ANTI_GAMING_FAMILY,
         title_prefix: "Anti-gaming guard",
         kind,
-        path,
-        line,
+        path: Some(path),
+        line: Some(line),
         message,
         action,
     })
@@ -152,67 +172,14 @@ pub(super) fn guard_finding(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
+    use crate::tests::test_report;
     use reforge_schema::{
-        AnalysisCoverage, AnalysisProvenance, CoverageLimitation, CoverageStatus, EntityRef,
-        Evidence, IDENTITY_SCHEME, Issue, IssueInput, IssueKind, Producer, ReportInput,
-        ReportProvenance, RuleProvenance, Subject, SuppressionSummary, Target,
+        CoverageLimitation, CoverageStatus, EntityRef, Evidence, Issue, IssueInput, IssueKind,
+        Subject,
     };
 
-    fn test_provenance(
-        coverage: &BTreeMap<String, AnalysisCoverage>,
-        issues: &[Issue],
-    ) -> ReportProvenance {
-        let analyses = coverage
-            .keys()
-            .map(|analysis| {
-                (
-                    analysis.clone(),
-                    AnalysisProvenance {
-                        config_digest: format!("cfg7-{analysis}"),
-                        policy_digest: format!("pol7-{analysis}"),
-                    },
-                )
-            })
-            .collect();
-        let rules = issues
-            .iter()
-            .flat_map(|issue| issue.evidence.iter().map(|ev| ev.rule.clone()))
-            .map(|rule| {
-                (
-                    rule.clone(),
-                    RuleProvenance {
-                        semantic_version: "1.0.0".into(),
-                        evaluation_digest: format!("eval7-{rule}"),
-                    },
-                )
-            })
-            .collect();
-        ReportProvenance {
-            identity_scheme: IDENTITY_SCHEME.into(),
-            scope_digest: "scope7-test".into(),
-            analyses,
-            rules,
-        }
-    }
-
     fn make_report(unresolved_edges: usize, suppressed: usize, with_issue: bool) -> Report {
-        let coverage = BTreeMap::from([(
-            "codebase".into(),
-            AnalysisCoverage {
-                status: CoverageStatus::Partial,
-                scanned_files: 1,
-                languages: BTreeMap::new(),
-                rules: BTreeMap::new(),
-                limitations: vec![CoverageLimitation {
-                    code: "unresolved_dependency_edge".into(),
-                    count: unresolved_edges,
-                    message: "unresolved".into(),
-                }],
-            },
-        )]);
         let issues = if with_issue {
             vec![Issue::new(IssueInput {
                 kind: IssueKind::Advisory,
@@ -232,55 +199,53 @@ mod tests {
         } else {
             Vec::new()
         };
-        let provenance = test_provenance(&coverage, &issues);
-        Report::new(ReportInput {
-            producer: Producer {
-                name: "reforge.analyze".into(),
-                version: "test".into(),
-                revision: None,
-            },
-            target: Target {
-                root: "/work".into(),
-                workspace_identity: "rw5-test".into(),
-                source_revision: None,
-            },
-            provenance,
-            suppression: SuppressionSummary {
-                evidence_count: suppressed,
-                by_rule: BTreeMap::new(),
-                unused_config_suppressions: Vec::new(),
-            },
-            coverage,
-            issues,
-        })
+        let mut report = test_report(issues);
+        report.suppression.evidence_count = suppressed;
+        let cov = report.coverage.get_mut("codebase").unwrap();
+        cov.status = CoverageStatus::Partial;
+        cov.limitations.push(CoverageLimitation {
+            code: "unresolved_dependency_edge".into(),
+            count: unresolved_edges,
+            message: "unresolved".into(),
+        });
+        report
     }
 
     #[test]
     fn baseline_guards_flag_suppression_and_unresolved_edge_regressions() {
         let baseline = make_report(2, 0, true);
         let mut current = make_report(5, 1, false);
-        current.baseline_comparison = Some(crate::compare_reports(&current, &baseline).unwrap());
+        current.baseline_comparison = Some(current.compare_to(&baseline).unwrap());
 
         let findings = evaluate_baseline_guards(&current, &baseline, &[]);
+        let supp = findings
+            .iter()
+            .find(|f| f.message.contains("Suppressed evidence count increased"))
+            .expect("expected suppression_growth finding");
         assert!(
-            findings
-                .iter()
-                .any(|f| f.message.contains("Suppressed evidence count increased")),
-            "expected suppression_growth finding: {findings:?}"
+            supp.changed_locations.is_empty(),
+            "suppression_growth must not fabricate a bogus file location: {supp:?}"
         );
-        assert!(
-            findings.iter().any(|f| {
+        let unresolved = findings
+            .iter()
+            .find(|f| {
                 f.message.contains("unresolved_dependency_edge")
                     && f.message.contains("from 2 to 5")
                     && f.message.contains("disappeared")
-            }),
-            "expected unresolved_edge_growth finding: {findings:?}"
+            })
+            .expect("expected unresolved_edge_growth finding");
+        assert!(
+            unresolved.changed_locations.is_empty(),
+            "unresolved_edge_growth must not fabricate a bogus `codebase:1` location: {unresolved:?}"
+        );
+        assert_eq!(
+            unresolved.issue_id,
+            "guard:unresolved_edge_growth:codebase:unresolved_dependency_edge"
         );
 
         // Even when no baseline issue disappeared, unresolved_* growth is flagged as coverage regression.
         let mut regressed = make_report(5, 0, true);
-        regressed.baseline_comparison =
-            Some(crate::compare_reports(&regressed, &baseline).unwrap());
+        regressed.baseline_comparison = Some(regressed.compare_to(&baseline).unwrap());
         let regressed_findings = evaluate_baseline_guards(&regressed, &baseline, &[]);
         assert!(
             regressed_findings.iter().any(|f| {
@@ -293,8 +258,24 @@ mod tests {
 
         // Stable or shrinking unresolved counts must pass cleanly.
         let mut stable = make_report(2, 0, true);
-        stable.baseline_comparison = Some(crate::compare_reports(&stable, &baseline).unwrap());
+        stable.baseline_comparison = Some(stable.compare_to(&baseline).unwrap());
         let stable_findings = evaluate_baseline_guards(&stable, &baseline, &[]);
         assert!(stable_findings.is_empty(), "{stable_findings:?}");
+    }
+
+    #[test]
+    fn guard_selected_expands_reforge_and_check_wildcards() {
+        for selector in ["reforge.*", "reforge.check.*"] {
+            let rules = vec![selector.to_string()];
+            assert!(guard_selected(&rules, CONFIG_TAMPERING_RULE), "{selector}");
+            assert!(guard_selected(&rules, TEST_WEAKENING_RULE), "{selector}");
+            assert!(
+                guard_selected(&rules, COVERAGE_REGRESSION_RULE),
+                "{selector}"
+            );
+        }
+        let unrelated = vec!["reforge.codebase.large_file".to_string()];
+        assert!(!guard_selected(&unrelated, CONFIG_TAMPERING_RULE));
+        assert!(!guard_selected(&unrelated, TEST_WEAKENING_RULE));
     }
 }

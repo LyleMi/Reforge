@@ -1,13 +1,11 @@
 use crate::manifest::input_metrics;
-use crate::model::{
-    DetectedEvidence, DetectedMeasurement, DetectedSubject, MetricId, RelatedLocation, Rule,
-};
+use crate::model::{DetectedEvidence, DetectedMeasurement, DetectedSubject, RelatedLocation, Rule};
 
 #[derive(Debug, Clone)]
 pub struct DetectedEvidenceInput {
     kind: Rule,
-    subject: Option<DetectedSubject>,
-    language: Option<String>,
+    subject: DetectedSubject,
+    language: String,
     path: String,
     line: Option<usize>,
     message: String,
@@ -16,34 +14,28 @@ pub struct DetectedEvidenceInput {
 }
 
 impl DetectedEvidenceInput {
-    pub fn new(
+    pub fn with_subject(
         kind: Rule,
+        subject: DetectedSubject,
         path: impl Into<String>,
         line: Option<usize>,
         message: impl Into<String>,
         metrics: Vec<DetectedMeasurement>,
     ) -> Self {
         let declared_metrics = input_metrics(kind);
-        let metrics = if declared_metrics.is_empty()
-            && metrics
-                .iter()
-                .all(|metric| metric.name == MetricId::FunctionLoc && metric.threshold.is_none())
-        {
-            Vec::new()
-        } else {
-            assert!(
-                metrics
-                    .iter()
-                    .all(|metric| declared_metrics.contains(&metric.name)),
-                "detection {kind:?} emitted a metric outside its detector contract"
-            );
+        assert!(
             metrics
-        };
+                .iter()
+                .all(|metric| declared_metrics.contains(&metric.name)),
+            "detection {kind:?} emitted a metric outside its detector contract"
+        );
+        let path = path.into();
+        let language = language_for_path(&path).to_owned();
         Self {
             kind,
-            subject: None,
-            language: None,
-            path: path.into(),
+            subject,
+            language,
+            path,
             line,
             message: message.into(),
             metrics,
@@ -51,42 +43,29 @@ impl DetectedEvidenceInput {
         }
     }
 
+    pub fn file(
+        kind: Rule,
+        path: impl Into<String>,
+        line: Option<usize>,
+        message: impl Into<String>,
+        metrics: Vec<DetectedMeasurement>,
+    ) -> Self {
+        Self::with_subject(kind, DetectedSubject::File, path, line, message, metrics)
+    }
+
+    pub fn group(
+        kind: Rule,
+        path: impl Into<String>,
+        line: Option<usize>,
+        message: impl Into<String>,
+        metrics: Vec<DetectedMeasurement>,
+    ) -> Self {
+        Self::with_subject(kind, DetectedSubject::Group, path, line, message, metrics)
+    }
+
     pub fn with_related_locations(mut self, related_locations: Vec<RelatedLocation>) -> Self {
         self.related_locations = related_locations;
         self
-    }
-
-    pub fn with_subject(mut self, subject: DetectedSubject, language: impl Into<String>) -> Self {
-        self.subject = Some(subject);
-        self.language = Some(language.into());
-        self
-    }
-
-    pub fn with_file_subject(self) -> Self {
-        let language = language_for_path(&self.path);
-        self.with_subject(DetectedSubject::File, language)
-    }
-
-    pub fn with_group_subject(self) -> Self {
-        let language = language_for_path(&self.path);
-        self.with_subject(DetectedSubject::Group, language)
-    }
-
-    pub fn with_symbol_subject(
-        self,
-        declaration_kind: impl Into<String>,
-        name: impl Into<String>,
-        signature: Option<String>,
-    ) -> Self {
-        let language = language_for_path(&self.path);
-        self.with_subject(
-            DetectedSubject::Symbol {
-                declaration_kind: declaration_kind.into(),
-                name: name.into(),
-                signature,
-            },
-            language,
-        )
     }
 }
 
@@ -96,10 +75,7 @@ fn language_for_path(path: &str) -> &'static str {
 
 impl From<DetectedEvidenceInput> for DetectedEvidence {
     fn from(input: DetectedEvidenceInput) -> Self {
-        let subject = input
-            .subject
-            .expect("detectors must provide a typed subject");
-        let subject_kind = match &subject {
+        let subject_kind = match &input.subject {
             DetectedSubject::Repository => crate::model::SubjectKind::Repository,
             DetectedSubject::Directory => crate::model::SubjectKind::Directory,
             DetectedSubject::File => crate::model::SubjectKind::File,
@@ -115,8 +91,8 @@ impl From<DetectedEvidenceInput> for DetectedEvidence {
         DetectedEvidence {
             semantic_anchor: format!("path:{}", crate::pathing::normalize_path_text(&input.path)),
             kind: input.kind,
-            subject,
-            language: input.language.expect("detectors must provide a language"),
+            subject: input.subject,
+            language: input.language,
             path: input.path,
             line: input.line,
             metrics: input.metrics,
@@ -134,39 +110,34 @@ mod contract_tests {
     #[test]
     #[should_panic(expected = "outside its detector contract")]
     fn rejects_metrics_not_declared_by_detector() {
-        let _ = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::LargeFile,
-                "src/lib.rs",
-                Some(1),
-                "",
-                vec![DetectedMeasurement::threshold(
-                    MetricId::GroupSize,
-                    3,
-                    2,
-                    "items",
-                )],
-            )
-            .with_file_subject(),
-        );
+        let _ = DetectedEvidence::from(DetectedEvidenceInput::file(
+            Rule::LargeFile,
+            "src/lib.rs",
+            Some(1),
+            "",
+            vec![DetectedMeasurement::threshold(
+                MetricId::GroupSize,
+                3,
+                2,
+                "items",
+            )],
+        ));
     }
 
     #[test]
-    fn strips_unthresholded_function_loc_from_non_function_rules() {
-        let evidence = DetectedEvidence::from(
-            DetectedEvidenceInput::new(
-                Rule::ArchitectureContract,
-                "src/routes.py",
-                Some(12),
-                "contract violation",
-                vec![DetectedMeasurement::measurement(
-                    MetricId::FunctionLoc,
-                    15,
-                    "lines",
-                )],
-            )
-            .with_symbol_subject("contract", "get-readonly", Some("L12".into())),
-        );
-        assert!(evidence.metrics.is_empty());
+    #[should_panic(expected = "outside its detector contract")]
+    fn rejects_function_loc_on_rules_with_empty_declared_metrics() {
+        let _ = DetectedEvidence::from(DetectedEvidenceInput::with_subject(
+            Rule::ArchitectureContract,
+            DetectedSubject::symbol("contract", "get-readonly", Some("L12".into())),
+            "src/routes.py",
+            Some(12),
+            "contract violation",
+            vec![DetectedMeasurement::measurement(
+                MetricId::FunctionLoc,
+                15,
+                "lines",
+            )],
+        ));
     }
 }

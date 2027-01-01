@@ -99,7 +99,7 @@ fn hook_stop_handles_agents_loop_guards_findings_broken_config_and_skip_env() {
     let ws = TestWorkspace::git_repo("hook-stop");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
     );
     ws.write("src/app.py", "def ok():\n    return 1\n");
     ws.commit_all("clean baseline");
@@ -248,8 +248,6 @@ fn summary_renders_check_and_analyze_with_coverage_and_stale_suppressions() {
         r#"version = 2
 [rules]
 enable = ["reforge.codebase.redefined_name"]
-[codebase]
-churn = "off"
 [[suppressions]]
 rule = "reforge.codebase.redefined_name"
 path = "src/suppressed.py"

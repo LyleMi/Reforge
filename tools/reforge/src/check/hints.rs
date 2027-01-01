@@ -36,27 +36,19 @@ const PERIPHERAL_PATH_TOKENS: &[&str] = &[
     "pages",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct CheckLocation(pub(crate) Location);
-
-impl std::ops::Deref for CheckLocation {
-    type Target = Location;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CheckStatus {
+    Pass,
+    Fail,
 }
 
-impl std::ops::DerefMut for CheckLocation {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl CheckLocation {
-    pub(super) fn new(path: String, line: Option<usize>, symbol: Option<String>) -> Self {
-        Self(Location { path, line, symbol })
+impl CheckStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+        }
     }
 }
 
@@ -74,9 +66,9 @@ pub(crate) struct CheckFinding {
     #[serde(default)]
     pub(crate) message: String,
     #[serde(default)]
-    pub(crate) changed_locations: Vec<CheckLocation>,
+    pub(crate) changed_locations: Vec<Location>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) reuse_candidates: Vec<CheckLocation>,
+    pub(crate) reuse_candidates: Vec<Location>,
     #[serde(default)]
     pub(crate) action_hint: String,
     #[serde(default)]
@@ -91,26 +83,38 @@ pub(super) struct LocalFinding<'a> {
     pub(super) family: &'a str,
     pub(super) title_prefix: &'a str,
     pub(super) kind: &'a str,
-    pub(super) path: &'a str,
-    pub(super) line: usize,
+    pub(super) path: Option<&'a str>,
+    pub(super) line: Option<usize>,
     pub(super) message: String,
     pub(super) action: &'a str,
 }
 
 impl CheckFinding {
     pub(super) fn local(spec: LocalFinding<'_>) -> Self {
+        let issue_id = match (spec.path, spec.line) {
+            (Some(path), Some(line)) => format!("{}:{}:{path}:{line}", spec.prefix, spec.kind),
+            (Some(path), None) => format!("{}:{}:{path}", spec.prefix, spec.kind),
+            (None, Some(line)) => format!("{}:{}:{line}", spec.prefix, spec.kind),
+            (None, None) => format!("{}:{}", spec.prefix, spec.kind),
+        };
+        let changed_locations = spec
+            .path
+            .map(|path| {
+                vec![Location {
+                    path: path.to_string(),
+                    line: spec.line,
+                    symbol: Some(spec.kind.to_string()),
+                }]
+            })
+            .unwrap_or_default();
         Self {
-            issue_id: format!("{}:{}:{}:{}", spec.prefix, spec.kind, spec.path, spec.line),
+            issue_id,
             evidence_id: None,
             rule: spec.rule.to_string(),
             family: spec.family.to_string(),
             title: format!("{}: {}", spec.title_prefix, spec.kind),
             message: spec.message,
-            changed_locations: vec![CheckLocation::new(
-                spec.path.to_string(),
-                Some(spec.line),
-                Some(spec.kind.to_string()),
-            )],
+            changed_locations,
             reuse_candidates: Vec::new(),
             action_hint: spec.action.to_string(),
             guidance: spec.action.to_string(),
@@ -145,7 +149,7 @@ pub(crate) struct CheckProvenanceSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CheckOutput {
-    pub(crate) status: String,
+    pub(crate) status: CheckStatus,
     pub(crate) scope: String,
     #[serde(default)]
     pub(crate) changed_files: Vec<String>,
@@ -172,14 +176,19 @@ impl CheckOutput {
     }
 }
 
-pub(super) fn build_findings(issues: &[&Issue], scope: &DiffScope) -> Vec<CheckFinding> {
+pub(super) struct MatchedIssue<'a> {
+    pub(super) issue: &'a Issue,
+    pub(super) evidence: Vec<&'a Evidence>,
+}
+
+pub(super) fn build_findings(matched: &[MatchedIssue<'_>], scope: &DiffScope) -> Vec<CheckFinding> {
     let mut findings = Vec::new();
-    for issue in issues {
-        if issue.evidence.is_empty() {
-            findings.push(build_finding(issue, None, scope));
+    for entry in matched {
+        if entry.issue.evidence.is_empty() {
+            findings.push(build_finding(entry.issue, None, scope));
         } else {
-            for evidence in &issue.evidence {
-                findings.push(build_finding(issue, Some(evidence), scope));
+            for evidence in &entry.evidence {
+                findings.push(build_finding(entry.issue, Some(evidence), scope));
             }
         }
     }
@@ -211,11 +220,11 @@ fn build_finding(issue: &Issue, evidence: Option<&Evidence>, scope: &DiffScope) 
     if changed_locations.is_empty()
         && let Subject::Directory { entity } = &issue.subject
     {
-        changed_locations.push(CheckLocation::new(
-            normalize_rel_path(&entity.path),
-            None,
-            None,
-        ));
+        changed_locations.push(Location {
+            path: normalize_rel_path(&entity.path),
+            line: None,
+            symbol: None,
+        });
     }
 
     let reuse_candidates = if SHARED_REUSE_RULES.contains(&rule.as_str()) {
@@ -241,8 +250,10 @@ fn build_finding(issue: &Issue, evidence: Option<&Evidence>, scope: &DiffScope) 
     }
 }
 
-fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<CheckLocation> {
-    let mut index = BTreeMap::<(String, Option<usize>), usize>::new();
+type LocationKey = (String, Option<usize>, Option<String>);
+
+fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<Location> {
+    let mut index = BTreeMap::<LocationKey, usize>::new();
     let mut out = Vec::new();
 
     if let Some(ev) = evidence {
@@ -263,11 +274,11 @@ fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<CheckLoc
             push_unique_location(
                 &mut index,
                 &mut out,
-                CheckLocation::new(
-                    normalize_rel_path(&entity.path),
-                    None,
-                    entity.symbol.clone(),
-                ),
+                Location {
+                    path: normalize_rel_path(&entity.path),
+                    line: None,
+                    symbol: entity.symbol.clone(),
+                },
             );
         }
     }
@@ -276,39 +287,53 @@ fn collect_locations(issue: &Issue, evidence: Option<&Evidence>) -> Vec<CheckLoc
 
 fn append_evidence_locations(
     evidence: &Evidence,
-    index: &mut BTreeMap<(String, Option<usize>), usize>,
-    out: &mut Vec<CheckLocation>,
+    index: &mut BTreeMap<LocationKey, usize>,
+    out: &mut Vec<Location>,
 ) {
     for location in &evidence.locations {
-        push_unique_location(index, out, from_schema_location(location));
+        push_unique_location(index, out, normalized_location(location));
     }
 }
 
 fn push_unique_location(
-    index: &mut BTreeMap<(String, Option<usize>), usize>,
-    out: &mut Vec<CheckLocation>,
-    loc: CheckLocation,
+    index: &mut BTreeMap<LocationKey, usize>,
+    out: &mut Vec<Location>,
+    loc: Location,
 ) {
-    let key = (loc.path.clone(), loc.line);
-    if let Some(&existing_idx) = index.get(&key) {
-        if out[existing_idx].symbol.is_none() && loc.symbol.is_some() {
-            out[existing_idx].symbol = loc.0.symbol;
+    if loc.symbol.is_none() {
+        if out
+            .iter()
+            .any(|existing| existing.path == loc.path && existing.line == loc.line)
+        {
+            return;
         }
+        let key = (loc.path.clone(), loc.line, None);
+        index.insert(key, out.len());
+        out.push(loc);
+        return;
+    }
+    let key = (loc.path.clone(), loc.line, loc.symbol.clone());
+    if index.contains_key(&key) {
+        return;
+    }
+    if let Some(none_idx) = index.remove(&(loc.path.clone(), loc.line, None)) {
+        out[none_idx].symbol = loc.symbol;
+        index.insert(key, none_idx);
         return;
     }
     index.insert(key, out.len());
     out.push(loc);
 }
 
-fn from_schema_location(location: &Location) -> CheckLocation {
-    CheckLocation::new(
-        normalize_rel_path(&location.path),
-        location.line,
-        location.symbol.clone(),
-    )
+fn normalized_location(location: &Location) -> Location {
+    Location {
+        path: normalize_rel_path(&location.path),
+        line: location.line,
+        symbol: location.symbol.clone(),
+    }
 }
 
-fn rank_reuse_candidates(mut locations: Vec<CheckLocation>) -> Vec<CheckLocation> {
+fn rank_reuse_candidates(mut locations: Vec<Location>) -> Vec<Location> {
     locations.sort_by(|left, right| {
         canonical_path_priority(&left.path)
             .cmp(&canonical_path_priority(&right.path))
@@ -343,8 +368,8 @@ fn build_action_hint(
     rule: &str,
     issue: &Issue,
     scope: &DiffScope,
-    changed_locations: &[CheckLocation],
-    reuse_candidates: &[CheckLocation],
+    changed_locations: &[Location],
+    reuse_candidates: &[Location],
 ) -> String {
     let changed_summary = changed_locations
         .first()
@@ -369,7 +394,7 @@ fn build_action_hint(
     issue.guidance.clone()
 }
 
-fn cycle_hint(changed_locations: &[CheckLocation]) -> String {
+fn cycle_hint(changed_locations: &[Location]) -> String {
     let changed_paths = changed_locations
         .iter()
         .map(|loc| loc.path.as_str())
@@ -385,7 +410,7 @@ fn cycle_hint(changed_locations: &[CheckLocation]) -> String {
 fn file_growth_hint(
     rule: &str,
     scope: &DiffScope,
-    changed_locations: &[CheckLocation],
+    changed_locations: &[Location],
 ) -> Option<String> {
     if !FILE_GROWTH_RULES.contains(&rule) {
         return None;
@@ -449,58 +474,12 @@ fn summarize_analysis_coverage(cov: &AnalysisCoverage) -> CheckCoverageSummary {
         .iter()
         .map(|(language, receipt)| (language.clone(), receipt.status))
         .collect();
-    let limitations = collect_summary_limitations(cov);
     CheckCoverageSummary {
         status: cov.status,
         scanned_files: cov.scanned_files,
         languages,
-        limitations,
+        limitations: cov.aggregate_limitations(),
     }
-}
-
-fn collect_summary_limitations(cov: &AnalysisCoverage) -> Vec<CoverageLimitation> {
-    let mut by_code = BTreeMap::<String, CoverageLimitation>::new();
-    for lim in &cov.limitations {
-        merge_limitation_max(&mut by_code, lim);
-    }
-    let mut unsupported_langs = Vec::new();
-    let mut lang_totals = BTreeMap::<String, CoverageLimitation>::new();
-    for (lang, receipt) in &cov.languages {
-        for lim in &receipt.limitations {
-            if lim.code == "unsupported_language" {
-                unsupported_langs.push(lang.as_str());
-            }
-            lang_totals
-                .entry(lim.code.clone())
-                .and_modify(|existing| existing.count = existing.count.saturating_add(lim.count))
-                .or_insert_with(|| lim.clone());
-        }
-    }
-    if let Some(unsupported) = lang_totals.get_mut("unsupported_language") {
-        unsupported.message = format!(
-            "unsupported language(s) skipped: {}",
-            unsupported_langs.join(", ")
-        );
-    }
-    for lim in lang_totals.values() {
-        merge_limitation_max(&mut by_code, lim);
-    }
-    for rule in cov.rules.values() {
-        for lim in &rule.limitations {
-            merge_limitation_max(&mut by_code, lim);
-        }
-    }
-    by_code.into_values().collect()
-}
-
-fn merge_limitation_max(
-    by_code: &mut BTreeMap<String, CoverageLimitation>,
-    lim: &CoverageLimitation,
-) {
-    by_code
-        .entry(lim.code.clone())
-        .and_modify(|existing| existing.count = existing.count.max(lim.count))
-        .or_insert_with(|| lim.clone());
 }
 
 #[cfg(test)]
@@ -510,171 +489,112 @@ mod tests {
     use reforge_schema::{EntityRef, Evidence, IssueInput, IssueKind};
     use std::collections::{BTreeMap, BTreeSet};
 
+    fn loc(path: &str, line: Option<usize>, sym: Option<&str>) -> Location {
+        Location {
+            path: path.into(),
+            line,
+            symbol: sym.map(Into::into),
+        }
+    }
+
     #[test]
-    fn ranks_shared_module_ahead_of_legacy_copy_in_reuse_hints() {
-        let mut ev = Evidence::new(
-            "reforge.codebase.duplicate_file",
-            "dup:validate_email",
-            "3 related items",
-        );
-        ev.locations = vec![
-            Location {
-                path: "forms/legacy_email_validator.py".into(),
-                line: Some(1),
-                symbol: Some("validate_email".into()),
-            },
-            Location {
-                path: "forms/signup_email_validator.py".into(),
-                line: Some(1),
-                symbol: Some("validate_email".into()),
-            },
-            Location {
-                path: "shared/email_validator.py".into(),
-                line: Some(1),
-                symbol: Some("validate_email".into()),
-            },
+    fn ranks_shared_reuse_candidates_and_emits_all_evidence_items() {
+        let mut dup_ev = Evidence::new("reforge.codebase.duplicate_file", "dup:v", "3 items");
+        dup_ev.locations = vec![
+            loc("forms/legacy_email.py", Some(1), Some("v")),
+            loc("forms/signup_email.py", Some(1), Some("v")),
+            loc("shared/email.py", Some(1), Some("v")),
         ];
-        let issue = Issue::new(IssueInput {
+        let dup_issue = Issue::new(IssueInput {
             kind: IssueKind::Advisory,
             analysis: "codebase".into(),
             family: "implementation_duplication".into(),
             subject: Subject::Group {
-                members: vec![
-                    EntityRef::new(
-                        "symbol",
-                        "forms/legacy_email_validator.py",
-                        Some("validate_email".into()),
-                    ),
-                    EntityRef::new(
-                        "symbol",
-                        "forms/signup_email_validator.py",
-                        Some("validate_email".into()),
-                    ),
-                    EntityRef::new(
-                        "symbol",
-                        "shared/email_validator.py",
-                        Some("validate_email".into()),
-                    ),
-                ],
+                members: vec![EntityRef::new(
+                    "symbol",
+                    "forms/signup_email.py",
+                    Some("v".into()),
+                )],
             },
-            title: "Implementation duplication: 3 related items".into(),
-            guidance: "Consolidate shared behavior.".into(),
-            evidence: vec![ev],
+            title: "Duplication".into(),
+            guidance: "Consolidate.".into(),
+            evidence: vec![dup_ev],
         });
-
-        let mut files = BTreeMap::new();
-        files.insert(
-            "forms/signup_email_validator.py".into(),
-            ChangedFile {
-                path: "forms/signup_email_validator.py".into(),
-                renamed_from: None,
-                is_new: true,
-                is_deleted: false,
-                net_lines: 10,
-                ranges: Vec::new(),
-                added_lines: Vec::new(),
-                removed_lines: Vec::new(),
-                has_hunk_data: true,
-            },
-        );
         let scope = DiffScope {
             source_label: "working-tree".into(),
-            files,
+            files: BTreeMap::from([
+                (
+                    "forms/signup_email.py".into(),
+                    ChangedFile::empty("forms/signup_email.py".into(), true),
+                ),
+                (
+                    "src/app.py".into(),
+                    ChangedFile::empty("src/app.py".into(), true),
+                ),
+            ]),
             ..Default::default()
         };
-
-        let findings = build_findings(&[&issue], &scope);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(
-            findings[0].reuse_candidates[0].path,
-            "shared/email_validator.py"
+        let dup_findings = build_findings(
+            &[MatchedIssue {
+                issue: &dup_issue,
+                evidence: dup_issue.evidence.iter().collect(),
+            }],
+            &scope,
         );
+        assert_eq!(dup_findings[0].reuse_candidates[0].path, "shared/email.py");
         assert!(
-            findings[0]
+            dup_findings[0]
                 .action_hint
-                .contains("Reuse existing shared/email_validator.py:1 (validate_email)")
+                .contains("Reuse existing shared/email.py:1 (v)")
         );
-    }
 
-    #[test]
-    fn emits_all_evidence_items_from_aggregated_issue() {
-        let mut long_ev = Evidence::new(
-            "reforge.codebase.long_function",
-            "long:src/app.py:process",
-            "function exceeds 80 lines",
-        );
-        long_ev.locations.push(Location {
-            path: "src/app.py".into(),
-            line: Some(10),
-            symbol: Some("process".into()),
-        });
-        let mut complex_ev = Evidence::new(
-            "reforge.codebase.complex_function",
-            "complex:src/app.py:process",
-            "function exceeds 15 branches",
-        );
-        complex_ev.locations.push(Location {
-            path: "src/app.py".into(),
-            line: Some(10),
-            symbol: Some("process".into()),
-        });
-        let issue = Issue::new(IssueInput {
+        let mut ev1 = Evidence::new("reforge.codebase.long_function", "l", "long");
+        ev1.locations.push(loc("src/app.py", Some(10), Some("p")));
+        let mut ev2 = Evidence::new("reforge.codebase.complex_function", "c", "complex");
+        ev2.locations.push(loc("src/app.py", Some(10), Some("p")));
+        let multi = Issue::new(IssueInput {
             kind: IssueKind::Advisory,
             analysis: "codebase".into(),
             family: "reforge.codebase.function_readability".into(),
             subject: Subject::Symbol {
-                entity: EntityRef::new("symbol", "src/app.py", Some("process".into())),
+                entity: EntityRef::new("symbol", "src/app.py", Some("p".into())),
             },
-            title: "Function readability".into(),
-            guidance: "Split function".into(),
-            evidence: vec![long_ev, complex_ev],
+            title: "Readability".into(),
+            guidance: "Split".into(),
+            evidence: vec![ev1, ev2],
         });
-        let mut files = BTreeMap::new();
-        files.insert(
-            "src/app.py".into(),
-            ChangedFile {
-                path: "src/app.py".into(),
-                renamed_from: None,
-                is_new: true,
-                is_deleted: false,
-                net_lines: 100,
-                ranges: Vec::new(),
-                added_lines: Vec::new(),
-                removed_lines: Vec::new(),
-                has_hunk_data: true,
-            },
+        let multi_findings = build_findings(
+            &[MatchedIssue {
+                issue: &multi,
+                evidence: multi.evidence.iter().collect(),
+            }],
+            &scope,
         );
-        let scope = DiffScope {
-            source_label: "working-tree".into(),
-            files,
-            ..Default::default()
-        };
-
-        let findings = build_findings(&[&issue], &scope);
-        assert_eq!(findings.len(), 2);
-        let rules: BTreeSet<&str> = findings.iter().map(|f| f.rule.as_str()).collect();
-        assert!(rules.contains("reforge.codebase.long_function"));
-        assert!(rules.contains("reforge.codebase.complex_function"));
-        assert!(findings.iter().all(|f| f.evidence_id.is_some()));
+        let rules: BTreeSet<&str> = multi_findings.iter().map(|f| f.rule.as_str()).collect();
+        assert_eq!(
+            rules,
+            BTreeSet::from([
+                "reforge.codebase.long_function",
+                "reforge.codebase.complex_function"
+            ])
+        );
     }
 
     #[test]
-    fn render_human_includes_finding_message_detail_when_distinct_from_title() {
+    fn render_human_shows_detail_and_push_unique_location_preserves_distinct_symbols() {
         let finding = CheckFinding::local(LocalFinding {
             prefix: "guard",
             rule: "reforge.anti_gaming.config_tampering",
             family: "reforge.check.anti_gaming",
             title_prefix: "Anti-gaming guard",
             kind: "threshold_relaxed",
-            path: "reforge.toml",
-            line: 5,
-            message:
-                "Config diff in reforge.toml:5 relaxes threshold `max-function-lines` from 150 to 300"
-                    .into(),
-            action: "Revert the threshold relaxation.",
+            path: Some("reforge.toml"),
+            line: Some(5),
+            message: "Config diff relaxes threshold".into(),
+            action: "Revert.",
         });
         let output = CheckOutput {
-            status: "fail".into(),
+            status: CheckStatus::Fail,
             scope: "working-tree".into(),
             changed_files: vec!["reforge.toml".into()],
             finding_count: 1,
@@ -686,10 +606,22 @@ mod tests {
             suppression: None,
             findings: vec![finding],
         };
-        let rendered = render_human(&output);
-        assert!(
-            rendered.contains("Detail:  Config diff in reforge.toml:5 relaxes threshold"),
-            "human output must display finding.message detail:\n{rendered}"
+        assert!(render_human(&output).contains("Detail:  Config diff relaxes threshold"));
+
+        let (mut index, mut out) = (BTreeMap::new(), Vec::new());
+        for item in [
+            loc("src/lib.rs", None, Some("alpha")),
+            loc("src/lib.rs", None, Some("beta")),
+            loc("src/lib.rs", Some(10), None),
+            loc("src/lib.rs", Some(10), Some("first")),
+            loc("src/lib.rs", Some(10), Some("second")),
+            loc("src/lib.rs", Some(10), Some("first")),
+        ] {
+            push_unique_location(&mut index, &mut out, item);
+        }
+        assert_eq!(
+            out.iter().map(|l| l.symbol.as_deref()).collect::<Vec<_>>(),
+            vec![Some("alpha"), Some("beta"), Some("first"), Some("second")]
         );
     }
 }

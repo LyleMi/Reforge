@@ -7,7 +7,7 @@ fn anti_gaming_catches_line_golf_waiver_silent_swallow_and_trivial_wrapper() {
     let ws = TestWorkspace::new("gaming");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n",
     );
     ws.write(
         "slop.py",
@@ -43,7 +43,7 @@ fn anti_gaming_covers_multilang_line_golf_swallows_waivers_and_fragmented_splits
     let ws = TestWorkspace::new("gaming-multilang");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.anti_gaming\"]\n",
     );
     ws.write(
         "ui.tsx",
@@ -166,8 +166,6 @@ fn architecture_contracts_and_surface_ratchets_enforce_declared_rules() {
         r#"version = 2
 [rules]
 enable = ["reforge.codebase.architecture_contract"]
-[codebase]
-churn = "off"
 
 [[architecture.layers]]
 name = "lib-no-skills"

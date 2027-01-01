@@ -7,7 +7,7 @@ fn check_baseline_skips_matching_preexisting_catches_new_and_fails_closed_on_mis
     let ws = TestWorkspace::git_repo("baseline-mode");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"auto\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
     );
     ws.write(
         "a.py",
@@ -66,24 +66,43 @@ fn check_baseline_skips_matching_preexisting_catches_new_and_fails_closed_on_mis
         "b.py"
     );
 
-    // Override config so baseline provenance no longer matches; check must fail closed.
-    let (mismatch_out, mismatch_json) = ws.check_json(&[
+    // Overriding an unrelated threshold must not trigger unknown_baseline (per-rule isolation).
+    let (unrelated_out, unrelated_json) = ws.check_json(&[
         "--baseline",
         baseline,
         "--set",
         "codebase.max-file-lines=123",
     ]);
     assert!(
+        !unrelated_out.status.success(),
+        "new issue in b.py still fails check: {unrelated_json}"
+    );
+    assert_eq!(unrelated_json["finding_count"], 1);
+    assert!(
+        unrelated_json.get("unknown_baseline").is_none(),
+        "unrelated rule threshold must not produce unknown_baseline: {unrelated_json}"
+    );
+
+    // Changing an active rule's provenance must fail closed with rule_evaluation_changed:<rule>.
+    let (mismatch_out, mismatch_json) = ws.check_json(&[
+        "--baseline",
+        baseline,
+        "--set",
+        "rules.enable=[]",
+        "--set",
+        "rules.enforce=[\"reforge.codebase.redefined_name\"]",
+    ]);
+    assert!(
         !mismatch_out.status.success(),
-        "mismatched baseline provenance must fail closed"
+        "mismatched active-rule baseline provenance must fail closed: {mismatch_json}"
     );
     assert_eq!(mismatch_json["status"], "fail");
     let unknowns = mismatch_json["unknown_baseline"].as_array().unwrap();
     assert!(
-        unknowns
-            .iter()
-            .any(|entry| entry["reason"] == "analysis_config_changed"),
-        "expected analysis_config_changed in {unknowns:?}"
+        unknowns.iter().any(|entry| {
+            entry["reason"] == "rule_evaluation_changed:reforge.codebase.redefined_name"
+        }),
+        "expected rule_evaluation_changed:reforge.codebase.redefined_name in {unknowns:?}"
     );
 }
 
@@ -163,8 +182,6 @@ fn check_surface_ratchets_catch_rust_arg_skip_tests_docs_ignored_and_respect_rul
         r#"version = 2
 [scope]
 ignore-paths = ["vendor/**"]
-[codebase]
-churn = "off"
 [architecture.ratchets]
 forbid-new-cli-flags = true
 forbid-new-env-vars = true
@@ -249,7 +266,7 @@ fn check_selects_surface_ratchet_rule_by_id() {
     let ws = TestWorkspace::git_repo("surface-ratchet-id");
     ws.write(
         "reforge.toml",
-        "version = 2\n[codebase]\nchurn = \"off\"\n[architecture.ratchets]\nforbid-new-cli-flags = true\n",
+        "version = 2\n[architecture.ratchets]\nforbid-new-cli-flags = true\n",
     );
     ws.write("cli.py", "def ok():\n    return 1\n");
     ws.commit_all("baseline");
@@ -268,11 +285,31 @@ fn check_selects_surface_ratchet_rule_by_id() {
 }
 
 #[test]
-fn check_explicit_files_normalizes_missing_subpath_and_rejects_outside_root() {
+fn check_explicit_files_normalizes_subpath_rejects_missing_and_outside_root() {
     let ws = TestWorkspace::new("explicit-paths");
     ws.write("subpkg/existing.py", "def ok():\n    return 1\n");
 
     let out = binary()
+        .current_dir(&*ws)
+        .args([
+            "check",
+            "subpkg",
+            "--files",
+            "subpkg/existing.py",
+            "--output",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["changed_files"], serde_json::json!(["existing.py"]));
+
+    let missing = binary()
         .current_dir(&*ws)
         .args([
             "check",
@@ -285,12 +322,14 @@ fn check_explicit_files_normalizes_missing_subpath_and_rejects_outside_root() {
         .output()
         .unwrap();
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        !missing.status.success(),
+        "nonexistent --files path must fail closed instead of silently passing"
     );
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["changed_files"], serde_json::json!(["new.py"]));
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("does not exist"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
 
     ws.write("outside.py", "def bad():\n    return 1\n");
     let outside = binary()
@@ -316,8 +355,6 @@ fn check_auto_enables_declared_architecture_contracts() {
     ws.write(
         "reforge.toml",
         r#"version = 2
-[codebase]
-churn = "off"
 
 [[architecture.layers]]
 name = "lib-no-skills"

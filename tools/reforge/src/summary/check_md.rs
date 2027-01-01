@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 
-use crate::check::{CheckCoverageSummary, CheckFinding, CheckOutput, UnknownBaselineEntry};
+use crate::check::{
+    CheckCoverageSummary, CheckFinding, CheckOutput, CheckStatus, UnknownBaselineEntry,
+};
 
 use super::{
     MAX_LIST_ITEMS, MAX_TABLE_ITEMS, SummaryCommand, append_stale_suppressions_section,
-    append_suppression_bullets, format_limitation_map, md_cell, merge_limitation_counts,
-    status_label,
+    append_suppression_bullets, format_limitation_map, md_cell, md_code_cell,
+    merge_limitation_counts, status_label,
 };
 
 pub(super) fn render_check_summary(
@@ -16,29 +18,23 @@ pub(super) fn render_check_summary(
 ) -> Result<(usize, String)> {
     let report: CheckOutput = serde_json::from_str(raw_json)
         .context("input JSON is not a valid `reforge check` report")?;
-    let exit_code = cmd.exit_code.unwrap_or_else(|| {
-        if report.status == "pass"
-            && report.finding_count == 0
-            && report.unknown_baseline.is_empty()
-        {
-            0
-        } else {
-            1
-        }
-    });
+    let report_failed = report.status == CheckStatus::Fail
+        || report.finding_count > 0
+        || !report.unknown_baseline.is_empty();
+    let exit_code = cmd.exit_code.unwrap_or(if report_failed { 1 } else { 0 });
 
     let mut lines = vec![
         "## Reforge (`check`)".to_string(),
         String::new(),
         format!(
             "- **Status:** `{}` (report status: `{}`)",
-            status_label(exit_code, cmd.advisory),
-            md_cell(&report.status)
+            status_label(exit_code, report_failed, cmd.advisory),
+            md_code_cell(report.status.as_str())
         ),
         format!("- **Exit code:** `{exit_code}`"),
         format!(
             "- **Scope:** `{}` ({} changed file(s), {} preexisting skipped)",
-            md_cell(&report.scope),
+            md_code_cell(&report.scope),
             report.changed_files.len(),
             report.skipped_preexisting
         ),
@@ -89,8 +85,8 @@ fn append_check_findings_table(lines: &mut Vec<String>, findings: &[CheckFinding
         };
         lines.push(format!(
             "| `{}` | `{}` | {} |",
-            md_cell(&finding.rule),
-            md_cell(&loc),
+            md_code_cell(&finding.rule),
+            md_code_cell(&loc),
             md_cell(msg)
         ));
     }
@@ -112,7 +108,7 @@ fn append_unknown_baseline_section(lines: &mut Vec<String>, entries: &[UnknownBa
     for entry in entries.iter().take(MAX_LIST_ITEMS) {
         lines.push(format!(
             "- `{}`: {}",
-            md_cell(&entry.issue_id),
+            md_code_cell(&entry.issue_id),
             md_cell(&entry.reason)
         ));
     }
@@ -155,7 +151,9 @@ fn append_check_coverage_section(
         } else {
             cov.languages
                 .iter()
-                .map(|(lang, status)| format!("`{}` ({})", md_cell(lang), md_cell(status.as_str())))
+                .map(|(lang, status)| {
+                    format!("`{}` ({})", md_code_cell(lang), md_cell(status.as_str()))
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -163,8 +161,8 @@ fn append_check_coverage_section(
         merge_limitation_counts(&mut lims, &cov.limitations);
         lines.push(format!(
             "| `{}` | `{}` | {} | {} | {} |",
-            md_cell(analysis),
-            md_cell(cov.status.as_str()),
+            md_code_cell(analysis),
+            md_code_cell(cov.status.as_str()),
             cov.scanned_files,
             lang_entries,
             format_limitation_map(&lims)
@@ -180,37 +178,49 @@ mod tests {
     use super::*;
     use crate::summary::SummaryMode;
 
-    #[test]
-    fn deserializes_minimal_check_output_without_optional_fields() {
-        let minimal_json = r#"{
-            "status": "fail",
-            "scope": "working-tree",
-            "changed_files": ["src/app.py"],
-            "finding_count": 1,
-            "findings": [
-                {
-                    "rule": "reforge.codebase.redefined_name",
-                    "message": "duplicate definition",
-                    "changed_locations": [{ "path": "src/app.py", "line": 4 }]
-                }
-            ]
-        }"#;
-        let cmd = SummaryCommand {
+    fn cmd(exit_code: Option<i32>, advisory: bool) -> SummaryCommand {
+        SummaryCommand {
             input: PathBuf::from("check.json"),
             mode: SummaryMode::Check,
             output_file: None,
             append: false,
             findings_count_file: None,
-            exit_code: None,
-            advisory: false,
+            exit_code,
+            advisory,
             analysis: None,
             sarif_file: None,
-        };
-        let (count, md) = render_check_summary(minimal_json, &cmd).unwrap();
+        }
+    }
+
+    #[test]
+    fn renders_minimal_advisory_and_error_check_summaries_with_split_angle_escaping() {
+        let json = r#"{
+            "status": "fail",
+            "scope": "working-tree",
+            "changed_files": ["src/app.rs"],
+            "finding_count": 1,
+            "findings": [{
+                "rule": "reforge.codebase.long_function",
+                "message": "Refactor work<Vec<String>> helper",
+                "changed_locations": [{ "path": "src/app.rs", "line": 9, "symbol": "work<Vec<String>>" }]
+            }]
+        }"#;
+        let (count, md) = render_check_summary(json, &cmd(Some(0), true)).unwrap();
         assert_eq!(count, 1);
-        assert!(md.contains("## Reforge (`check`)"));
-        assert!(md.contains("`reforge.codebase.redefined_name`"));
-        assert!(md.contains("`src/app.py:4`"));
-        assert!(md.contains("duplicate definition"));
+        assert!(md.contains("- **Status:** `FAIL (advisory)` (report status: `fail`)"));
+        assert!(md.contains("`src/app.rs:9 (work<Vec<String>>)`"));
+        assert!(md.contains("| Refactor work&lt;Vec&lt;String&gt;&gt; helper |"));
+        assert!(
+            render_check_summary(json, &cmd(Some(0), false))
+                .unwrap()
+                .1
+                .contains("`FAIL (advisory)`")
+        );
+        assert!(
+            render_check_summary(json, &cmd(Some(2), true))
+                .unwrap()
+                .1
+                .contains("`ERROR`")
+        );
     }
 }

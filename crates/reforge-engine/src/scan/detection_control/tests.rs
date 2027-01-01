@@ -1,10 +1,10 @@
 use super::*;
 use crate::model::{DetectedMeasurement, DetectedSubject, MetricId};
 
-fn large_file_detection(path: &str, line: usize) -> DetectedEvidence {
+fn detection(kind: Rule, path: &str, line: usize) -> DetectedEvidence {
     DetectedEvidence {
         semantic_anchor: format!("file:{path}"),
-        kind: Rule::LargeFile,
+        kind,
         subject: DetectedSubject::File,
         language: "rust".into(),
         path: path.into(),
@@ -20,135 +20,117 @@ fn large_file_detection(path: &str, line: usize) -> DetectedEvidence {
     }
 }
 
+fn cfg_supp(rule: Rule, path: &str, line: Option<usize>, reason: &str) -> ConfigSuppression {
+    ConfigSuppression {
+        rule,
+        path: path.into(),
+        line,
+        reason: reason.into(),
+    }
+}
+
+fn run_controls(
+    detections: &mut Vec<DetectedEvidence>,
+    sources: &[(&str, &str)],
+    root: &str,
+    config_suppressions: &[ConfigSuppression],
+) -> Result<DetectionControlTelemetry> {
+    let files: Vec<SourceFile> = sources.iter().map(|(p, s)| SourceFile::new(p, s)).collect();
+    apply_detection_controls(
+        detections,
+        &files,
+        &[],
+        Path::new(root),
+        config_suppressions,
+    )
+}
+
 #[test]
-fn reads_in_memory_sources_ignores_strings_and_matches_comments() {
-    let sources = vec![
-        SourceFile::new(
-            "src/string_only.rs",
+fn matches_inline_comments_config_suppressions_and_rejects_malformed_directives() {
+    let sources = [
+        (
+            "src/str.rs",
             "const S: &str = \"// reforge:ignore-file\";\nfn f() {}\n",
         ),
-        SourceFile::new(
-            "src/commented.rs",
+        (
+            "src/c.rs",
             "/* reforge:ignore-file large_file */\nfn f() {}\n",
         ),
-        SourceFile::new(
-            "src/python.py",
+        (
+            "src/p.py",
             "s = '# reforge:ignore-file'\n# reforge:ignore-next-line large_file\nx = 1\n",
         ),
-        SourceFile::new(
-            "src/LeanInline.lean",
+        (
+            "src/L.lean",
             "def x' := `Nat.add -- reforge:ignore large_file\n",
         ),
-        SourceFile::new(
-            "src/LeanBlock.lean",
-            "/- reforge:ignore-file large_file -/\ndef ok := 1\n",
+        (
+            "src/multi.rs",
+            "fn f() {} // reforge:ignore large_file, long_function -- legacy; reforge:check\n",
+        ),
+        (
+            "src/semi.rs",
+            "fn f() {} // reforge:ignore large_file; reforge:ignore duplicate_file\n",
+        ),
+        (
+            "src/prose.rs",
+            "// explains why reforge:ignore-file foo is disallowed\nfn f() {}\n",
         ),
     ];
-
-    let mut detections = vec![
-        large_file_detection("src/string_only.rs", 1),
-        large_file_detection("src/commented.rs", 1),
-        large_file_detection("src/python.py", 3),
-        large_file_detection("src/LeanInline.lean", 1),
-        large_file_detection("src/LeanBlock.lean", 1),
+    let mut dets = vec![
+        detection(Rule::LargeFile, "src/str.rs", 1),
+        detection(Rule::LargeFile, "src/c.rs", 1),
+        detection(Rule::LargeFile, "src/p.py", 3),
+        detection(Rule::LargeFile, "src/L.lean", 1),
+        detection(Rule::LargeFile, "src/multi.rs", 1),
+        detection(Rule::LongFunction, "src/multi.rs", 1),
+        detection(Rule::LargeFile, "src/semi.rs", 1),
+        detection(Rule::DuplicateFile, "src/semi.rs", 1),
+        detection(Rule::LargeFile, "src/prose.rs", 1),
     ];
+    let t = run_controls(&mut dets, &sources, "/nonexistent", &[]).unwrap();
+    assert_eq!(t.suppression_summary.suppressed_count, 7);
+    let remaining: Vec<&str> = dets.iter().map(|d| d.path.as_str()).collect();
+    assert_eq!(remaining, vec!["src/str.rs", "src/prose.rs"]);
 
-    let telemetry = apply_detection_controls(
-        &mut detections,
-        &sources,
-        &[],
-        Path::new("/nonexistent"),
-        &[],
+    // Config suppressions: stale tracking + Windows verbatim root matching.
+    let mut cfg_dets = vec![detection(Rule::LargeFile, r"\\?\C:\Repo\src\big.rs", 1)];
+    let supps = [
+        cfg_supp(Rule::LargeFile, "src/big.rs", None, "matched"),
+        cfg_supp(Rule::LargeFile, "src/deleted.rs", Some(12), "stale"),
+    ];
+    let ct = run_controls(
+        &mut cfg_dets,
+        &[("src/big.rs", "fn f() {}\n")],
+        r"c:\repo",
+        &supps,
     )
     .unwrap();
-    assert_eq!(telemetry.suppression_summary.suppressed_count, 4);
-    assert_eq!(detections.len(), 1);
-    assert_eq!(detections[0].path, "src/string_only.rs");
-}
-
-#[test]
-fn rejects_unknown_inline_rule_names_even_without_detections_in_file() {
-    let sources = vec![SourceFile::new(
-        "src/typo.rs",
-        "// reforge:ignore-file largefile\nfn f() {}\n",
-    )];
-    let mut detections = Vec::new();
-    let err = apply_detection_controls(
-        &mut detections,
-        &sources,
-        &[],
-        Path::new("/nonexistent"),
-        &[],
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(err.contains("unknown detection kind 'largefile'"), "{err}");
-}
-
-#[test]
-fn tracks_stale_unused_config_suppressions_and_omits_matched_ones() {
-    let sources = vec![SourceFile::new("src/big.rs", "fn f() {}\n")];
-    let mut detections = vec![large_file_detection("src/big.rs", 1)];
-    let config_suppressions = vec![
-        ConfigSuppression {
-            rule: Some("reforge.codebase.large_file".into()),
-            kind: Some("large_file".into()),
-            path: "src/big.rs".into(),
-            line: None,
-            reason: "matched".into(),
-        },
-        ConfigSuppression {
-            rule: Some("reforge.codebase.large_file".into()),
-            kind: Some("large_file".into()),
-            path: "src/deleted.rs".into(),
-            line: Some(12),
-            reason: "stale".into(),
-        },
-    ];
-
-    let telemetry = apply_detection_controls(
-        &mut detections,
-        &sources,
-        &[],
-        Path::new("/nonexistent"),
-        &config_suppressions,
-    )
-    .unwrap();
-
-    assert!(detections.is_empty());
-    assert_eq!(telemetry.suppression_summary.suppressed_count, 1);
+    assert!(cfg_dets.is_empty() && ct.suppression_summary.suppressed_count == 1);
+    assert_eq!(ct.suppression_summary.unused_config_suppressions.len(), 1);
     assert_eq!(
-        telemetry
-            .suppression_summary
-            .unused_config_suppressions
-            .len(),
-        1
-    );
-    assert_eq!(
-        telemetry.suppression_summary.unused_config_suppressions[0].label,
+        ct.suppression_summary.unused_config_suppressions[0].label,
         "reforge.codebase.large_file @ src/deleted.rs:12"
     );
-    assert_eq!(
-        telemetry.suppression_summary.unused_config_suppressions[0].rule,
-        Some(Rule::LargeFile)
-    );
-}
 
-#[test]
-fn ignores_explanatory_prose_mentioning_reforge_ignore_in_comments() {
-    let sources = vec![SourceFile::new(
-        "src/docs.rs",
-        "// explains why reforge:ignore-file foo is disallowed here\nfn f() {}\n",
-    )];
-    let mut detections = vec![large_file_detection("src/docs.rs", 1)];
-    let telemetry = apply_detection_controls(
-        &mut detections,
-        &sources,
-        &[],
-        Path::new("/nonexistent"),
-        &[],
-    )
-    .unwrap();
-    assert_eq!(telemetry.suppression_summary.suppressed_count, 0);
-    assert_eq!(detections.len(), 1);
+    for (src, expected) in [
+        (
+            "// reforge:ignore-file largefile\nfn f() {}\n",
+            "unknown detection kind 'largefile'",
+        ),
+        (
+            "fn f() {} // reforge:ignore large_file long_function\n",
+            "unexpected trailing token 'long_function'",
+        ),
+        (
+            "// reforge:ignore-next-line-typo large_file\nfn f() {}\n",
+            "unknown reforge directive 'reforge:ignore-next-line-typo'",
+        ),
+    ] {
+        let mut empty = Vec::new();
+        let err = run_controls(&mut empty, &[("src/bad.rs", src)], "/nonexistent", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(expected), "{src} -> {err}");
+    }
 }

@@ -29,246 +29,191 @@ fn dep_graph_from_edges(edges: &[(&str, &str)]) -> DependencyGraphSnapshot {
     }
 }
 
-#[test]
-fn flags_rust_single_caller_parameter_bag_structs() {
-    let sources = vec![SourceFile::new(
-        "src/engine/worker.rs",
-        r#"
-struct AnalyzerInit<'a> {
-    file: &'a str,
-    index: &'a [usize],
-    depth: usize,
-}
-
-fn build(init: AnalyzerInit<'_>) -> usize {
-    init.file.len() + init.index.len() + init.depth
-}
-
-pub fn run(file: &str, index: &[usize]) -> usize {
-    build(AnalyzerInit { file, index, depth: 1 })
-}
-
-struct OwnedBag {
-    alpha: usize,
-    beta: usize,
-    gamma: usize,
-    delta: usize,
-}
-
-fn consume(bag: OwnedBag) -> usize {
-    bag.alpha + bag.beta + bag.gamma + bag.delta
-}
-
-pub fn entry() -> usize {
-    consume(OwnedBag { alpha: 1, beta: 2, gamma: 3, delta: 4 })
-}
-"#,
-    )];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
-    assert_eq!(detections.len(), 2, "{detections:#?}");
-    let names: BTreeSet<&str> = detections
-        .iter()
-        .filter_map(|d| match &d.subject {
-            DetectedSubject::Symbol {
-                declaration_kind,
-                name,
-                signature,
-            } => {
-                assert_eq!(declaration_kind, "type");
-                assert_eq!(signature.as_deref(), Some("single_caller_param_bag"));
-                Some(name.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(names, BTreeSet::from(["AnalyzerInit", "OwnedBag"]));
-    assert!(detections.iter().all(|d| {
-        d.kind == Rule::ArtificialFragmentation
-            && d.metrics
-                .iter()
-                .any(|m| m.name == MetricId::TypeMemberCount)
-    }));
-}
-
-#[test]
-fn excludes_public_serde_impl_domain_and_test_structs() {
-    let sources = vec![SourceFile::new(
-        "src/engine/records.rs",
-        r#"
-pub struct PublicConfig<'a> {
-    name: &'a str,
-    root: &'a str,
-    limit: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WirePayload<'a> {
-    id: &'a str,
-    kind: &'a str,
-    body: &'a str,
-}
-
-struct CohesiveState<'a> {
-    src: &'a str,
-    pos: usize,
-    len: usize,
-}
-
-impl CohesiveState<'_> {
-    fn remaining(&self) -> usize {
-        self.len.saturating_sub(self.pos)
-    }
-}
-
-struct TraitBacked<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-impl std::fmt::Display for TraitBacked<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}{}{}", self.a, self.b, self.c)
-    }
-}
-
-struct ReturnedRecord<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-struct CollectionItem<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-struct EmbeddedRecord<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-struct DomainOwner {
-    owned: usize,
-    embedded: EmbeddedRecord<'static>,
-}
-
-fn use_pub(c: PublicConfig<'_>) -> usize { c.limit }
-fn use_wire(w: WirePayload<'_>) -> usize { w.id.len() }
-fn use_state(s: &CohesiveState<'_>) -> usize { s.remaining() }
-fn use_trait(t: &TraitBacked<'_>) -> String { t.to_string() }
-fn make_ret<'a>(a: &'a str) -> ReturnedRecord<'a> { ReturnedRecord { a, b: a, c: a } }
-fn use_ret(r: &ReturnedRecord<'_>) -> usize { r.a.len() }
-fn use_vec(items: Vec<CollectionItem<'_>>) -> usize { items.len() }
-fn use_emb(e: &EmbeddedRecord<'_>) -> usize { e.a.len() }
-
-pub fn driver() -> usize {
-    let r = make_ret("x");
-    let _o = DomainOwner { owned: 1, embedded: EmbeddedRecord { a: "a", b: "b", c: "c" } };
-    use_pub(PublicConfig { name: "n", root: "r", limit: 1 })
-        + use_wire(WirePayload { id: "1", kind: "k", body: "b" })
-        + use_state(&CohesiveState { src: "s", pos: 0, len: 1 })
-        + use_trait(&TraitBacked { a: "a", b: "b", c: "c" }).len()
-        + use_ret(&r)
-        + use_vec(vec![CollectionItem { a: "a", b: "b", c: "c" }])
-        + use_emb(&EmbeddedRecord { a: "a", b: "b", c: "c" })
-}
-
-#[cfg(test)]
-mod tests {
-    struct TestBag<'a> { a: &'a str, b: &'a str, c: &'a str }
-    fn helper(bag: TestBag<'_>) -> usize { bag.a.len() }
-    fn run_test() -> usize { helper(TestBag { a: "1", b: "2", c: "3" }) }
-}
-"#,
-    )];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
-    assert!(detections.is_empty(), "{detections:#?}");
-}
-
-#[test]
-fn detects_typescript_go_and_python_param_bags() {
-    let sources = vec![
-        SourceFile::new(
-            "src/ts/worker.ts",
-            r#"
-interface CheckOpts {
-  root: string;
-  limit: number;
-  strict: boolean;
-}
-function runCheck(opts: CheckOpts): number {
-  return opts.limit;
-}
-export function main(): number {
-  const opts: CheckOpts = { root: ".", limit: 5, strict: true };
-  return runCheck(opts);
-}
-"#,
-        ),
-        SourceFile::new(
-            "src/go/worker.go",
-            r#"
-package worker
-
-type checkArgs struct {
-	root   string
-	limit  int
-	strict bool
-}
-
-func runCheck(a checkArgs) int {
-	return a.limit
-}
-
-func Main() int {
-	return runCheck(checkArgs{root: ".", limit: 5, strict: true})
-}
-"#,
-        ),
-        SourceFile::new(
-            "src/py/worker.py",
-            r#"
-from dataclasses import dataclass
-
-@dataclass
-class _CheckArgs:
-    root: str
-    limit: int
-    strict: bool
-
-def _run_check(args: _CheckArgs) -> int:
-    return args.limit
-
-def main() -> int:
-    return _run_check(_CheckArgs(root=".", limit=5, strict=True))
-"#,
-        ),
-    ];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
-    let names: BTreeSet<&str> = detections
+fn symbol_names(detections: &[DetectedEvidence]) -> BTreeSet<&str> {
+    detections
         .iter()
         .filter_map(|d| match &d.subject {
             DetectedSubject::Symbol { name, .. } => Some(name.as_str()),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn run_param_bags(sources: &[SourceFile]) -> Vec<DetectedEvidence> {
+    let parsed = parse_source_files(sources).unwrap();
+    detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default())
+}
+
+#[test]
+fn flags_rust_param_bags_and_excludes_wire_impl_returned_container_embedded_and_tests() {
+    let sources = vec![SourceFile::new(
+        "src/engine/worker.rs",
+        r#"
+struct AnalyzerInit<'a> { file: &'a str, index: &'a [usize], depth: usize }
+fn build(init: AnalyzerInit<'_>) -> usize { init.file.len() + init.index.len() + init.depth }
+struct OwnedBag { alpha: usize, beta: usize, gamma: usize, delta: usize }
+fn consume(bag: OwnedBag) -> usize { bag.alpha + bag.beta + bag.gamma + bag.delta }
+struct EmptyImplBag<'a> { a: &'a str, b: &'a str, c: &'a str }
+impl EmptyImplBag<'_> { /* empty */ }
+fn use_empty(x: EmptyImplBag<'_>) -> usize { x.a.len() }
+
+pub struct PublicCfg<'a> { a: &'a str, b: &'a str, c: &'a str }
+#[derive(Debug, Serialize)]
+/// doc between derive and struct
+struct WirePayload<'a> { a: &'a str, b: &'a str, c: &'a str }
+struct WithImpl<'a> { a: &'a str, b: &'a str, c: &'a str }
+impl WithImpl<'_> { fn len(&self) -> usize { self.a.len() } }
+trait Marker {}
+struct MarkerBag<'a> { a: &'a str, b: &'a str, c: &'a str }
+impl Marker for MarkerBag<'_> {}
+struct ReturnedBag<'a> { a: &'a str, b: &'a str, c: &'a str }
+struct VecItem<'a> { a: &'a str, b: &'a str, c: &'a str }
+struct Embedded<'a> { a: &'a str, b: &'a str, c: &'a str }
+struct Owner { emb: Embedded<'static> }
+
+fn use_pub(c: PublicCfg<'_>) -> usize { c.a.len() }
+fn use_wire(w: WirePayload<'_>) -> usize { w.a.len() }
+fn use_marker(m: MarkerBag<'_>) -> usize { m.a.len() }
+fn make_ret<'a>(a: &'a str) -> ReturnedBag<'a> { ReturnedBag { a, b: a, c: a } }
+fn use_ret(r: &ReturnedBag<'_>) -> usize { r.a.len() }
+fn use_vec(xs: Vec<VecItem<'_>>) -> usize { xs.len() }
+fn use_emb(e: &Embedded<'_>) -> usize { e.a.len() }
+
+pub fn run(file: &str, index: &[usize]) -> usize {
+    let r = make_ret("x");
+    let _o = Owner { emb: Embedded { a: "a", b: "b", c: "c" } };
+    build(AnalyzerInit { file, index, depth: 1 })
+        + consume(OwnedBag { alpha: 1, beta: 2, gamma: 3, delta: 4 })
+        + use_empty(EmptyImplBag { a: "a", b: "b", c: "c" })
+        + use_pub(PublicCfg { a: "a", b: "b", c: "c" })
+        + use_wire(WirePayload { a: "a", b: "b", c: "c" })
+        + WithImpl { a: "a", b: "b", c: "c" }.len()
+        + use_marker(MarkerBag { a: "a", b: "b", c: "c" })
+        + use_ret(&r)
+        + use_vec(vec![VecItem { a: "a", b: "b", c: "c" }])
+        + use_emb(&Embedded { a: "a", b: "b", c: "c" })
+}
+
+#[cfg(test)]
+mod tests {
+    struct TestBag<'a> { a: &'a str, b: &'a str, c: &'a str }
+    fn h(b: TestBag<'_>) -> usize { b.a.len() }
+    fn t() -> usize { h(TestBag { a: "1", b: "2", c: "3" }) }
+}
+"#,
+    )];
+
+    let detections = run_param_bags(&sources);
     assert_eq!(
-        names,
-        BTreeSet::from(["CheckOpts", "checkArgs", "_CheckArgs"])
+        symbol_names(&detections),
+        BTreeSet::from(["AnalyzerInit", "OwnedBag", "EmptyImplBag"]),
+        "{detections:#?}"
+    );
+    assert!(detections.iter().all(|d| {
+        d.kind == Rule::ArtificialFragmentation
+            && matches!(
+                &d.subject,
+                DetectedSubject::Symbol { declaration_kind, signature, .. }
+                    if declaration_kind == "type" && signature.as_deref() == Some("single_caller_param_bag")
+            )
+            && d.metrics.iter().any(|m| m.name == MetricId::TypeMemberCount)
+    }));
+}
+
+#[test]
+fn detects_multi_lang_param_bags_with_visibility_casts_ctors_and_embedded_exclusions() {
+    let sources = vec![
+        SourceFile::new(
+            "src/ts/worker.ts",
+            concat!(
+                "interface LocalOpts { a: string; b: number; c: boolean; }\n",
+                "interface CastBag { a: string; b: number; c: boolean; }\n",
+                "interface ExportedOpts { a: string; b: number; c: boolean; }\n",
+                "class Svc { private runMethod(o: LocalOpts): number { return o.b; } go(): number { return this.runMethod({ a: 'x', b: 1, c: true }); } }\n",
+                "function useCast(c: CastBag): number { return c.b; }\n",
+                "function useExp(e: ExportedOpts): number { return e.b; }\n",
+                "export function main(): number { return useCast({ a: 'x', b: 1, c: true } as CastBag) + useExp({ a: 'x', b: 1, c: true }); }\n",
+                "export type { ExportedOpts };\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/ts/other.ts",
+            "export function make(): LocalOpts { return { a: '', b: 0, c: false }; }\n",
+        ),
+        SourceFile::new(
+            "pkg/types.go",
+            "package pkg\ntype sharedArgs struct { a, b, c int }\nfunc use(x sharedArgs) int { return x.a }\nfunc entry() int { return use(sharedArgs{a: 1, b: 2, c: 3}) }\n",
+        ),
+        SourceFile::new(
+            "pkg/runner.go",
+            "package pkg\nfunc makeShared() sharedArgs { return sharedArgs{a: 1, b: 2, c: 3} }\n",
+        ),
+        SourceFile::new(
+            "solo/g.go",
+            "package solo\ntype groupedBag struct { a, b, c int }\nfunc use(x groupedBag) int { return x.a }\nfunc entry() int { return use(groupedBag{a: 1, b: 2, c: 3}) }\n",
+        ),
+        SourceFile::new(
+            "src/py/worker.py",
+            concat!(
+                "from dataclasses import dataclass\n",
+                "@dataclass\nclass _PyBag:\n    a: str\n    b: int\n    c: bool\n",
+                "@dataclass\nclass _EmbBag:\n    a: str\n    b: int\n    c: bool\n",
+                "class Owner:\n    item: _EmbBag\n",
+                "def _use(x: _PyBag) -> int: return x.b\n",
+                "def _use_e(x: _EmbBag) -> int: return x.b\n",
+                "def main() -> int: return _use(_PyBag(a='x', b=1, c=True)) + _use_e(_EmbBag(a='x', b=1, c=True))\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/Cases.java",
+            concat!(
+                "class Cases {\n",
+                "    private record JavaCtorBag<T>(T a, T b, T c) {}\n",
+                "    static class Consumer { Consumer(JavaCtorBag<String> bag) {} }\n",
+                "    private record JavaEmbBag(int a, int b, int c) {}\n",
+                "    private JavaEmbBag stored;\n",
+                "    void useEmb(JavaEmbBag e) {}\n",
+                "    void run() { new Consumer(new JavaCtorBag<String>(\"a\", \"b\", \"c\")); useEmb(new JavaEmbBag(1, 2, 3)); }\n",
+                "}\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/Cases.cs",
+            concat!(
+                "class Host {\n",
+                "    [DataContract] private record WireBag(string A, string B, string C);\n",
+                "    private record PropBag(string A, string B, string C);\n",
+                "    private PropBag Stored { get; set; }\n",
+                "    record NestedBag<T>(T A, T B, T C);\n",
+                "    int Use(NestedBag<string> b) => 1;\n",
+                "    void UseW(WireBag w) {} void UseP(PropBag p) {}\n",
+                "    int Run() { UseW(new WireBag(\"a\",\"b\",\"c\")); UseP(new PropBag(\"a\",\"b\",\"c\")); return Use(new NestedBag<string>(\"a\",\"b\",\"c\")); }\n",
+                "}\n",
+                "internal record InternalBag(int A, int B, int C);\n",
+                "class H2 { int Use(InternalBag b) => b.A; int Run() => Use(new InternalBag(1, 2, 3)); }\n",
+            ),
+        ),
+        SourceFile::new(
+            "src/Other.cs",
+            "class Other { InternalBag Make() => new InternalBag(1, 2, 3); }\n",
+        ),
+    ];
+
+    assert_eq!(
+        symbol_names(&run_param_bags(&sources)),
+        BTreeSet::from([
+            "LocalOpts",
+            "CastBag",
+            "groupedBag",
+            "_PyBag",
+            "JavaCtorBag",
+            "NestedBag"
+        ]),
     );
 }
 
 #[test]
-fn flags_rust_super_glob_and_split_impl_shred_clusters() {
+fn flags_rust_and_ts_shred_clusters_and_handles_pub_in_and_index_rs() {
     let sources = vec![
         SourceFile::new(
             "src/engine/mod.rs",
@@ -286,93 +231,7 @@ fn flags_rust_super_glob_and_split_impl_shred_clusters() {
             "src/engine/gamma.rs",
             "use super::*;\nimpl Engine { pub(super) fn c(&self) -> usize { self.x + 2 } }\n",
         ),
-    ];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let dep_graph = dep_graph_from_edges(&[
-        ("src/engine/mod.rs", "src/engine/alpha.rs"),
-        ("src/engine/mod.rs", "src/engine/beta.rs"),
-        ("src/engine/mod.rs", "src/engine/gamma.rs"),
-        ("src/engine/alpha.rs", "src/engine/mod.rs"),
-        ("src/engine/beta.rs", "src/engine/mod.rs"),
-        ("src/engine/gamma.rs", "src/engine/mod.rs"),
-    ]);
-
-    let detections = detect(Path::new("."), &parsed, &dep_graph);
-    assert_eq!(detections.len(), 1, "{detections:#?}");
-    let det = &detections[0];
-    assert_eq!(det.kind, Rule::ArtificialFragmentation);
-    assert_eq!(det.subject, DetectedSubject::Group);
-    assert_eq!(det.path, "src/engine/mod.rs");
-    assert_eq!(det.related_locations.len(), 4);
-    assert!(
-        det.metrics
-            .iter()
-            .any(|m| m.name == MetricId::FragmentedClusterCouplingPercent && m.value == 100)
-    );
-    assert!(
-        det.metrics
-            .iter()
-            .any(|m| m.name == MetricId::GroupSize && m.value == 3)
-    );
-}
-
-#[test]
-fn does_not_flag_independent_rule_modules_or_externally_imported_siblings() {
-    let sources = vec![
-        SourceFile::new(
-            "src/rules/mod.rs",
-            "mod rule_a;\nmod rule_b;\nmod rule_c;\npub fn run() -> usize { rule_a::check() + rule_b::check() + rule_c::check() }\n",
-        ),
-        SourceFile::new(
-            "src/rules/rule_a.rs",
-            "pub(super) fn check() -> usize { 1 }\n",
-        ),
-        SourceFile::new(
-            "src/rules/rule_b.rs",
-            "pub(super) fn check() -> usize { 2 }\n",
-        ),
-        SourceFile::new(
-            "src/rules/rule_c.rs",
-            "pub(super) fn check() -> usize { 3 }\n",
-        ),
-        SourceFile::new(
-            "src/external/caller.rs",
-            "use crate::shared::one;\npub fn ext() -> usize { one::a() }\n",
-        ),
-        SourceFile::new("src/shared.rs", "pub mod one;\nmod two;\nmod three;\n"),
-        SourceFile::new(
-            "src/shared/one.rs",
-            "use super::*;\npub(super) fn a() -> usize { 1 }\npub(super) fn a2() -> usize { 2 }\n",
-        ),
-        SourceFile::new(
-            "src/shared/two.rs",
-            "use super::*;\npub(super) fn b() -> usize { 1 }\npub(super) fn b2() -> usize { 2 }\n",
-        ),
-        SourceFile::new(
-            "src/shared/three.rs",
-            "use super::*;\npub(super) fn c() -> usize { 1 }\npub(super) fn c2() -> usize { 2 }\n",
-        ),
-    ];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let dep_graph = dep_graph_from_edges(&[
-        ("src/rules/mod.rs", "src/rules/rule_a.rs"),
-        ("src/rules/mod.rs", "src/rules/rule_b.rs"),
-        ("src/rules/mod.rs", "src/rules/rule_c.rs"),
-        ("src/shared.rs", "src/shared/one.rs"),
-        ("src/shared.rs", "src/shared/two.rs"),
-        ("src/shared.rs", "src/shared/three.rs"),
-        ("src/external/caller.rs", "src/shared/one.rs"),
-    ]);
-
-    let detections = detect(Path::new("."), &parsed, &dep_graph);
-    assert!(detections.is_empty(), "{detections:#?}");
-}
-
-#[test]
-fn detects_typescript_mutual_parent_shred_cluster() {
-    let sources = vec![
+        SourceFile::new("src/pipeline.rs", "pub fn unrelated() {}\n"),
         SourceFile::new(
             "src/pipeline/index.ts",
             "import { a } from './a';\nimport { b } from './b';\nimport { c } from './c';\nexport const state = 1;\nexport function run() { return a() + b() + c(); }\n",
@@ -389,152 +248,159 @@ fn detects_typescript_mutual_parent_shred_cluster() {
             "src/pipeline/c.ts",
             "import { state } from './index';\nexport function c() { return state + 3; }\n",
         ),
+        SourceFile::new(
+            "src/commented/mod.rs",
+            "mod a;\nmod b;\nmod index;\npub fn run() {}\n",
+        ),
+        SourceFile::new(
+            "src/commented/a.rs",
+            "use super::/* note */*;\npub(in crate::commented) fn a1() {}\npub(in crate::commented) fn a2() {}\n",
+        ),
+        SourceFile::new(
+            "src/commented/b.rs",
+            "pub(in crate::commented) fn b1() {}\npub(in crate::commented) fn b2() {}\n",
+        ),
+        SourceFile::new(
+            "src/commented/index.rs",
+            "use super::*;\npub(in crate::commented) fn c1() {}\npub(in crate::commented) fn c2() {}\n",
+        ),
     ];
 
     let parsed = parse_source_files(&sources).unwrap();
     let dep_graph = dep_graph_from_edges(&[
+        ("src/engine/mod.rs", "src/engine/alpha.rs"),
+        ("src/engine/mod.rs", "src/engine/beta.rs"),
+        ("src/engine/mod.rs", "src/engine/gamma.rs"),
+        ("src/engine/alpha.rs", "src/engine/mod.rs"),
+        ("src/engine/beta.rs", "src/engine/mod.rs"),
+        ("src/engine/gamma.rs", "src/engine/mod.rs"),
         ("src/pipeline/index.ts", "src/pipeline/a.ts"),
         ("src/pipeline/index.ts", "src/pipeline/b.ts"),
         ("src/pipeline/index.ts", "src/pipeline/c.ts"),
         ("src/pipeline/a.ts", "src/pipeline/index.ts"),
         ("src/pipeline/b.ts", "src/pipeline/index.ts"),
         ("src/pipeline/c.ts", "src/pipeline/index.ts"),
+        ("src/commented/mod.rs", "src/commented/a.rs"),
+        ("src/commented/mod.rs", "src/commented/b.rs"),
+        ("src/commented/mod.rs", "src/commented/index.rs"),
+        ("src/commented/index_tests.rs", "src/commented/index.rs"),
     ]);
 
     let detections = detect(Path::new("."), &parsed, &dep_graph);
-    assert_eq!(detections.len(), 1, "{detections:#?}");
-    assert_eq!(detections[0].path, "src/pipeline/index.ts");
-    assert_eq!(detections[0].subject, DetectedSubject::Group);
-}
-
-#[test]
-fn treats_rust_index_rs_as_sibling_and_ignores_test_fan_in() {
-    let sources = vec![
-        SourceFile::new(
-            "src/similarity.rs",
-            "mod comparison;\nmod extraction;\nmod index;\npub fn run() -> usize { comparison::a() + extraction::b() + index::c() }\n",
-        ),
-        SourceFile::new(
-            "src/similarity/comparison.rs",
-            "use super::*;\npub(super) fn a() -> usize { 1 }\npub(super) fn a2() -> usize { 2 }\n",
-        ),
-        SourceFile::new(
-            "src/similarity/extraction.rs",
-            "pub(super) fn b() -> usize { 1 }\npub(super) fn b2() -> usize { 2 }\n",
-        ),
-        SourceFile::new(
-            "src/similarity/index.rs",
-            "use super::*;\npub(super) fn c() -> usize { 1 }\npub(super) fn c2() -> usize { 2 }\n",
-        ),
-    ];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let dep_graph = dep_graph_from_edges(&[
-        ("src/similarity.rs", "src/similarity/comparison.rs"),
-        ("src/similarity.rs", "src/similarity/extraction.rs"),
-        ("src/similarity.rs", "src/similarity/index.rs"),
-        ("src/similarity/index_tests.rs", "src/similarity/index.rs"),
-    ]);
-
-    let detections = detect(Path::new("."), &parsed, &dep_graph);
-    assert_eq!(detections.len(), 1, "{detections:#?}");
-    assert_eq!(detections[0].path, "src/similarity.rs");
-    assert_eq!(detections[0].related_locations.len(), 4);
-}
-
-#[test]
-fn excludes_multi_callee_local_accumulator_structs() {
-    let sources = vec![SourceFile::new(
-        "src/acc.rs",
-        r#"
-struct Accumulator<'a> {
-    src: &'a str,
-    count: usize,
-    flag: bool,
-}
-
-fn f1(a: &mut Accumulator<'_>) { a.count += 1; }
-fn f2(a: &mut Accumulator<'_>) { a.count += 2; }
-fn f3(a: &mut Accumulator<'_>) { a.count += 3; }
-fn f4(a: &mut Accumulator<'_>) { a.count += 4; }
-fn f5(a: &mut Accumulator<'_>) { a.count += 5; }
-
-pub fn run(src: &str) -> usize {
-    let mut acc = Accumulator { src, count: 0, flag: false };
-    f1(&mut acc); f2(&mut acc); f3(&mut acc); f4(&mut acc); f5(&mut acc);
-    acc.count
-}
-"#,
-    )];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
-    assert!(detections.is_empty(), "{detections:#?}");
-}
-
-#[test]
-fn excludes_documented_serde_struct_and_keeps_same_name_bags_scoped_by_visibility() {
-    let sources = vec![
-        SourceFile::new(
-            "src/a/mod.rs",
-            r#"
-#[derive(Debug, Serialize)]
-/// Wire representation documented between derive and struct.
-struct DocumentedWire<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-fn use_wire(w: DocumentedWire<'_>) -> usize { w.a.len() }
-
-struct SharedName<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-fn consume_a(s: SharedName<'_>) -> usize { s.a.len() }
-
-pub fn run_a() -> usize {
-    use_wire(DocumentedWire { a: "1", b: "2", c: "3" })
-        + consume_a(SharedName { a: "1", b: "2", c: "3" })
-}
-"#,
-        ),
-        SourceFile::new(
-            "src/b/mod.rs",
-            r#"
-struct SharedName<'a> {
-    a: &'a str,
-    b: &'a str,
-    c: &'a str,
-}
-
-fn consume_b(s: SharedName<'_>) -> usize { s.a.len() }
-
-pub fn run_b() -> usize {
-    consume_b(SharedName { a: "1", b: "2", c: "3" })
-}
-"#,
-        ),
-    ];
-
-    let parsed = parse_source_files(&sources).unwrap();
-    let detections = detect(Path::new("."), &parsed, &DependencyGraphSnapshot::default());
-    let paths_and_names: BTreeSet<(&str, &str)> = detections
-        .iter()
-        .filter_map(|d| match &d.subject {
-            DetectedSubject::Symbol { name, .. } => Some((d.path.as_str(), name.as_str())),
-            _ => None,
-        })
-        .collect();
+    let paths: BTreeSet<&str> = detections.iter().map(|d| d.path.as_str()).collect();
     assert_eq!(
-        paths_and_names,
+        paths,
         BTreeSet::from([
-            ("src/a/mod.rs", "SharedName"),
-            ("src/b/mod.rs", "SharedName"),
+            "src/engine/mod.rs",
+            "src/pipeline/index.ts",
+            "src/commented/mod.rs"
         ]),
         "{detections:#?}"
+    );
+    let engine = detections
+        .iter()
+        .find(|d| d.path == "src/engine/mod.rs")
+        .unwrap();
+    assert_eq!(engine.subject, DetectedSubject::Group);
+    assert!(
+        engine
+            .metrics
+            .iter()
+            .any(|m| m.name == MetricId::FragmentedClusterCouplingPercent && m.value == 100)
+    );
+    let commented = detections
+        .iter()
+        .find(|d| d.path == "src/commented/mod.rs")
+        .unwrap();
+    assert!(
+        commented
+            .related_locations
+            .iter()
+            .filter_map(|l| l.name.as_deref())
+            .filter(|n| n.starts_with("shredded sibling"))
+            .all(|l| l.contains("pub(in ...)"))
+    );
+}
+
+#[test]
+fn shred_clusters_exclude_independent_pub_self_local_impls_and_cargo_src_root() {
+    let sources = vec![
+        SourceFile::new(
+            "src/rules/mod.rs",
+            "mod a;\nmod b;\nmod c;\npub fn run() {}\n",
+        ),
+        SourceFile::new("src/rules/a.rs", "pub(super) fn check() -> usize { 1 }\n"),
+        SourceFile::new("src/rules/b.rs", "pub(super) fn check() -> usize { 2 }\n"),
+        SourceFile::new("src/rules/c.rs", "pub(super) fn check() -> usize { 3 }\n"),
+        SourceFile::new("src/self_only/mod.rs", "mod a;\nmod b;\nmod c;\n"),
+        SourceFile::new(
+            "src/self_only/a.rs",
+            "pub(self) fn a1() {}\npub(self) fn a2() {}\n",
+        ),
+        SourceFile::new(
+            "src/self_only/b.rs",
+            "pub(self) fn b1() {}\npub(self) fn b2() {}\n",
+        ),
+        SourceFile::new(
+            "src/self_only/c.rs",
+            "pub(self) fn c1() {}\npub(self) fn c2() {}\n",
+        ),
+        SourceFile::new("src/local/mod.rs", "mod a;\nmod b;\nmod c;\n"),
+        SourceFile::new(
+            "src/local/a.rs",
+            "struct S; impl S { fn f(&self) {} }\npub(super) fn a1() {}\npub(super) fn a2() {}\n",
+        ),
+        SourceFile::new(
+            "src/local/b.rs",
+            "struct S; impl S { fn f(&self) {} }\npub(super) fn b1() {}\npub(super) fn b2() {}\n",
+        ),
+        SourceFile::new(
+            "src/local/c.rs",
+            "struct S; impl S { fn f(&self) {} }\npub(super) fn c1() {}\npub(super) fn c2() {}\n",
+        ),
+        SourceFile::new(
+            "crates/sub/src/lib.rs",
+            "mod a;\nmod b;\nmod c;\nstruct Root { x: usize }\n",
+        ),
+        SourceFile::new(
+            "crates/sub/src/a.rs",
+            "use super::*;\nimpl Root { pub(super) fn a(&self) -> usize { self.x } }\n",
+        ),
+        SourceFile::new(
+            "crates/sub/src/b.rs",
+            "use super::*;\nimpl Root { pub(super) fn b(&self) -> usize { self.x } }\n",
+        ),
+        SourceFile::new(
+            "crates/sub/src/c.rs",
+            "use super::*;\nimpl Root { pub(super) fn c(&self) -> usize { self.x } }\n",
+        ),
+    ];
+    let parsed = parse_source_files(&sources).unwrap();
+    let dep_graph = dep_graph_from_edges(&[
+        ("src/rules/mod.rs", "src/rules/a.rs"),
+        ("src/rules/mod.rs", "src/rules/b.rs"),
+        ("src/rules/mod.rs", "src/rules/c.rs"),
+        ("src/self_only/mod.rs", "src/self_only/a.rs"),
+        ("src/self_only/mod.rs", "src/self_only/b.rs"),
+        ("src/self_only/mod.rs", "src/self_only/c.rs"),
+        ("src/self_only/a.rs", "src/self_only/b.rs"),
+        ("src/self_only/b.rs", "src/self_only/c.rs"),
+        ("src/self_only/c.rs", "src/self_only/a.rs"),
+    ]);
+    assert!(detect(Path::new("."), &parsed, &dep_graph).is_empty());
+}
+
+#[test]
+fn macro_file_filter_uses_relative_path_when_root_contains_tests_segment() {
+    let root = std::env::temp_dir().join("tests").join("workspace");
+    let worker_path = root.join("src").join("worker.rs");
+    let sources = vec![SourceFile::new(
+        &worker_path.to_string_lossy(),
+        "struct LocalBag<'a> { a: &'a str, b: &'a str, c: &'a str }\nfn consume(b: LocalBag<'_>) -> usize { b.a.len() }\npub fn run(a: &str) -> usize { consume(LocalBag { a, b: a, c: a }) }\n",
+    )];
+    let parsed = parse_source_files(&sources).unwrap();
+    assert_eq!(
+        detect(&root, &parsed, &DependencyGraphSnapshot::default()).len(),
+        1
     );
 }

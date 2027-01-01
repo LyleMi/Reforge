@@ -13,7 +13,6 @@ use crate::model::{
 };
 
 mod anchors;
-mod churn;
 mod coverage;
 mod detection_control;
 mod file_analysis;
@@ -24,13 +23,13 @@ mod progress;
 mod signals;
 mod walk;
 
-use churn::collect_churn_metrics;
 use coverage::coverage;
 use detection_control::apply_detection_controls;
 pub(crate) use ignore_paths::IgnorePaths;
 use plan::collect_source_scan_plan;
 pub(crate) use progress::{NoopProgress, ProgressSink};
 use signals::ScanSignalContext;
+pub(crate) use walk::decode_source_bytes;
 use walk::scan_sources;
 
 pub(crate) const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
@@ -80,7 +79,6 @@ struct WorkspacePlan {
 pub(crate) struct ExecutionPlan {
     pub codebase: bool,
     pub collect_raw_metrics: bool,
-    pub parse_all_codebase: bool,
     pub selected_rules: [bool; Rule::ALL.len()],
 }
 
@@ -95,10 +93,9 @@ impl ExecutionPlan {
 
     pub(super) fn needs_codebase_ast(self) -> bool {
         self.codebase
-            && (self.parse_all_codebase
-                || rule_registry()
-                    .iter()
-                    .any(|spec| spec.requires_ast && self.wants(spec.kind)))
+            && rule_registry()
+                .iter()
+                .any(|spec| spec.requires_ast && self.wants(spec.kind))
     }
 
     pub(super) fn should_parse_path(self, path: &Path) -> bool {
@@ -106,28 +103,91 @@ impl ExecutionPlan {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct SourceOverrides {
+    entries: BTreeMap<String, (PathBuf, Option<Vec<u8>>)>,
+}
+
+impl SourceOverrides {
+    pub(super) fn new(
+        raw: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+        root: &Path,
+        raw_root: Option<&Path>,
+    ) -> Self {
+        let norm_root = crate::pathing::normalize_lookup_path(root);
+        let norm_raw_root = raw_root.and_then(normalize_raw_root_for_overrides);
+        let mut entries = BTreeMap::new();
+        for (path, content) in raw {
+            let clean = normalize_override_path(path, &norm_root, norm_raw_root.as_deref());
+            entries.insert(override_lookup_key(&clean), (clean, content.clone()));
+        }
+        Self { entries }
+    }
+
+    pub(super) fn get(&self, path: &Path) -> Option<&Option<Vec<u8>>> {
+        let clean = crate::pathing::normalize_lookup_path(path);
+        self.entries
+            .get(&override_lookup_key(&clean))
+            .map(|(_, content)| content)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&PathBuf, &Option<Vec<u8>>)> {
+        self.entries.values().map(|(path, content)| (path, content))
+    }
+}
+
+pub(super) fn override_lookup_key(path: &Path) -> String {
+    let text = crate::pathing::display_path(path);
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+fn normalize_raw_root_for_overrides(raw_root: &Path) -> Option<PathBuf> {
+    let stripped = crate::pathing::strip_verbatim_prefix(raw_root);
+    if crate::pathing::is_normalized_absolute(&crate::pathing::display_path(&stripped)) {
+        Some(crate::pathing::normalize_lookup_path(&stripped))
+    } else {
+        std::env::current_dir().ok().map(|cwd| {
+            let cwd_stripped = crate::pathing::strip_verbatim_prefix(&cwd);
+            crate::pathing::normalize_lookup_path(&cwd_stripped.join(&stripped))
+        })
+    }
+}
+
+fn normalize_override_path(path: &Path, norm_root: &Path, norm_raw_root: Option<&Path>) -> PathBuf {
+    let stripped = crate::pathing::strip_verbatim_prefix(path);
+    if let Some(rel) = crate::pathing::strip_root_prefix(&stripped, norm_root) {
+        return crate::pathing::normalize_lookup_path(&norm_root.join(rel));
+    }
+    if let Some(raw_root) = norm_raw_root
+        && let Some(rel) = crate::pathing::strip_root_prefix(&stripped, raw_root)
+    {
+        return crate::pathing::normalize_lookup_path(&norm_root.join(rel));
+    }
+    if crate::pathing::is_normalized_absolute(&crate::pathing::display_path(&stripped)) {
+        crate::pathing::normalize_lookup_path(&stripped)
+    } else {
+        crate::pathing::normalize_lookup_path(&norm_root.join(stripped))
+    }
+}
+
 pub(crate) fn run_with_plan_and_overrides(
     effective: &ResolvedConfig,
     progress: &mut dyn ProgressSink,
     plan: ExecutionPlan,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+    source_overrides: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+    raw_root: Option<&Path>,
 ) -> Result<RunResult> {
     let root = crate::pathing::resolve_scan_root(&effective.args.path)?;
-    let normalized_overrides = normalize_source_overrides(source_overrides);
+    let normalized_overrides = SourceOverrides::new(source_overrides, &root, raw_root);
     run_with_effective(progress, plan, root, effective, &normalized_overrides)
-}
-
-fn normalize_source_overrides(
-    raw: &BTreeMap<PathBuf, Option<String>>,
-) -> BTreeMap<PathBuf, Option<String>> {
-    raw.iter()
-        .map(|(path, content)| {
-            let clean = crate::pathing::normalize_lookup_path(
-                &crate::pathing::strip_verbatim_prefix(path),
-            );
-            (clean, content.clone())
-        })
-        .collect()
 }
 
 fn run_with_effective(
@@ -135,12 +195,11 @@ fn run_with_effective(
     plan: ExecutionPlan,
     root: PathBuf,
     effective: &ResolvedConfig,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
+    source_overrides: &SourceOverrides,
 ) -> Result<RunResult> {
     let started_at = Instant::now();
     let source_revision = crate::pathing::git_revision(&root);
-    let (mut scan, churn_summary) =
-        collect_scan_observations(&root, effective, plan, progress, source_overrides)?;
+    let mut scan = collect_scan_observations(&root, effective, plan, progress, source_overrides)?;
     scan.detections.retain(|detection| {
         analysis_name(detection.kind) != reforge_schema::ANALYSIS_CODEBASE
             || plan.wants(detection.kind)
@@ -174,7 +233,6 @@ fn run_with_effective(
         } else {
             started_at.elapsed().as_millis()
         },
-        churn: churn_summary,
     };
 
     finish_progress(progress, &summary);
@@ -198,8 +256,8 @@ fn collect_scan_observations(
     effective: &ResolvedConfig,
     plan: ExecutionPlan,
     progress: &mut dyn ProgressSink,
-    source_overrides: &BTreeMap<PathBuf, Option<String>>,
-) -> Result<(WorkspaceIndex, crate::model::ChurnSummary)> {
+    source_overrides: &SourceOverrides,
+) -> Result<WorkspaceIndex> {
     let args = &effective.args;
     let architecture = &effective.architecture;
     let mut scan = WorkspaceIndex::default();
@@ -226,23 +284,7 @@ fn collect_scan_observations(
         scan: &mut scan,
     }
     .run()?;
-    let churn = if plan.codebase && plan.collect_raw_metrics {
-        collect_churn_metrics(root, args, &mut scan.raw_metrics)?
-    } else {
-        crate::model::ChurnSummary {
-            mode: crate::execution::ChurnMode::Off,
-            enabled: false,
-            status: "disabled".into(),
-            reason: Some(if !plan.codebase {
-                "Codebase analysis was not selected".into()
-            } else {
-                "churn collection skipped when metrics output is not requested".into()
-            }),
-            window_days: 0,
-            max_commit_lines: 0,
-        }
-    };
-    Ok((scan, churn))
+    Ok(scan)
 }
 
 fn finish_progress(progress: &mut dyn ProgressSink, summary: &RunSummary) {

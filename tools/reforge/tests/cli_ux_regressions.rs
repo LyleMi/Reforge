@@ -7,7 +7,7 @@ fn custom_config_filename_is_accepted_without_basename_restriction() {
     let ws = TestWorkspace::new("custom-config-name");
     ws.write(
         "configs/custom-strict.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\npreset = \"strict\"\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\npreset = \"strict\"\n",
     );
     ws.write(
         "src/app.py",
@@ -137,7 +137,7 @@ fn analyze_multi_format_sidecars_emit_reproducible_reports_in_one_scan() {
     let ws = TestWorkspace::new("multi-sidecars");
     ws.write(
         "reforge.toml",
-        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n",
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
     );
     ws.write(
         "src/app.py",

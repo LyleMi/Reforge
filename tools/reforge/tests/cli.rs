@@ -266,7 +266,11 @@ fn removed_commands_and_legacy_config_are_explicit_errors() {
 fn explicit_preview_gate_ratchets_code_growth_and_rejects_scope_or_coverage_gaps() {
     let root = fixture("repository-gate");
     let config = root.join("reforge.toml");
-    std::fs::write(&config, "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n[codebase]\nchurn = \"off\"\n").unwrap();
+    std::fs::write(
+        &config,
+        "version = 2\n[rules]\nenable = [\"reforge.codebase.redefined_name\"]\n",
+    )
+    .unwrap();
     std::fs::write(root.join("src/broken.sh"), "if then\n").unwrap();
     let source = root.join("src/checks.py");
     std::fs::write(&source, "def check(): pass\ndef check(): pass\n").unwrap();
@@ -364,7 +368,7 @@ fn explicit_preview_gate_ratchets_code_growth_and_rejects_scope_or_coverage_gaps
 #[test]
 fn explicit_gate_compares_only_selected_evidence_in_aggregated_issues() {
     let root = fixture("gate-evidence");
-    std::fs::write(root.join("reforge.toml"), "version = 2\n[rules]\nenable = [\"reforge.codebase.long_function\", \"reforge.codebase.complex_function\"]\n[codebase]\nchurn = \"off\"\nmax-function-lines = 2\nmax-function-complexity = 1\n").unwrap();
+    std::fs::write(root.join("reforge.toml"), "version = 2\n[rules]\nenable = [\"reforge.codebase.long_function\", \"reforge.codebase.complex_function\"]\n[codebase]\nmax-function-lines = 2\nmax-function-complexity = 1\n").unwrap();
     let source = root.join("src/check.py");
     std::fs::write(
         &source,

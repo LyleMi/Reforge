@@ -10,8 +10,6 @@ fn architecture_forbid_call_matches_tokens_not_substrings_or_definitions() {
         r#"version = 2
 [rules]
 enable = ["reforge.codebase.architecture_contract"]
-[codebase]
-churn = "off"
 [[architecture.layers]]
 name = "lib-no-calls"
 from = ["lib/**"]
